@@ -1,0 +1,142 @@
+# Round 4 Tier 3 — Offline Finals 10-Ball Arena (线下决赛 2.4m×2.4m 10球竞速)
+#
+# 目标: 最大化有效投球数，其次最小化 10 球总耗时。
+# 启用 Round 4 全部多球闭环与高速感知能力:
+#   - multi_ball=true + arena_map=true: 12 槽位世界坐标多球空间地图，投桶后直接转向最近记忆球 + 近桶球评分加权
+#   - 编码器 2D 里程计 + 速度前瞻刹车 + 物理停稳零延迟抓球 + 定距退离 + Motor 真值堵转脱困 (stall_timeout_ms=750)
+#   - 连续 PD 全程贯通 + 预降真提速 (pre_lower_finish_ms=150) + 空合后退脱困 (miss_backoff_ms=150)
+#   - SWAR+LUT 追桶 + 高光空洞补偿 + 快速确认 + 首帧直入制动 + 有界 360° 换位探索
+#   - 搭配 /root/tennis384-raw.cvimodel (远端 1.6m+ 召回与速度最佳均衡) 或 /root/tennis320-raw.cvimodel
+
+[chassis]
+latest_frame = true
+async_tpu = true
+lock_exposure = true
+smooth_approach = true
+multi_ball = true
+arena_map = true
+pd_kp = 38.0
+pd_kd = 3.2
+brake_lookahead_ms = 70
+brake_decel_mm_s2 = 650.0
+stop_v_mm_s = 35.0
+# [安全默认] 先架空轮子运行 `akars selfcheck /root/active.cvimodel --move-cal` 核对
+# encoder_left_sign / encoder_right_sign，确认双轮符号正确后再改为 true 启用里程计/堵转/ArenaMap!
+use_encoder_odom = false
+wheel_diameter_mm = 62.0
+wheel_base_mm = 160.0
+encoder_left_sign = 1
+encoder_right_sign = 1
+stall_timeout_ms = 750
+explore_sweep_ms = 4200
+explore_drive_ms = 550
+reference_frame_width = 640.0
+center_margin = 35
+margin_proximity_gain = 0.4
+lane_break_px = 14
+turn_pulse_speed = 32
+turn_pulse_speed_diff = 20
+turn_pulse_gain_ms = 320.0
+turn_pulse_min_ms = 45
+turn_pulse_max_ms = 400
+correct_settle_ms = 70
+brake_travel_margin = 2.0
+proximity_damp_min = 0.35
+turn_inplace_area = 0.24
+chase_far_area = 0.04
+chase_mid_area = 0.16
+chase_speed_far = 68
+chase_speed_mid = 48
+chase_speed_near = 28
+idle_speed = 36
+backward_speed = 42
+turn_reverse = false
+
+[grab]
+grab_area = 0.39
+grab_area_max = 0.48
+grab_offset_px = 45
+grab_turn_count = 0
+grab_turn_speed = 35
+grab_turn_direction = "left"
+clip_width_ranging = true
+settle_stable_px = 5
+cooldown_sec = 15
+backoff_dist_mm = 65.0
+miss_backoff_ms = 150
+area_filter_alpha = 0.45
+grab_hysteresis_frac = 0.1
+grab_confirm_ms = 120
+lost_grace_frames = 6
+grab_backoff_ms = 180
+grab_turn_ms = 200
+grab_turn_gap_ms = 80
+grab_close_ms = 120
+grab_release_ms = 80
+grab_home_ms = 80
+
+[bucket]
+bucket_color = "red"
+chase_bucket = true
+initial_search_dir = "right"
+hint_interval_frames = 3
+bucket_cx_offset_px = 0
+min_fill_ratio = 0.25
+min_cy_frac = 0.20
+adaptive_dead_zone = true
+parallel_deposit_home = true
+deposit_backoff_dist_mm = 130.0
+specular_hole_fill = true
+fast_confirm_area = 0.08
+instant_brake_confirm = true
+min_area_fullres = 1000
+confirm_frames = 2
+lost_frames = 8
+search_speed = 42
+approach_speed = 58
+brake_speed = 30
+area_brake = 0.55
+area_deposit = 0.86
+k_turn = 22.0
+max_bias = 12
+center_dead_zone = 15
+brake_ms = 180
+deposit_ms = 260
+home_ms = 80
+deposit_backoff_ms = 450
+
+[arm]
+grab_verify = true
+grab_close_tolerance_deg = 15.0
+id2_angle_open = 140.0
+id2_angle_close = 40.0
+angle_max = 270.0
+pulse_min = 500
+pulse_max = 2500
+servo0_ready = 150.0
+servo1_ready = 20.0
+servo0_grab = 230.0
+servo1_grab = 85.0
+servo0_lift = 150.0
+servo1_lift = 95.0
+servo0_pre_lower = -1.0
+servo1_pre_lower = -1.0
+pre_lower_area = 0.16
+pre_lower_finish_ms = 150
+pre_lower_settle_ms = 190
+verify_after_close = true
+lift_turn_delay_ms = 200
+grab_move_time_ms = 420
+lower_time_ms = 380
+close_time_ms = 250
+lift_time_ms = 420
+release_time_ms = 200
+grab_settle_pre_close_ms = 440
+grab_settle_close_ms = 300
+grab_settle_lift_ms = 520
+
+[motor]
+speed_scale = 85
+min_speed = 18
+ppr = 4680
+pwm_freq = 20000

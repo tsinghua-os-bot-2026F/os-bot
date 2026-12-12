@@ -1,0 +1,14 @@
+# Large raw ext4 / SD card images (>100 MB, exceed GitHub file size limit;
+# reproducible via akars/scripts/round4-rootfs.sh & round4-card.py)
+*.img
+*.ext4
+
+# Rust & cross-build artifacts
+akars/target/
+akars/toolchains/.cache/
+akars/toolchains/.extract.*/
+akars/toolchains/xuantie-*/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

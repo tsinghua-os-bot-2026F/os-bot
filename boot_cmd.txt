@@ -1,0 +1,1 @@
+ax_boot=load mmc 0 0x82200000 starryos.uimg; load mmc 0 0x84000000 aka-00-sg2002.dtb; bootm 0x82200000 - 0x84000000
