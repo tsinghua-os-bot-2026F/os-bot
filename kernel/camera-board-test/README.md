@@ -64,6 +64,22 @@ python -X utf8 .\kernel\camera-board-test\compare-runs.py
 
 若出现复位始终未确认、长时间卡顿、图像异常或成功率下降，保存全套日志，断电后重刷 v2 基线镜像。恢复比赛程序时换回保留的比赛卡。
 
+### 只读汇总同条件的多轮测试
+
+导入后，把 `--add` 输出的归档目录名传给 `--pool`。只选摄像头、场景、光照和供电可比的轮次。工具按 `variant` 分组，只向终端输出结果，保留原始文件和三张 CSV。重复选择同一轮或内容完全相同的副本会报错。
+
+```powershell
+# 用已有 v2 数据核对三组结果
+python -X utf8 .\kernel\camera-board-test\compare-runs.py --pool baseline-v2-RUN0001 dma-reuse-v2-RUN0001 uvc-eoi-v2-RUN0001
+
+# 示例编号，实测后替换为同期 v2 基线和 v3 的实际归档名，保留重号后缀
+python -X utf8 .\kernel\camera-board-test\compare-runs.py --pool baseline-v2-RUN0001-2 baseline-v2-RUN0002 jpu-v3-RUN0001 jpu-v3-RUN0002
+```
+
+每组用正式请求总数计算首次和最终成功率，用合并后的成功帧原始耗时重算 P50、P95、P99。均值和最大值包含失败请求。最长连续失败按单轮取最大值。输出逐条列出超过 250 ms 的请求，以及含 `reset_pending=true` 的内核日志（包括预热）。
+
+v3 的 `timeouts_per_jpeg` 分别计算长度对齐和未对齐 256 字节的超时数与 JPEG 输入数之比。分子和分母都排除预热，包含重取时实际收到的 JPEG。同一请求两次解码超时记两次事件、一次失败。没有该组输入时显示 `n/a`。请将 [Workstream C](../../workstream-c/README.md) 的 `selfcheck` 数据单独验收。
+
 ## 数据与验证
 
 [统计脚本](compare-runs.py) 在 [汇总表](results/comparison.csv) 中保留每轮数据，同时生成 [失败明细](results/failures.csv) 和 [JPU 超时事件](results/jpu-timeouts.csv)。[原始数据校验表](../validation/board.sha256) 固定了 v1 和三轮 v2 的 28 个源文件。新增实车结果请保留独立的 RUN 目录。

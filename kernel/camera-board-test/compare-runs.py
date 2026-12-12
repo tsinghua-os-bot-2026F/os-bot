@@ -237,24 +237,88 @@ def write_csv(path, keys, rows):
         writer.writerows(rows)
 
 
+def rate(count, total):
+    return f"{count}/{total} ({100 * count / total:.4f}%)" if total else "0/0 (n/a)"
+
+
+def pooled_report(names):
+    """Only pool explicitly selected runs. The archive has no scene or power metadata."""
+    archived = {path.name: path for path in archived_runs()}
+    groups, seen = {}, set()
+    for name in names:
+        check(name in archived, f"unknown archived run: {name}")
+        path = archived[name]
+        run = load_archived(path)
+        identity = tuple(sha(path / file) for file in FILES)
+        check(identity not in seen, f"duplicate run: {name}")
+        seen.add(identity)
+        groups.setdefault(run.summary["variant"], []).append(run)
+
+    lines = []
+    for variant, runs in groups.items():
+        def total(key):
+            return sum(run.summary[key] for run in runs)
+
+        frames = [row for run in runs for row in run.frames]
+        stats = latency_stats(frames)
+        longest = max(run.summary["longest_failure_burst"] for run in runs)
+        lines.append(f"[{variant}] " + ", ".join(run.summary["run"] for run in runs))
+        lines.append(f"  warmup_errors={total('warmup_errors')} warmup_timeouts={total('warmup_timeouts')}")
+        lines.append(f"  first_pass_success={rate(total('first_pass_success'), len(frames))} "
+                     f"success={rate(total('success'), len(frames))} failed={total('failed')} "
+                     f"longest_failure_burst={longest}")
+        lines.append(f"  jpu_timeouts={total('jpu_timeouts')} retries={total('retries')} "
+                     f"recovered={total('recovered')} jpu_gt_1s={total('jpu_gt_1s')}")
+        lines.append("  " + " ".join(f"{key}={value}" for key, value in stats.items()))
+        if variant == "jpu-v3":
+            aligned = total("aligned_256")
+            hits = sum(event["phase"] == "measured" and int(event["mod_256"]) == 0
+                       for run in runs for event in run.events)
+            lines.append(f"  timeouts_per_jpeg aligned_256={rate(hits, aligned)} "
+                         f"unaligned={rate(total('jpu_timeouts') - hits, total('jpeg_inputs') - aligned)}")
+        for run in runs:
+            name = run.summary["run"]
+            for attempt, ns, _, err in run.frames:
+                if ns > 250_000_000:
+                    lines.append(f"  {name} attempt={attempt} latency_ms={millis(ns)} errno={err}")
+            for warning in run.reset_warnings:
+                lines.append(f"  {name} {warning}")
+    return "\n".join(lines)
+
+
+def archived_runs():
+    return sorted(p for p in RESULTS.glob("*-RUN[0-9][0-9][0-9][0-9]*") if p.is_dir())
+
+
+def load_archived(path):
+    try:
+        run = load_run(path)
+        check(path.name.startswith(PREFIX[run.summary["variant"]] + "-RUN"), "folder vs variant")
+        return run
+    except (KeyError, ValueError, OSError, TypeError, SyntaxError) as exc:
+        raise ValueError(f"{path}: {exc}") from exc
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--add", type=Path, nargs="+", help="BOOT/RUNxxxx directories to archive")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--add", type=Path, nargs="+", help="BOOT/RUNxxxx directories to archive")
+    mode.add_argument("--pool", metavar="NAME", nargs="+",
+                      help="report selected results/ directory names by variant without writing files")
     args = parser.parse_args()
+    if args.pool:
+        print(pooled_report(args.pool))
+        return
     RESULTS.mkdir(exist_ok=True)
     for src in args.add or ():
         print("Archived", archive(src))
     summaries, failures, timeouts = [], [], []
-    runs = sorted(p for p in RESULTS.glob("*-RUN[0-9][0-9][0-9][0-9]*") if p.is_dir())
-    for path in runs:
-        try:
-            summary, failed, events = analyze(path)
-            check(path.name.startswith(PREFIX[summary["variant"]] + "-RUN"), "folder vs variant")
-        except (KeyError, ValueError, OSError, TypeError) as exc:
-            raise SystemExit(f"{path}: {exc}") from exc
+    for path in archived_runs():
+        run = load_archived(path)
+        summary = run.summary
         summaries.append(summary)
-        failures.extend(failed)
-        timeouts.extend(events)
+        failures.extend(run.failures)
+        timeouts.extend(run.events)
         print(path.name, summary["success"], "successes,", summary["jpu_timeouts"], "measured timeouts")
     check(summaries, "no archived board runs")
     write_csv(RESULTS / "comparison.csv", list(summaries[0]), summaries)
@@ -263,4 +327,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (KeyError, ValueError, OSError, TypeError, SyntaxError) as exc:
+        raise SystemExit(str(exc)) from exc

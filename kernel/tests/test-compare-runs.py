@@ -139,6 +139,66 @@ class CompareTests(unittest.TestCase):
         run = compare.load_run(self.src)
         self.assertEqual(len(run.reset_warnings), 1)
         self.assertIn("request=900", run.reset_warnings[0])
+        report = compare.pooled_report([compare.archive(self.src).name])
+        self.assertEqual(report.count("reset_pending=true"), 1)
+
+    def test_pool_uses_raw_success_latencies_and_separates_variants(self):
+        v2 = compare.archive(self.src)
+        self.make_v3()
+        first = compare.archive(self.src)
+        csv = self.src / "FRAMES.CSV"
+        header, *samples = compare.read(csv).splitlines()
+        # The second run has a very different P95. Pooling ranks the original
+        # samples, so the answer is 80 ms, not the average of two percentiles.
+        csv.write_text(header + "\n" + "".join(
+            f"{i},80000000,460800,0\n" for i in range(1, len(samples) + 1)), encoding="utf-8")
+        second = compare.archive(self.src)
+        report = compare.pooled_report([first.name, v2.name, second.name])
+        v3_report, v2_report = report.split("[uvc-eoi]")
+        self.assertIn("first_pass_success=2046/2048 (99.9023%) success=2048/2048", v3_report)
+        self.assertIn("success_p95_ms=80.000000", v3_report)
+        self.assertIn("jpu_timeouts=2 retries=2 recovered=2", v3_report)
+        self.assertIn("success=1023/1024", v2_report)
+        self.assertNotIn("timeouts_per_jpeg", v2_report)
+        self.assertNotIn(v2.name, compare.pooled_report([first.name]))
+        self.assertFalse(list(compare.RESULTS.glob("*.csv")))
+
+    def test_pool_excludes_warmup_and_counts_both_passes_of_one_failed_request(self):
+        self.make_v3()
+        self.replace("TEST.TXT", "1024/1024", "1023/1024")
+        self.replace("READY.TXT", "result=COMPLETE", "result=COMPLETE_WITH_ERRORS")
+        self.replace("FRAMES.CSV", "621,135000000,460800,0", "621,250000001,-1,5")
+        self.replace("FRAMES.CSV", "1,60221080,", "1,250000000,")
+
+        def timeouts(lines):
+            event = next(line for line in lines if "[JPU] Timeout!" in line)
+            first = next(i for i, line in enumerate(lines) if "cvi-camera jpu-v3:" in line)
+            measured = lines.index(event)
+            summary = next(i for i in range(measured, len(lines)) if "cvi-camera jpu-v3:" in lines[i])
+            lines[first] = lines[summary]  # One successful recovery in warmup.
+            lines[summary] = lines[summary].replace("recovered=1", "recovered=0")
+            lines[summary + 1] = lines[summary + 1].replace("failed=0", "failed=1")
+            lines.insert(measured + 1, event.replace("pass=1", "pass=2").replace(
+                "jpeg_len=4096 mod_256=0", "jpeg_len=4097 mod_256=1"))
+            lines.insert(first, event.replace("request=877", "request=1"))
+            return lines
+
+        self.edit_logs(timeouts)
+        report = compare.pooled_report([compare.archive(self.src).name])
+        self.assertIn("warmup_timeouts=1", report)
+        self.assertIn("jpu_timeouts=2 retries=1 recovered=0", report)
+        self.assertIn("aligned_256=1/4 (25.0000%) unaligned=1/1021", report)
+        self.assertIn("over_250ms=1", report)
+        self.assertIn("attempt=621 latency_ms=250.000001 errno=5", report)
+
+    def test_pool_rejects_duplicate_data_and_unknown_names(self):
+        first = compare.archive(self.src)
+        copy = first.with_name(first.name + "-2")
+        shutil.copytree(first, copy)
+        with self.assertRaisesRegex(ValueError, "duplicate run"):
+            compare.pooled_report([first.name, copy.name])
+        with self.assertRaisesRegex(ValueError, "unknown archived run"):
+            compare.pooled_report(["RUN0001"])
 
 
 if __name__ == "__main__":
