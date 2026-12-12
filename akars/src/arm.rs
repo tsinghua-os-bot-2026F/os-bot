@@ -53,6 +53,9 @@ pub enum GrabVerdict {
     Unknown,
 }
 
+#[cfg(test)]
+std::thread_local! {static MOCK_PULSES:std::cell::RefCell<[Option<i32>;2]>=const {std::cell::RefCell::new([None;2])};}
+
 pub struct Arm {
     port: Option<SerialPort>,
 }
@@ -201,6 +204,43 @@ impl Arm {
     ///
     /// 无回包、回包不是位置、或 `[arm] grab_verify = false` 时返回 `None`。
     pub fn read_pulse(&mut self, servo_id: i32) -> Option<i32> {
+        self.read_pulse_timeout(servo_id, Duration::from_millis(READ_POSITION_TIMEOUT_MS))
+    }
+    pub(crate) fn read_claw_pulse_fast(
+        &mut self,
+        timeout: Duration,
+        cfg: &config::ArmConfig,
+    ) -> Option<i32> {
+        if !cfg.grab_verify {
+            return None;
+        }
+        #[cfg(test)]
+        if self.port.is_none() {
+            return MOCK_PULSES.with_borrow_mut(|sample| {
+                let first = sample[0];
+                sample.rotate_left(1);
+                sample[1] = None;
+                first
+            });
+        }
+        self.read_pulse_timeout(CLAW_SERVO_ID, timeout)
+    }
+    #[cfg(test)]
+    pub(crate) fn mock_pulses(pulses: [Option<i32>; 2]) {
+        MOCK_PULSES.set(pulses);
+    }
+    pub(crate) fn verify_once_fast(
+        &mut self,
+        timeout: Duration,
+        cfg: &config::ArmConfig,
+    ) -> GrabVerdict {
+        let verdict = claw_verdict_from_pulse(self.read_claw_pulse_fast(timeout, cfg), cfg);
+        if let GrabVerdict::Missed { pulse } = verdict {
+            eprintln!("[arm] transport check found closed claw at pulse {pulse}");
+        }
+        verdict
+    }
+    pub fn read_pulse_timeout(&mut self, servo_id: i32, timeout: Duration) -> Option<i32> {
         if !config::get().arm.grab_verify {
             return None;
         }
@@ -208,22 +248,27 @@ impl Arm {
         let port = self.port.as_mut()?;
         // 先丢掉残留回包(只清 RX FIFO，绝不抹掉刚发送的舵机 TX 指令)。
         port.flush_rx();
-        let command = format!("#{servo_id:03}PRAD!");
-        if let Err(err) = port.write_all_drain(command.as_bytes()) {
+        let mut command = [0u8; 16];
+        let mut writer = std::io::Cursor::new(&mut command[..]);
+        std::io::Write::write_fmt(&mut writer, format_args!("#{servo_id:03}PRAD!")).ok()?;
+        let used = writer.position() as usize;
+        if let Err(err) = port.write_all_drain(&command[..used]) {
             eprintln!("[arm] read position failed: {err}");
             return None;
         }
 
-        let deadline = Instant::now() + Duration::from_millis(READ_POSITION_TIMEOUT_MS);
-        let mut reply = String::new();
-        while reply.len() < 31 {
+        let deadline = Instant::now() + timeout;
+        let mut reply = [0u8; 31];
+        let mut length = 0;
+        while length < reply.len() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
             match port.read_byte(remaining) {
                 Ok(Some(byte)) => {
-                    reply.push(byte as char);
+                    reply[length] = byte;
+                    length += 1;
                     if byte == b'!' {
                         break; // 帧尾
                     }
@@ -235,7 +280,7 @@ impl Arm {
                 }
             }
         }
-        parse_position_reply(&reply, servo_id)
+        parse_position_reply(std::str::from_utf8(&reply[..length]).ok()?, servo_id)
     }
 
     pub fn release_pos(&mut self) {
@@ -299,8 +344,8 @@ fn parse_position_reply(reply: &str, servo_id: i32) -> Option<i32> {
         return None;
     }
     let tail = rest.get(3..)?.strip_prefix('P')?;
-    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let pulse = digits.parse::<i32>().ok()?;
+    let length = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let pulse = tail[..length].parse::<i32>().ok()?;
     let a = config::get().arm;
     (a.pulse_min..=a.pulse_max)
         .contains(&pulse)
@@ -308,7 +353,7 @@ fn parse_position_reply(reply: &str, servo_id: i32) -> Option<i32> {
 }
 
 /// 脉宽 → 角度(`angle_to_pulse` 的逆映射)。
-fn pulse_to_angle(pulse: i32, cfg: &config::ArmConfig) -> f32 {
+pub(crate) fn pulse_to_angle(pulse: i32, cfg: &config::ArmConfig) -> f32 {
     let span = (cfg.pulse_max - cfg.pulse_min).max(1) as f32;
     ((pulse - cfg.pulse_min) as f32 / span) * cfg.angle_max
 }
@@ -323,7 +368,7 @@ fn verify_grasp(enabled: bool, mut read: impl FnMut() -> GrabVerdict) -> GrabVer
     }
 }
 
-fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
+pub(crate) fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig) -> GrabVerdict {
     let Some(pulse) = read else {
         return GrabVerdict::Unknown;
     };

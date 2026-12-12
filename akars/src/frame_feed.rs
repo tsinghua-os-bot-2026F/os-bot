@@ -28,6 +28,12 @@ pub struct Latest {
 
 impl Latest {
     pub fn open(mut camera: UsbCamera) -> io::Result<Self> {
+        if camera.mapped() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "mmap requires synchronous capture",
+            ));
+        }
         Self::spawn(move |frame| camera.get_frame_into(frame))
     }
 

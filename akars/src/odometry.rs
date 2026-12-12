@@ -177,6 +177,57 @@ impl Default for Odometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VelocityPi {
+    integral: f32,
+    last_time: Option<Instant>,
+}
+impl VelocityPi {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn update(
+        &mut self,
+        target_v_mm_s: f32,
+        actual_v_mm_s: f32,
+        now: Instant,
+        kp: f32,
+        ki: f32,
+        max_trim: f32,
+    ) -> f32 {
+        let error = target_v_mm_s - actual_v_mm_s;
+        let proportional = kp * error;
+        if !proportional.is_finite()
+            || kp <= 0.0
+            || !ki.is_finite()
+            || !(max_trim.is_finite() && max_trim > 0.0)
+        {
+            self.reset();
+            return 0.0;
+        }
+        match self.last_time {
+            None => self.last_time = Some(now),
+            Some(previous) => {
+                let elapsed = now.saturating_duration_since(previous);
+                if elapsed > Duration::from_millis(200) {
+                    self.integral = 0.0;
+                    self.last_time = Some(now);
+                } else if elapsed >= Duration::from_millis(10) {
+                    if ki > 0.0
+                        && ((proportional + self.integral).abs() < max_trim
+                            || self.integral * error < 0.0)
+                    {
+                        self.integral =
+                            (self.integral + ki * error * elapsed.as_secs_f32()).clamp(-15.0, 15.0);
+                    }
+                    self.last_time = Some(now);
+                }
+            }
+        }
+        (proportional + self.integral).clamp(-max_trim, max_trim)
+    }
+}
+
 impl Odometry {
     /// Integrate raw encoder counts `(left_ticks, right_ticks)` at `Instant::now()`.
     pub fn update(
@@ -205,12 +256,21 @@ impl Odometry {
         };
         let dl_raw = left_ticks.wrapping_sub(prev_l);
         let dr_raw = right_ticks.wrapping_sub(prev_r);
-        if dl_raw.abs() > MAX_STEP_TICKS || dr_raw.abs() > MAX_STEP_TICKS {
+        if dl_raw.unsigned_abs() > MAX_STEP_TICKS as u32
+            || dr_raw.unsigned_abs() > MAX_STEP_TICKS as u32
+        {
+            self.vel_time = None;
+            self.v_mm_s = 0.0;
+            self.omega_rad_s = 0.0;
             return (0.0, 0.0, 0);
         }
 
         let sl = if chassis.encoder_left_sign < 0 { -1 } else { 1 };
-        let sr = if chassis.encoder_right_sign < 0 { -1 } else { 1 };
+        let sr = if chassis.encoder_right_sign < 0 {
+            -1
+        } else {
+            1
+        };
         let dl = dl_raw * sl;
         let dr = dr_raw * sr;
         let tick_sum = dl.abs().saturating_add(dr.abs());
@@ -235,8 +295,27 @@ impl Odometry {
             if (0.008..=0.30).contains(&dt) {
                 let inst_v = ds / dt;
                 let inst_w = dtheta / dt;
-                self.v_mm_s = 0.5 * self.v_mm_s + 0.5 * inst_v;
-                self.omega_rad_s = 0.5 * self.omega_rad_s + 0.5 * inst_w;
+                // High-resolution encoders (4680 PPR -> ~0.04 mm/tick) detect physical
+                // standstill reliably in a single frame. Snap directly when stationary over
+                // >= 15 ms and decay faster (0.75) while braking so `is_physically_stopped`
+                // does not lag 4-5 frames (~150 ms) behind real wheel arrest.
+                if dt >= 0.015 && inst_v.abs() <= 20.0 && inst_w.abs() <= 0.15 {
+                    self.v_mm_s = inst_v;
+                    self.omega_rad_s = inst_w;
+                } else {
+                    let av = if inst_v.abs() < self.v_mm_s.abs() {
+                        0.75
+                    } else {
+                        0.5
+                    };
+                    let aw = if inst_w.abs() < self.omega_rad_s.abs() {
+                        0.75
+                    } else {
+                        0.5
+                    };
+                    self.v_mm_s = (1.0 - av) * self.v_mm_s + av * inst_v;
+                    self.omega_rad_s = (1.0 - aw) * self.omega_rad_s + aw * inst_w;
+                }
                 self.vel_time = Some(now);
             } else if dt > 0.30 {
                 self.v_mm_s = 0.0;
@@ -245,6 +324,14 @@ impl Odometry {
             }
         }
         (ds, dtheta, tick_sum)
+    }
+
+    /// True once at least one encoder sample has been integrated. Pose `(x, y, theta)`
+    /// stays valid while the chassis is stationary even if velocity samples go stale
+    /// (e.g. during the non-vision arm phases), because the next poll integrates the
+    /// absolute tick delta.
+    pub fn has_pose(&self) -> bool {
+        self.last_enc.is_some()
     }
 
     /// True if a valid encoder velocity sample arrived within `max_age`.
@@ -405,9 +492,10 @@ impl Odometry {
 
     pub fn is_cooled_down(&self, x_mm: f32, y_mm: f32, now: Instant) -> bool {
         let r2 = COOLDOWN_RADIUS_MM * COOLDOWN_RADIUS_MM;
-        self.cooldowns.iter().flatten().any(|entry| {
-            now < entry.until && dist_sq(entry.x_mm, entry.y_mm, x_mm, y_mm) <= r2
-        })
+        self.cooldowns
+            .iter()
+            .flatten()
+            .any(|entry| now < entry.until && dist_sq(entry.x_mm, entry.y_mm, x_mm, y_mm) <= r2)
     }
 }
 
@@ -417,7 +505,7 @@ fn dist_sq(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     dx * dx + dy * dy
 }
 
-fn wrap_angle(mut angle: f32) -> f32 {
+pub(crate) fn wrap_angle(mut angle: f32) -> f32 {
     while angle > PI {
         angle -= TAU;
     }
@@ -429,6 +517,83 @@ fn wrap_angle(mut angle: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn velocity_pi_rejects_disabled_gain_and_nonfinite_input() {
+        let now = Instant::now();
+        for (target, actual, kp, ki) in [
+            (500., 100., 0., 1.),
+            (500., 100., -1., 1.),
+            (f32::INFINITY, 1., 1., 1.),
+            (1., f32::NAN, 1., 1.),
+            (1., 1., 1., f32::INFINITY),
+        ] {
+            let mut pi = VelocityPi {
+                integral: 10.,
+                last_time: Some(now),
+            };
+            assert_eq!(
+                pi.update(target, actual, now + Duration::from_millis(30), kp, ki, 25.),
+                0.0
+            );
+            assert_eq!(pi.integral, 0.0);
+            assert!(pi.last_time.is_none());
+        }
+    }
+
+    #[test]
+    fn encoder_discontinuity_invalidates_velocity_until_next_valid_pair() {
+        let cfg = crate::config::Config::default();
+        let now = Instant::now();
+        let mut odom = Odometry::default();
+        for (tick, count) in [(0, 0), (1, 0), (2, i32::MIN), (3, i32::MIN + 10)] {
+            let time = now + Duration::from_millis(tick * 30);
+            odom.update_timed(count, count, &cfg.chassis, cfg.motor.ppr, time);
+            assert_eq!(
+                odom.has_fresh_velocity(time, Duration::from_millis(160)),
+                matches!(tick, 1 | 3)
+            );
+        }
+    }
+
+    #[test]
+    fn velocity_pi_boosts_on_low_battery_and_clamps_anti_windup() {
+        let mut pi = VelocityPi::default();
+        let start = Instant::now();
+        for tick in 0..150 {
+            let trim = pi.update(
+                400.,
+                300.,
+                start + Duration::from_millis(tick * 20),
+                0.1,
+                1.,
+                25.,
+            );
+            assert!((10.0..=25.0).contains(&trim));
+        }
+        assert_eq!(pi.integral, 15.);
+        assert_eq!(
+            pi.update(400., 400., start + Duration::from_secs(4), 0.1, 1., 25.),
+            0.
+        );
+        assert_eq!(pi.integral, 0.);
+    }
+    #[test]
+    fn velocity_pi_unwinds_and_skips_sub_ten_ms_updates() {
+        let now = Instant::now();
+        let mut pi = VelocityPi {
+            integral: 9.,
+            last_time: Some(now),
+        };
+        assert_eq!(
+            pi.update(0., 1000., now + Duration::from_millis(5), 0.1, 1., 25.),
+            -25.
+        );
+        assert_eq!(pi.integral, 9.);
+        pi.update(0., 1000., now + Duration::from_millis(25), 0.1, 1., 25.);
+        assert!(pi.integral < 0.);
+        pi.reset();
+        assert_eq!(pi.last_time, None);
+    }
     use super::*;
 
     #[test]
@@ -478,13 +643,20 @@ mod tests {
         let brake_d = odom.braking_distance_mm(1200.0, 50);
         assert!(brake_d > 150.0, "brake_d={brake_d}");
 
-        // Come to a stop -> physically stopped.
-        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(500));
-        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(600));
-        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(700));
-        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(800));
-        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(900));
-        assert!(odom.is_physically_stopped(35.0, t0 + Duration::from_millis(920)));
+        // Come to a stop -> physically stopped on the VERY FIRST stationary frame (no 5-frame EMA lag),
+        // while pure in-place rotation (inst_v=0, inst_w!=0) must NOT falsely report stopped!
+        odom.update_timed(9360, 9360, &chassis, 4680, t0 + Duration::from_millis(450));
+        assert!(
+            odom.is_physically_stopped(35.0, t0 + Duration::from_millis(460)),
+            "fast-stop filter must confirm physical arrest immediately on first zero-tick frame, got v={} w={}",
+            odom.v_mm_s,
+            odom.omega_rad_s
+        );
+        // Spinning in place with zero linear speed must NOT trigger physically_stopped.
+        let mut spin = Odometry::default();
+        spin.update_timed(0, 0, &chassis, 4680, t0);
+        spin.update_timed(-200, 200, &chassis, 4680, t0 + Duration::from_millis(40));
+        assert!(!spin.is_physically_stopped(35.0, t0 + Duration::from_millis(45)));
 
         // ArenaMap picks nearest non-cooled-down ball and respects removal.
         let mut map = ArenaMap::default();

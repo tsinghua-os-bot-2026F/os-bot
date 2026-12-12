@@ -13,17 +13,9 @@ use std::time::{Duration, Instant};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RobotConfig {
     pub inference: InferenceConfig,
-}
-
-impl Default for RobotConfig {
-    fn default() -> Self {
-        Self {
-            inference: InferenceConfig::default(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +44,10 @@ enum GrabPhase {
         until: Instant,
     },
     Clamping {
+        started: Instant,
+        last_poll: Option<Instant>,
+        prev_pulse: Option<i32>,
+        stall_hits: u8,
         until: Instant,
     },
     Lifting {
@@ -210,6 +206,7 @@ impl SettleSamples {
 
 #[derive(Clone, Copy, Debug)]
 struct RobotState {
+    ball_conf: f32,
     status: RobotStatus,
     area_ratio: f32,
     track: BallTrack,
@@ -240,6 +237,11 @@ struct RobotState {
     next_search_hint: Option<i32>,
     deposit_backoff_origin: Option<(f32, f32)>,
     needs_fresh_capture: bool,
+    vel_pi: crate::odometry::VelocityPi,
+    reverse_braked: bool,
+    arm_lower_finish_at: Option<Instant>,
+    last_transport_verify: Option<Instant>,
+    transport_miss_streak: u8,
     last_ball_area: f32,
     last_ball_bearing: f32,
     consecutive_misses: u8,
@@ -253,6 +255,7 @@ struct RobotState {
 impl Default for RobotState {
     fn default() -> Self {
         Self {
+            ball_conf: 0.0,
             status: RobotStatus::ChaseTennis,
             area_ratio: 0.0,
             track: BallTrack::default(),
@@ -274,6 +277,11 @@ impl Default for RobotState {
             next_search_hint: None,
             deposit_backoff_origin: None,
             needs_fresh_capture: false,
+            vel_pi: Default::default(),
+            reverse_braked: false,
+            arm_lower_finish_at: None,
+            last_transport_verify: None,
+            transport_miss_streak: 0,
             last_ball_area: 0.0,
             last_ball_bearing: 0.0,
             consecutive_misses: 0,
@@ -445,13 +453,28 @@ pub fn stop_requested() -> bool {
 }
 
 pub fn run_tennis_hunter(
-    camera: UsbCamera,
+    mut camera: UsbCamera,
     mut model: YoloModel,
     mut motor: Motor,
     mut arm: Arm,
     config: RobotConfig,
 ) {
-    let mut robot = RobotState::default();
+    let mut robot = RobotState {
+        ball_conf: config.inference.confidence_threshold,
+        ..Default::default()
+    };
+    let classes = model.model_classes();
+    let has_bucket = classes.is_some_and(|count| count >= 2);
+    let bucket_cfg = config::get().bucket;
+    let hybrid_bucket = bucket_cfg.vision_mode.active(classes);
+    let mut inference = config.inference;
+    if hybrid_bucket {
+        inference.confidence_threshold = inference.confidence_threshold.min(bucket_cfg.yolo_conf);
+    }
+    eprintln!(
+        "[bucket] classes={classes:?} vision={}",
+        bucket_cfg.vision_mode.description(classes)
+    );
     // 上一帧看到的居中偏差(像素)。预测刹车要用"两帧之间偏差缩了多少"当作一帧转动的
     // 行程量,所以它必须逐帧穿过主循环;上一帧没看到球时是 None,刹车自动让位给纯比例。
     let mut prev_offset: Option<i32> = None;
@@ -467,19 +490,18 @@ pub fn run_tennis_hunter(
     }
     eprintln!("[tpu] {}", model.summary());
     bucket::warmup_lut();
-    if config::get().chassis.lock_exposure {
-        match camera.try_set_exposure_lock(true) {
-            Ok(true) => eprintln!("[camera] exposure/WB lock enabled"),
-            Ok(false) => eprintln!("[camera] exposure/WB lock unsupported by kernel (ignored)"),
-            Err(err) => eprintln!("[camera] exposure/WB lock failed: {err} (ignored)"),
-        }
+    let chassis = config::get().chassis;
+    if let Err(err) = camera.prepare(&chassis) {
+        motor.brake();
+        eprintln!("[camera] warmup failed: {err}");
+        return;
     }
     let mut frame = crate::camera::CameraFrame::default();
     let mut vision = bucket::BucketVision::default();
     let mut detections: Vec<Detection> = Vec::with_capacity(64);
 
     let mut synchronous = Some(camera);
-    let latest = if config::get().chassis.latest_frame {
+    let latest = if chassis.latest_frame && !synchronous.as_ref().is_some_and(|cam| cam.mapped()) {
         match crate::frame_feed::Latest::open(synchronous.take().unwrap()) {
             Ok(feed) => Some(feed),
             Err(err) => {
@@ -507,8 +529,9 @@ pub fn run_tennis_hunter(
         // 桶提示采样间隔，则在抓/抬阶段非阻塞顺手跑 1ms 查表桶扫描。
         if !robot.bucket.is_active() && !grab_phase_needs_vision(robot.grab_phase) {
             let interval = cfg.bucket.hint_interval_frames as u64;
-            if interval > 0
-                && frame_idx % interval == 0
+            if !hybrid_bucket
+                && interval > 0
+                && frame_idx.is_multiple_of(interval)
                 && matches!(
                     robot.grab_phase,
                     GrabPhase::Lowering { .. }
@@ -517,7 +540,8 @@ pub fn run_tennis_hunter(
                 )
             {
                 if let Some(feed) = &latest {
-                    if let Ok(stamp) = feed.receive(&mut frame, fresh_after, Duration::from_millis(12))
+                    if let Ok(stamp) =
+                        feed.receive(&mut frame, fresh_after, Duration::from_millis(12))
                     {
                         previous_sequence = stamp.sequence;
                         if let Some(target) = vision.detect(
@@ -528,8 +552,10 @@ pub fn run_tennis_hunter(
                             cfg.bucket.min_area_fullres,
                             None,
                         ) {
-                            recent_bucket =
-                                Some((Instant::now(), (target.cx - frame.width as i32 / 2).signum()));
+                            recent_bucket = Some((
+                                Instant::now(),
+                                (target.cx - frame.width as i32 / 2).signum(),
+                            ));
                         }
                     }
                 }
@@ -537,10 +563,11 @@ pub fn run_tennis_hunter(
             let was_bucket = robot.bucket.is_active();
             advance_grab(&mut robot, &mut motor, &mut arm, bucket_enabled());
             if !was_bucket && robot.bucket.is_active() {
-                apply_bucket_start_hint(&mut robot, &mut recent_bucket);
+                apply_bucket_start_hint(&mut robot, &mut recent_bucket, &motor);
             }
             if std::mem::take(&mut robot.needs_fresh_capture) {
                 recent_bucket = None;
+                prev_offset = None;
                 fresh_after = Instant::now();
             }
             sleep_us(8_000);
@@ -554,6 +581,7 @@ pub fn run_tennis_hunter(
             poll_pending_lift_verify(&mut robot, &mut motor, &mut arm, now, &cfg);
             if std::mem::take(&mut robot.needs_fresh_capture) {
                 recent_bucket = None;
+                prev_offset = None;
                 fresh_after = Instant::now();
             }
             if !robot.bucket.is_active() {
@@ -563,30 +591,42 @@ pub fn run_tennis_hunter(
             let backed_mm = if robot.bucket.is_in_backoff()
                 && cfg.chassis.use_encoder_odom
                 && cfg.bucket.deposit_backoff_dist_mm > 0.0
-                && motor.encoder_healthy()
             {
-                if let Ok((l, r)) = motor.read_encoder() {
-                    robot.odom.update_timed(l, r, &cfg.chassis, cfg.motor.ppr, now);
+                if motor.encoder_poll_ready() {
+                    if let Ok((left, right)) = motor.read_encoder() {
+                        robot.odom.update_timed(
+                            left,
+                            right,
+                            &cfg.chassis,
+                            cfg.motor.ppr,
+                            Instant::now(),
+                        );
+                    }
                 }
-                let (x0, y0) = *robot
-                    .deposit_backoff_origin
-                    .get_or_insert((robot.odom.x_mm, robot.odom.y_mm));
-                Some(robot.odom.distance_from(x0, y0))
+                if pose_trusted(&robot, &motor, &cfg) {
+                    let (x, y) = *robot
+                        .deposit_backoff_origin
+                        .get_or_insert((robot.odom.x_mm, robot.odom.y_mm));
+                    Some(robot.odom.distance_from(x, y))
+                } else {
+                    None
+                }
             } else {
-                if !robot.bucket.is_in_backoff() {
-                    robot.deposit_backoff_origin = None;
-                }
+                robot.deposit_backoff_origin = None;
                 None
             };
-            let outcome = robot
-                .bucket
-                .step_timed_with_distance(&mut motor, &mut arm, now, backed_mm);
+            let outcome = robot.bucket.step_timed_with_distance(
+                &mut motor,
+                &mut arm,
+                Instant::now(),
+                backed_mm,
+            );
             if outcome == BucketOutcome::Finished {
                 robot.deposit_backoff_origin = None;
                 prev_offset = None;
                 recent_bucket = None;
                 fresh_after = Instant::now();
-                reset_after_bucket(&mut robot, now, &cfg);
+                reset_after_bucket(&mut robot, &motor, Instant::now(), &cfg);
             }
             sleep_us(8_000);
             continue;
@@ -595,18 +635,22 @@ pub fn run_tennis_hunter(
         let capture_start = Instant::now();
         let read = if let Some(feed) = &latest {
             feed.receive(&mut frame, fresh_after, Duration::from_millis(180))
+                .map(|stamp| (stamp, frame.view()))
         } else {
             synchronous
                 .as_mut()
                 .unwrap()
-                .get_frame_into(&mut frame)
-                .map(|()| crate::frame_feed::Stamp {
-                    sequence: frame_idx,
-                    requested: capture_start,
-                    delivered: Instant::now(),
+                .frame_view(&mut frame)
+                .map(|view| {
+                    let stamp = crate::frame_feed::Stamp {
+                        sequence: frame_idx,
+                        requested: capture_start,
+                        delivered: Instant::now(),
+                    };
+                    (stamp, view)
                 })
         };
-        let stamp = match read {
+        let (stamp, frame) = match read {
             Ok(stamp) => stamp,
             Err(err) => {
                 on_frame_error(&mut robot, &mut motor, &mut arm);
@@ -632,57 +676,126 @@ pub fn run_tennis_hunter(
             .saturating_sub(1);
         previous_sequence = stamp.sequence;
         let capture_us = capture_start.elapsed().as_micros() as i64;
-        let log_frame = servo_log() || frame_idx == 1 || frame_idx % 30 == 0;
+        let log_frame = servo_log() || frame_idx == 1 || frame_idx.is_multiple_of(30);
         robot.enc_poll_div = robot.enc_poll_div.wrapping_add(1);
 
         // ── 3) 桶流程进行中 (Find / Approaching / Braking): 独占本帧跑 LUT 桶检测(不跑 YOLO)。
         if robot.bucket.is_active() {
             let now = Instant::now();
             poll_pending_lift_verify(&mut robot, &mut motor, &mut arm, now, &cfg);
+            if std::mem::take(&mut robot.needs_fresh_capture) {
+                recent_bucket = None;
+                fresh_after = Instant::now();
+                prev_offset = None;
+                continue;
+            }
             if !robot.bucket.is_active() {
+                prev_offset = None;
+                continue;
+            }
+            poll_transport_drop_verify(&mut robot, &mut motor, &mut arm, Instant::now(), &cfg);
+            if std::mem::take(&mut robot.needs_fresh_capture) {
+                recent_bucket = None;
+                fresh_after = Instant::now();
                 prev_offset = None;
                 continue;
             }
             let control_start = Instant::now();
             let prev_phase = robot.bucket.phase();
-            let outcome = robot.bucket.step_with_vision(
-                bucket::FrameView {
-                    pixels: &frame.pixels,
-                    width: frame.width as i32,
-                    height: frame.height as i32,
-                    planar: crate::camera::PlanarFormat::I422,
-                },
+            let moving = motor.is_commanding_motion();
+            let run_yolo = robot.bucket.needs_yolo(&cfg.bucket, has_bucket);
+            let job = if run_yolo && cfg.chassis.async_tpu {
+                Some(model.start_forward_async(&frame))
+            } else {
+                None
+            };
+            let tick_sum = if cfg.chassis.use_encoder_odom
+                && motor.encoder_poll_ready()
+                && (matches!(prev_phase, BucketPhase::Braking { .. })
+                    || (matches!(prev_phase, BucketPhase::Approaching)
+                        && cfg.bucket.instant_stop_release
+                        && robot
+                            .bucket
+                            .last_area()
+                            .is_some_and(|area| area >= cfg.bucket.area_brake))
+                    || (matches!(prev_phase, BucketPhase::Find) && cfg.bucket.prior_turn_deg > 0.0)
+                    || robot.enc_poll_div.is_multiple_of(2))
+            {
+                motor.read_encoder().ok().map(|(left, right)| {
+                    robot
+                        .odom
+                        .update_timed(left, right, &cfg.chassis, cfg.motor.ppr, Instant::now())
+                        .2
+                })
+            } else {
+                None
+            };
+            let view = bucket::FrameView {
+                pixels: frame.pixels,
+                width: frame.width as i32,
+                height: frame.height as i32,
+                planar: crate::camera::PlanarFormat::I422,
+            };
+            let candidate = if run_yolo {
+                let result = match job {
+                    Some(Ok(job)) => {
+                        thread::yield_now();
+                        model.wait_forward_async_into(job, inference, None, &mut detections)
+                    }
+                    Some(Err(error)) => Err(error),
+                    None => model.infer_timed_into(&frame, inference, None, &mut detections),
+                };
+                if let Err(error) = result {
+                    on_frame_error(&mut robot, &mut motor, &mut arm);
+                    prev_offset = None;
+                    eprintln!("[bucket] inference failed: {error}");
+                    continue;
+                }
+                bucket::verified_yolo_bucket(
+                    view,
+                    &detections,
+                    robot.bucket.previous_result(),
+                    &cfg.bucket,
+                )
+            } else {
+                None
+            };
+            let poll_now = Instant::now();
+            let healthy = usable_pose(&robot, &motor, &cfg, poll_now);
+            let pose_ok = pose_trusted(&robot, &motor, &cfg);
+            let stopped = bucket_stop_confirmed(prev_phase, &robot.odom, healthy, &cfg, poll_now);
+            let outcome = robot.bucket.step_with_hybrid(
+                view,
                 &mut motor,
                 &mut arm,
-                now,
+                poll_now,
                 &mut vision,
+                &cfg.bucket,
+                has_bucket,
+                candidate,
+                stopped,
+                pose_ok.then_some(robot.odom.theta_rad),
             );
-            // 刚进入松爪阶段时，把当前位置记为桶的世界坐标。
-            if !matches!(prev_phase, BucketPhase::DepositRelease { .. })
+            if pose_ok
+                && !matches!(prev_phase, BucketPhase::DepositRelease { .. })
                 && matches!(robot.bucket.phase(), BucketPhase::DepositRelease { .. })
             {
                 robot.odom.record_bucket_here();
             }
-            // 编码器里程计 + 追桶堵转脱困(以 Motor 实际下发的运动指令为准，避免刹车/等待期误报)。
-            if cfg.chassis.use_encoder_odom
-                && motor.encoder_poll_ready()
-                && robot.enc_poll_div % 2 == 0
-            {
-                if let Ok((l, r)) = motor.read_encoder() {
-                    let poll_now = Instant::now();
-                    let (_, _, tick_sum) =
-                        robot.odom.update_timed(l, r, &cfg.chassis, cfg.motor.ppr, poll_now);
-                    if robot.odom.check_stall(
-                        motor.is_commanding_motion(),
-                        tick_sum,
-                        poll_now,
-                        cfg.chassis.stall_timeout_ms,
-                    ) {
-                        execute_stall_escape(&mut motor, &cfg);
-                        fresh_after = Instant::now();
-                        recent_bucket = None;
-                    }
+            if let Some(ticks) = tick_sum.filter(|_| pose_ok) {
+                if robot.odom.check_stall(
+                    moving && motor.is_commanding_motion(),
+                    ticks,
+                    poll_now,
+                    cfg.chassis.stall_timeout_ms,
+                ) {
+                    execute_stall_escape(&mut robot, &mut motor, &mut arm, &cfg);
                 }
+            }
+            if std::mem::take(&mut robot.needs_fresh_capture) {
+                fresh_after = Instant::now();
+                recent_bucket = None;
+                prev_offset = None;
             }
             let control_time = control_start.elapsed();
             if log_frame {
@@ -728,7 +841,7 @@ pub fn run_tennis_hunter(
                 prev_offset = None;
                 recent_bucket = None;
                 fresh_after = Instant::now();
-                reset_after_bucket(&mut robot, Instant::now(), &cfg);
+                reset_after_bucket(&mut robot, &motor, Instant::now(), &cfg);
             }
             continue;
         }
@@ -737,12 +850,16 @@ pub fn run_tennis_hunter(
         let image_w = frame.width as i32;
         let image_h = frame.height as i32;
         let interval = cfg.bucket.hint_interval_frames as u64;
-        let should_hint = interval > 0
-            && frame_idx % interval == 0
+        let should_hint = !hybrid_bucket
+            && interval > 0
+            && frame_idx.is_multiple_of(interval)
             && matches!(robot.grab_phase, GrabPhase::Idle);
         let poll_enc = cfg.chassis.use_encoder_odom
             && motor.encoder_poll_ready()
-            && (cfg.chassis.async_tpu || robot.enc_poll_div % 2 == 0);
+            && (cfg.chassis.async_tpu
+                || cfg.chassis.vel_pi_kp > 0.0
+                || cfg.chassis.reverse_brake_ms > 0
+                || robot.enc_poll_div.is_multiple_of(2));
         let mut odom_sample: Option<(f32, i32)> = None;
         let mut timing = InferTiming::default();
 
@@ -753,7 +870,7 @@ pub fn run_tennis_hunter(
                     // 并主动让出单核时间片给采集线程完成 USB 帧拷入。
                     if should_hint {
                         if let Some(target) = vision.detect(
-                            &frame.pixels,
+                            frame.pixels,
                             image_w,
                             image_h,
                             crate::camera::PlanarFormat::I422,
@@ -779,7 +896,7 @@ pub fn run_tennis_hunter(
                     thread::yield_now();
                     model.wait_forward_async_into(
                         job,
-                        config.inference,
+                        inference,
                         Some(&mut timing),
                         &mut detections,
                     )
@@ -789,7 +906,7 @@ pub fn run_tennis_hunter(
         } else {
             if should_hint {
                 if let Some(target) = vision.detect(
-                    &frame.pixels,
+                    frame.pixels,
                     image_w,
                     image_h,
                     crate::camera::PlanarFormat::I422,
@@ -801,17 +918,14 @@ pub fn run_tennis_hunter(
             }
             if poll_enc {
                 if let Ok((l, r)) = motor.read_encoder() {
-                    let (_, dth, tick_sum) = robot.odom.update_timed(
-                        l,
-                        r,
-                        &cfg.chassis,
-                        cfg.motor.ppr,
-                        Instant::now(),
-                    );
+                    let (_, dth, tick_sum) =
+                        robot
+                            .odom
+                            .update_timed(l, r, &cfg.chassis, cfg.motor.ppr, Instant::now());
                     odom_sample = Some((dth, tick_sum));
                 }
             }
-            model.infer_timed_into(&frame, config.inference, Some(&mut timing), &mut detections)
+            model.infer_timed_into(&frame, inference, Some(&mut timing), &mut detections)
         };
         let preprocess_us = timing.preprocess_us;
 
@@ -839,6 +953,21 @@ pub fn run_tennis_hunter(
             prev_offset = None;
             continue;
         }
+        if hybrid_bucket {
+            if let Some(bucket) = bucket::verified_yolo_bucket(
+                bucket::FrameView {
+                    pixels: frame.pixels,
+                    width: frame.width as i32,
+                    height: frame.height as i32,
+                    planar: crate::camera::PlanarFormat::I422,
+                },
+                &detections,
+                None,
+                &cfg.bucket,
+            ) {
+                recent_bucket = Some((Instant::now(), (bucket.cx - image_w / 2).signum()));
+            }
+        }
         let invalidates_capture = matches!(robot.grab_phase, GrabPhase::Backoff)
             || (matches!(robot.grab_phase, GrabPhase::Turn) && cfg.grab.grab_turn_count > 0);
         let control_start = Instant::now();
@@ -853,6 +982,8 @@ pub fn run_tennis_hunter(
             &mut arm,
         );
 
+        let odom_sample = odom_sample
+            .filter(|_| !robot.needs_fresh_capture && pose_trusted(&robot, &motor, &cfg));
         // 追球期若进入原地盲搜旋转，清除过期的视觉桶提示并累加 360° 扫描角。
         if robot.miss_count > cfg.grab.lost_grace_frames {
             recent_bucket = None;
@@ -867,7 +998,7 @@ pub fn run_tennis_hunter(
                 Instant::now(),
                 cfg.chassis.stall_timeout_ms,
             ) {
-                execute_stall_escape(&mut motor, &cfg);
+                execute_stall_escape(&mut robot, &mut motor, &mut arm, &cfg);
                 fresh_after = Instant::now();
                 recent_bucket = None;
                 prev_offset = None;
@@ -875,19 +1006,20 @@ pub fn run_tennis_hunter(
         }
 
         if !was_bucket && robot.bucket.is_active() {
-            apply_bucket_start_hint(&mut robot, &mut recent_bucket);
+            apply_bucket_start_hint(&mut robot, &mut recent_bucket, &motor);
         }
         if let Some(trace) = &mut trace {
             trace.sample(
                 stamp.sequence,
                 phase_label(&robot),
                 capture_us,
-                timing.forward_us as i64,
+                timing.forward_us,
                 stamp.delivered.elapsed().as_micros(),
                 robot.gate.ema,
             );
         }
-        if invalidates_capture || std::mem::take(&mut robot.needs_fresh_capture) {
+        if std::mem::take(&mut robot.needs_fresh_capture) || invalidates_capture {
+            prev_offset = None;
             recent_bucket = None;
             fresh_after = Instant::now();
         }
@@ -954,6 +1086,7 @@ impl BallTrack {
             height,
             grace,
             recovery_max_area,
+            0.0,
             None,
             Instant::now(),
         )
@@ -967,6 +1100,7 @@ impl BallTrack {
         height: i32,
         grace: i32,
         recovery_max_area: Option<f32>,
+        ball_conf: f32,
         odom: Option<&Odometry>,
         now: Instant,
     ) -> Option<&'a Detection> {
@@ -981,6 +1115,7 @@ impl BallTrack {
                 })
                 && item.score.is_finite()
                 && item.score > 0.0
+                && item.score >= ball_conf
                 && bbox.w > 0.0
                 && bbox.h > 0.0
                 && bbox.w <= width as f32
@@ -1009,8 +1144,10 @@ impl BallTrack {
         } else {
             if config::get().chassis.multi_ball {
                 valid.clone().max_by(|a, b| {
-                    let sa = cooled_acquisition_score(a, width, height, detections, odom, now);
-                    let sb = cooled_acquisition_score(b, width, height, detections, odom, now);
+                    let sa =
+                        cooled_acquisition_score(a, width, height, detections, ball_conf, odom, now);
+                    let sb =
+                        cooled_acquisition_score(b, width, height, detections, ball_conf, odom, now);
                     sa.total_cmp(&sb)
                 })
             } else {
@@ -1077,7 +1214,13 @@ fn phase_label(robot: &RobotState) -> &'static str {
     }
 }
 
-fn acquisition_score(item: &Detection, width: i32, height: i32, others: &[Detection]) -> f32 {
+fn acquisition_score(
+    item: &Detection,
+    width: i32,
+    height: i32,
+    others: &[Detection],
+    ball_conf: f32,
+) -> f32 {
     let bbox = item.bbox;
     let width = width as f32;
     let height = height as f32;
@@ -1087,7 +1230,9 @@ fn acquisition_score(item: &Detection, width: i32, height: i32, others: &[Detect
     let crowded = others.iter().any(|other| {
         !std::ptr::eq(other, item)
             && other.cls == 0
+            && other.score.is_finite()
             && other.score > 0.0
+            && other.score >= ball_conf
             && (other.bbox.x - bbox.x).abs() < (bbox.w + other.bbox.w) * 0.58
             && (other.bbox.y - bbox.y).abs() < (bbox.h + other.bbox.h) * 0.58
     });
@@ -1096,13 +1241,49 @@ fn acquisition_score(item: &Detection, width: i32, height: i32, others: &[Detect
 }
 
 fn grab_phase_needs_vision(phase: GrabPhase) -> bool {
-    matches!(
-        phase,
-        GrabPhase::Idle | GrabPhase::Backoff | GrabPhase::BackoffSettle { .. } | GrabPhase::Turn
-    )
+    matches!(phase, GrabPhase::Idle | GrabPhase::BackoffSettle { .. })
 }
 
-fn reset_after_bucket(robot: &mut RobotState, now: Instant, cfg: &config::Config) {
+fn bucket_stop_confirmed(
+    phase: BucketPhase,
+    odom: &Odometry,
+    healthy: bool,
+    cfg: &config::Config,
+    now: Instant,
+) -> bool {
+    let BucketPhase::Braking { started, .. } = phase else {
+        return false;
+    };
+    healthy
+        && cfg.bucket.instant_stop_release
+        && cfg.chassis.stop_v_mm_s > 0.0
+        && odom.velocity_updated_after(started)
+        && odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+}
+
+fn usable_pose(robot: &RobotState, motor: &Motor, cfg: &config::Config, now: Instant) -> bool {
+    cfg.chassis.use_encoder_odom
+        && motor.encoder_healthy()
+        && robot
+            .odom
+            .has_fresh_velocity(now, Duration::from_millis(160))
+}
+
+/// Pose `(x, y, theta)` is trustworthy whenever odometry is enabled, the encoder link
+/// is healthy and at least one sample was integrated. Unlike [`usable_pose`] this does
+/// NOT require a fresh velocity sample: the non-vision arm phases do not poll the
+/// encoder for ~1 s while the chassis stands still, and the pose stays correct because
+/// the next poll integrates the absolute tick delta. Use this for map / cooldown /
+/// bucket-memory / heading features; use `usable_pose` for velocity-based control.
+fn pose_trusted(robot: &RobotState, motor: &Motor, cfg: &config::Config) -> bool {
+    cfg.chassis.use_encoder_odom && motor.encoder_healthy() && robot.odom.has_pose()
+}
+
+fn reset_after_bucket(robot: &mut RobotState, motor: &Motor, now: Instant, cfg: &config::Config) {
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
+    robot.last_transport_verify = None;
+    robot.transport_miss_streak = 0;
     robot.status = RobotStatus::ChaseTennis;
     robot.miss_count = 0;
     robot.gate.reset();
@@ -1116,23 +1297,26 @@ fn reset_after_bucket(robot: &mut RobotState, now: Instant, cfg: &config::Config
     robot.explore_until = None;
     robot.deposit_backoff_origin = None;
     robot.odom.reset_sweep();
-    robot.next_search_hint = if cfg.chassis.arena_map
-        && cfg.chassis.multi_ball
-        && cfg.chassis.use_encoder_odom
-    {
-        robot.arena_map.nearest_ball_turn_hint(&robot.odom, now)
-    } else {
-        None
-    };
+    robot.next_search_hint =
+        if cfg.chassis.arena_map && cfg.chassis.multi_ball && pose_trusted(robot, motor, cfg) {
+            robot.arena_map.nearest_ball_turn_hint(&robot.odom, now)
+        } else {
+            None
+        };
 }
 
-fn apply_bucket_start_hint(robot: &mut RobotState, recent_bucket: &mut Option<(Instant, i32)>) {
+fn apply_bucket_start_hint(
+    robot: &mut RobotState,
+    recent_bucket: &mut Option<(Instant, i32)>,
+    motor: &Motor,
+) {
+    let trust_pose = pose_trusted(robot, motor, &config::get());
     if let Some((_, direction)) = recent_bucket
         .take()
         .filter(|(seen, _)| seen.elapsed() < Duration::from_secs(4))
     {
         robot.bucket.set_hint(direction);
-    } else if let Some(direction) = robot.odom.bucket_turn_hint() {
+    } else if let Some(direction) = robot.odom.bucket_turn_hint().filter(|_| trust_pose) {
         robot.bucket.set_hint(direction);
     }
 }
@@ -1152,7 +1336,86 @@ fn poll_pending_lift_verify(
     }
     robot.pending_lift_verify = None;
     let verdict = arm.verify();
-    handle_lift_verify_result(robot, motor, arm, now, cfg, verdict);
+    handle_lift_verify_result(robot, motor, arm, Instant::now(), cfg, verdict);
+}
+
+fn poll_transport_drop_verify(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    arm: &mut Arm,
+    now: Instant,
+    cfg: &config::Config,
+) {
+    if robot.pending_lift_verify.is_some()
+        || !cfg.arm.grab_verify
+        || cfg.bucket.transport_verify_ms == 0
+        || !matches!(
+            robot.bucket.phase(),
+            BucketPhase::Find | BucketPhase::Approaching
+        )
+        // A PRAD poll can block up to 2x40 ms while the last wheel command stays latched.
+        // Never go blind inside the bucket brake zone, where that coast could hit the rim.
+        || (matches!(robot.bucket.phase(), BucketPhase::Approaching)
+            && robot
+                .bucket
+                .last_area()
+                .is_some_and(|area| area >= cfg.bucket.area_brake))
+    {
+        return;
+    }
+    let last = *robot.last_transport_verify.get_or_insert(now);
+    if now.saturating_duration_since(last) < Duration::from_millis(cfg.bucket.transport_verify_ms) {
+        return;
+    }
+    let dropped = transport_dropped(&mut robot.transport_miss_streak, || {
+        arm.verify_once_fast(Duration::from_millis(40), &cfg.arm)
+    });
+    robot.last_transport_verify = Some(now.max(Instant::now()));
+    if dropped {
+        abort_transport(robot, motor, arm, cfg);
+    }
+}
+fn transport_dropped(streak: &mut u8, mut read: impl FnMut() -> GrabVerdict) -> bool {
+    match read() {
+        GrabVerdict::Held { .. } => {
+            *streak = 0;
+            false
+        }
+        GrabVerdict::Unknown => false,
+        GrabVerdict::Missed { .. } => {
+            *streak = 1;
+            if matches!(read(), GrabVerdict::Missed { .. }) {
+                *streak = 2;
+                true
+            } else {
+                *streak = 0;
+                false
+            }
+        }
+    }
+}
+fn abort_transport(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, cfg: &config::Config) {
+    eprintln!("[bucket] transport drop detected -> abort bucket & recover ball");
+    robot.bucket.abort();
+    motor.brake();
+    arm.grab_pos();
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
+    robot.gate.reset();
+    robot.prev_ema = None;
+    robot.miss_count = 0;
+    robot.track = BallTrack::default();
+    robot.steer_phase = SteerPhase::Straight;
+    robot.last_transport_verify = None;
+    robot.transport_miss_streak = 0;
+    robot.search_since = None;
+    robot.explore_until = None;
+    robot.deposit_backoff_origin = None;
+    robot.odom.reset_sweep();
+    robot.grab_phase = GrabPhase::Homing {
+        until: Instant::now() + Duration::from_millis(cfg.grab.grab_home_ms),
+    };
+    robot.needs_fresh_capture = true;
 }
 
 fn maybe_miss_backoff(robot: &mut RobotState, motor: &mut Motor, cfg: &config::Config) {
@@ -1164,8 +1427,8 @@ fn maybe_miss_backoff(robot: &mut RobotState, motor: &mut Motor, cfg: &config::C
     }
 }
 
-fn remove_grabbed_ball_from_map(robot: &mut RobotState, cfg: &config::Config) {
-    if cfg.chassis.arena_map && cfg.chassis.multi_ball && cfg.chassis.use_encoder_odom {
+fn remove_grabbed_ball_from_map(robot: &mut RobotState, motor: &Motor, cfg: &config::Config) {
+    if cfg.chassis.arena_map && cfg.chassis.multi_ball && pose_trusted(robot, motor, cfg) {
         let dist = approx_ball_dist_mm(robot.last_ball_area.max(cfg.grab.grab_area));
         let (bx, by) = robot.odom.project_ball(dist, robot.last_ball_bearing);
         robot.arena_map.remove_near(bx, by);
@@ -1180,15 +1443,20 @@ fn handle_lift_verify_result(
     cfg: &config::Config,
     verdict: GrabVerdict,
 ) {
+    robot.last_transport_verify = None;
+    robot.transport_miss_streak = 0;
     if matches!(verdict, GrabVerdict::Missed { .. })
         || (matches!(verdict, GrabVerdict::Unknown) && cfg.arm.grab_verify)
     {
         eprintln!("[grab] concurrent lift verify {verdict:?} -> abort bucket & resume chase");
-        record_grab_miss(robot, now, cfg);
+        record_grab_miss(robot, motor, now, cfg);
         robot.bucket.abort();
         motor.brake();
         arm.grab_pos();
         maybe_miss_backoff(robot, motor, cfg);
+        robot.vel_pi.reset();
+        robot.reverse_braked = false;
+        robot.prev_ema = None;
         robot.gate.reset();
         robot.steer_phase = SteerPhase::Straight;
         robot.grab_phase = GrabPhase::Homing {
@@ -1199,13 +1467,24 @@ fn handle_lift_verify_result(
     }
 }
 
-fn execute_stall_escape(motor: &mut Motor, cfg: &config::Config) {
+fn execute_stall_escape(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    arm: &mut Arm,
+    cfg: &config::Config,
+) {
+    if take_lowered_arm(robot) {
+        arm.grab_pos();
+    }
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
     eprintln!("[odom] chassis stall detected -> executing escape maneuver");
     let back = -cfg.chassis.backward_speed;
     drive_for(motor, back, back, 250);
     let spin = cfg.chassis.idle_speed;
     drive_for(motor, spin, -spin, 250);
     motor.brake();
+    robot.needs_fresh_capture = true;
 }
 
 fn approx_ball_dist_mm(area_ratio: f32) -> f32 {
@@ -1223,14 +1502,17 @@ fn cooled_acquisition_score(
     width: i32,
     height: i32,
     others: &[Detection],
+    ball_conf: f32,
     odom: Option<&Odometry>,
     now: Instant,
 ) -> f32 {
-    let base = acquisition_score(item, width, height, others);
+    let base = acquisition_score(item, width, height, others, ball_conf);
     if let Some(odom) = odom {
         let area = ball_area_ratio(item, width, height);
-        let (bx, by) =
-            odom.project_ball(approx_ball_dist_mm(area), ball_bearing_rad(item.bbox.x, width));
+        let (bx, by) = odom.project_ball(
+            approx_ball_dist_mm(area),
+            ball_bearing_rad(item.bbox.x, width),
+        );
         if odom.is_cooled_down(bx, by, now) {
             return base * 0.15;
         }
@@ -1239,27 +1521,40 @@ fn cooled_acquisition_score(
     base
 }
 
-fn record_grab_miss(robot: &mut RobotState, now: Instant, cfg: &config::Config) {
+fn record_grab_miss(robot: &mut RobotState, motor: &Motor, now: Instant, cfg: &config::Config) {
     robot.consecutive_misses = robot.consecutive_misses.saturating_add(1);
-    if cfg.chassis.multi_ball && cfg.grab.cooldown_sec > 0 && robot.consecutive_misses >= 2 {
+    if cfg.chassis.multi_ball
+        && cfg.grab.cooldown_sec > 0
+        && robot.consecutive_misses >= 2
+        && pose_trusted(robot, motor, cfg)
+    {
         let dist = approx_ball_dist_mm(robot.last_ball_area.max(cfg.grab.grab_area));
         let (bx, by) = robot.odom.project_ball(dist, robot.last_ball_bearing);
         robot
             .odom
             .add_cooldown(bx, by, now, Duration::from_secs(cfg.grab.cooldown_sec));
         robot.consecutive_misses = 0;
-        eprintln!("[odom] repeated miss near ({bx:.0},{by:.0})mm -> cooldown {}s", cfg.grab.cooldown_sec);
+        eprintln!(
+            "[odom] repeated miss near ({bx:.0},{by:.0})mm -> cooldown {}s",
+            cfg.grab.cooldown_sec
+        );
     }
 }
 
+fn take_lowered_arm(robot: &mut RobotState) -> bool {
+    robot.arm_pre_lowered_at.take().is_some() | robot.arm_lower_finish_at.take().is_some()
+}
+
 fn on_frame_error(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm) {
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
     motor.brake();
     robot.gate.reset();
     robot.prev_ema = None;
     robot.track = BallTrack::default();
     robot.bucket.frame_error();
     robot.steer_phase = SteerPhase::Straight;
-    if robot.arm_pre_lowered_at.take().is_some() {
+    if take_lowered_arm(robot) {
         arm.grab_pos();
     }
     if matches!(
@@ -1357,17 +1652,21 @@ fn handle_detections(
 
     // 抓取序列进行中:主循环照常取帧/推理/打日志,这里只按时间戳推进各阶段;
     // 但每帧仍观测面积 —— Backoff 到期的闭环复判要用(只测量,不转向)。
-    let odom_ref = (cfg.chassis.multi_ball && (cfg.grab.cooldown_sec > 0 || cfg.chassis.arena_map))
-        .then_some(&robot.odom);
+    let pose_valid = usable_pose(robot, motor, &cfg, now);
+    let pose_ok = pose_trusted(robot, motor, &cfg);
+    let odom_ref =
+        (pose_ok && cfg.chassis.multi_ball && (cfg.grab.cooldown_sec > 0 || cfg.chassis.arena_map))
+            .then_some(&robot.odom);
     if cfg.chassis.arena_map
         && cfg.chassis.multi_ball
-        && cfg.chassis.use_encoder_odom
+        && pose_ok
         && matches!(robot.grab_phase, GrabPhase::Idle)
     {
         for item in detections {
             if item.cls == 0
                 && item.score.is_finite()
                 && item.score > 0.0
+                && item.score >= robot.ball_conf
                 && item.bbox.w > 0.0
                 && item.bbox.h > 0.0
             {
@@ -1386,14 +1685,15 @@ fn handle_detections(
         image_h,
         cfg.grab.lost_grace_frames,
         robot.blocked_clip.then_some(cfg.grab.grab_area_max),
+        robot.ball_conf,
         odom_ref,
         now,
     );
     if !matches!(robot.grab_phase, GrabPhase::Idle) {
         if matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }) {
-            robot.settle_samples.observe(selected.map(|item| {
-                effective_ball_area_ratio(item, image_w, image_h, &cfg)
-            }));
+            robot.settle_samples.observe(
+                selected.map(|item| effective_ball_area_ratio(item, image_w, image_h, &cfg)),
+            );
         }
         if let Some(b) = selected {
             let (raw, fatal_clip) = effective_ball_area_ratio(b, image_w, image_h, &cfg);
@@ -1418,6 +1718,8 @@ fn handle_detections(
         robot.prev_ema = None;
         robot.steer_phase = SteerPhase::Straight;
         robot.miss_count = robot.miss_count.saturating_add(1);
+        robot.vel_pi.reset();
+        robot.reverse_braked = false;
 
         if robot.miss_count <= cfg.grab.lost_grace_frames {
             // 宽限期内:刚才还看得到球,先停住等它重现,别急着盲搜。
@@ -1427,7 +1729,7 @@ fn handle_detections(
             );
             motor.standby();
         } else {
-            if robot.arm_pre_lowered_at.take().is_some() {
+            if take_lowered_arm(robot) {
                 arm.grab_pos();
             }
             robot.status = RobotStatus::ChaseTennis;
@@ -1445,7 +1747,7 @@ fn handle_detections(
                 let start = *robot.search_since.get_or_insert(now);
                 let swept_time = now.saturating_duration_since(start)
                     >= Duration::from_millis(cfg.chassis.explore_sweep_ms);
-                let swept_odom = cfg.chassis.use_encoder_odom && robot.odom.swept_full_circle();
+                let swept_odom = pose_ok && robot.odom.swept_full_circle();
                 if swept_time || swept_odom {
                     let drive_ms = cfg.chassis.explore_drive_ms.max(200);
                     robot.explore_until = Some(now + Duration::from_millis(drive_ms));
@@ -1477,6 +1779,9 @@ fn handle_detections(
     robot.blocked_clip = false;
     let (area_ratio, fatal_clip) = effective_ball_area_ratio(best, image_w, image_h, &cfg);
     if robot.track.consecutive == 1 && fatal_clip {
+        if !robot.gate.engaged && take_lowered_arm(robot) {
+            arm.grab_pos();
+        }
         robot.gate.reset();
         robot.prev_ema = None;
         motor.brake();
@@ -1530,7 +1835,7 @@ fn handle_detections(
             "[grab] ball bottom clipped (ema={:.3}), backing off",
             robot.gate.ema
         );
-        if robot.arm_pre_lowered_at.take().is_some() {
+        if take_lowered_arm(robot) {
             arm.grab_pos();
         }
         robot.status = RobotStatus::GrabTennis;
@@ -1541,25 +1846,35 @@ fn handle_detections(
     }
 
     // 确认驻留:时间窗到点、动态稳态连续满足，或编码器确认车体已物理停稳即交接抓取。
-    let mut fired = robot
-        .gate
-        .step_with_motion(centered, ball_cx, best.bbox.w.round() as i32, &cfg, now);
+    let mut fired =
+        robot
+            .gate
+            .step_with_motion(centered, ball_cx, best.bbox.w.round() as i32, &cfg, now);
     if !fired
         && robot.gate.engaged
         && centered
         && cfg.chassis.use_encoder_odom
         && cfg.chassis.stop_v_mm_s > 0.0
-        && robot.gate.since.is_some_and(|s| robot.odom.velocity_updated_after(s))
-        && robot.odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+        && motor.encoder_healthy()
+        && robot
+            .gate
+            .since
+            .is_some_and(|s| robot.odom.velocity_updated_after(s))
+        && robot
+            .odom
+            .is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
     {
         fired = true;
     }
     if robot.gate.engaged && centered {
+        robot.vel_pi.reset();
         robot.status = RobotStatus::GrabTennis;
         robot.steer_phase = SteerPhase::Straight;
         motor.brake();
         if fired {
             start_grab(robot, robot.gate.ema);
+        } else {
+            maybe_brake_lower_finish(robot, arm, &cfg, now, centered, fatal_clip);
         }
         return Some(offset);
     }
@@ -1571,20 +1886,21 @@ fn handle_detections(
         now,
         cfg.chassis.brake_lookahead_ms,
     );
+    let mut brake_cfg = cfg;
+    brake_cfg.chassis.use_encoder_odom = pose_valid;
     let area_pre_brake = should_pre_brake(
         robot.gate.ema,
         speed_area,
         centered,
         &robot.odom,
-        &cfg,
+        &brake_cfg,
         now,
     );
     if area_pre_brake {
-        robot.steer_phase = SteerPhase::Straight;
-        robot.last_steer_time = None;
-        motor.brake();
+        pre_brake_actions(robot, motor, arm, &cfg, now, centered, fatal_clip);
         return Some(offset);
     }
+    settle_lowered_arm_for_creep(robot, arm, &cfg, now, centered, fatal_clip);
     servo_step(
         offset,
         prev_offset,
@@ -1595,6 +1911,105 @@ fn handle_detections(
         motor,
     );
     Some(offset)
+}
+
+fn reverse_pulse(chassis: &config::ChassisConfig) -> (i32, u64) {
+    (
+        -chassis.reverse_brake_speed.clamp(15, 45),
+        chassis.reverse_brake_ms.min(80),
+    )
+}
+
+/// The car left the pre-brake window after `lower_finish` already put the claw on the
+/// floor (typically it stopped a little short of `grab_area` and must creep in).
+/// - Still centered inside the finish zone: keep the claw down and creep straight in
+///   (the open claw slides around the ball; no wasted re-lowering time).
+/// - Otherwise (re-centering turn / area fell back): never sweep or turn with the claw
+///   on the floor -- return to the 70% pre-lower hover and restart its physical timer,
+///   instead of the old full `grab_pos()` lift that threw away ~0.5-1 s of arm travel.
+fn settle_lowered_arm_for_creep(
+    robot: &mut RobotState,
+    arm: &mut Arm,
+    cfg: &config::Config,
+    now: Instant,
+    centered: bool,
+    fatal_clip: bool,
+) {
+    if robot.arm_lower_finish_at.is_none() {
+        return;
+    }
+    if centered && !fatal_clip && robot.gate.ema >= cfg.arm.brake_lower_finish_area {
+        return;
+    }
+    robot.arm_lower_finish_at = None;
+    arm.pre_lower();
+    robot.arm_pre_lowered_at = Some(now);
+}
+fn maybe_brake_lower_finish(
+    robot: &mut RobotState,
+    arm: &mut Arm,
+    cfg: &config::Config,
+    now: Instant,
+    centered: bool,
+    fatal_clip: bool,
+) {
+    if cfg.arm.brake_lower_finish_area > 0.0
+        && cfg.grab.grab_turn_count == 0
+        && robot.arm_lower_finish_at.is_none()
+        && robot.arm_pre_lowered_at.is_some_and(|started| {
+            now.saturating_duration_since(started)
+                >= Duration::from_millis(cfg.arm.pre_lower_finish_ms.max(100) as u64)
+        })
+        && centered
+        && !fatal_clip
+        && robot.gate.ema >= cfg.arm.brake_lower_finish_area
+        && robot.gate.ema < cfg.grab.grab_area_max
+    {
+        arm.lower_finish();
+        robot.arm_lower_finish_at = Some(now);
+    }
+}
+
+fn pre_brake_actions(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    arm: &mut Arm,
+    cfg: &config::Config,
+    now: Instant,
+    centered: bool,
+    fatal_clip: bool,
+) {
+    robot.steer_phase = SteerPhase::Straight;
+    robot.last_steer_time = None;
+    robot.vel_pi.reset();
+    let chassis = &cfg.chassis;
+    let mut did_reverse_brake = false;
+    if !robot.reverse_braked
+        // Never kick the chassis backwards with the claw already on the floor.
+        && robot.arm_lower_finish_at.is_none()
+        && chassis.reverse_brake_ms > 0
+        && chassis.reverse_brake_speed > 0
+        && chassis.use_encoder_odom
+        && motor.encoder_healthy()
+        && robot
+            .odom
+            .has_fresh_velocity(now, Duration::from_millis(160))
+        && robot.odom.v_mm_s >= chassis.reverse_brake_min_v_mm_s.max(0.0)
+        && robot.odom.v_mm_s > 0.0
+    {
+        let (speed, duration) = reverse_pulse(chassis);
+        drive_for(motor, speed, speed, duration);
+        robot.reverse_braked = true;
+        robot.needs_fresh_capture = true;
+        did_reverse_brake = true;
+    }
+    motor.brake();
+    let brake_now = if did_reverse_brake {
+        Instant::now()
+    } else {
+        now
+    };
+    maybe_brake_lower_finish(robot, arm, cfg, brake_now, centered, fatal_clip);
 }
 
 fn should_pre_brake(
@@ -1639,9 +2054,22 @@ fn servo_step(
     motor: &mut Motor,
 ) {
     let cfg = config::get();
-    servo_step_with_cfg(offset, prev_offset, image_w, area_ratio, engaged, robot, motor, &cfg);
+    servo_step_with_cfg(
+        offset,
+        prev_offset,
+        image_w,
+        area_ratio,
+        engaged,
+        robot,
+        motor,
+        &cfg,
+    );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Control inputs and device handles are passed explicitly"
+)]
 fn servo_step_with_cfg(
     offset: i32,
     prev_offset: Option<i32>,
@@ -1654,12 +2082,20 @@ fn servo_step_with_cfg(
 ) {
     let chassis = cfg.chassis;
     let now = Instant::now();
+    let forward = if engaged {
+        robot.vel_pi.reset();
+        0
+    } else {
+        closed_loop_forward_speed(
+            area_ratio,
+            cfg,
+            motor.encoder_healthy(),
+            &robot.odom,
+            &mut robot.vel_pi,
+            now,
+        )
+    };
     if chassis.pd_kp > 0.0 {
-        let forward = if engaged {
-            0
-        } else {
-            approach_speed_with_cfg(area_ratio, cfg).clamp(0, 100)
-        };
         if forward > 0 {
             // 连续 PD 全程贯通直达 grab_area，彻底消除 turn_inplace_area 处的 bang-bang 脉冲切换。
             let elapsed = robot
@@ -1668,6 +2104,7 @@ fn servo_step_with_cfg(
                 .map(|last| now.saturating_duration_since(last));
             let (left, right) =
                 pd_wheel_speeds(offset, prev_offset, image_w, forward, elapsed, &chassis);
+            robot.reverse_braked = false;
             motor.drive(left, right);
             robot.steer_phase = SteerPhase::Straight;
             return;
@@ -1697,7 +2134,6 @@ fn servo_step_with_cfg(
     robot.last_steer_time = None;
     advance_steer_phase(robot, offset, prev_offset, image_w, area_ratio, now);
 
-    let forward = straight_forward(area_ratio, engaged);
     // 脉冲的前进分量:远处边走边修,近了归零 → 两轮等幅反向,原地转。
     let bias = turn_forward_bias(forward, area_ratio);
     // 全局转向极性:`[chassis] turn_reverse` 置 true 时镜像左右,追球/搜索/追桶共用。
@@ -1733,12 +2169,21 @@ fn servo_step_with_cfg(
             }
         } else {
             // 同值下发 = 严格直线。
+            robot.reverse_braked = false;
             motor.drive(forward, forward);
         }
         return;
     }
     // 远处保留前进分量:两轮同向滚动,不会因为"原地转那点力矩过不了静摩擦"而卡住;
-    // 近处(bias = 0)等幅反向 = 原地转,转完由直线段负责往前靠。
+    // 近处(bias = 0)等幅反向 = 原地转(托底 ≥ 20 过静摩擦线),转完由直线段负责往前靠。
+    if bias > 0 {
+        robot.reverse_braked = false;
+    }
+    let turn = if bias == 0 && turn != 0 && turn.abs() < 20 {
+        turn.signum() * 20
+    } else {
+        turn
+    };
     motor.drive(bias + turn, bias - turn);
 }
 
@@ -1773,11 +2218,21 @@ fn pd_wheel_speeds(
             };
             p_ex as f32 * 2.0 / image_w.max(1) as f32
         });
-        pd_correction(error, previous, elapsed, chassis.pd_kp, chassis.pd_kd, limit)
+        pd_correction(
+            error,
+            previous,
+            elapsed,
+            chassis.pd_kp,
+            chassis.pd_kd,
+            limit,
+        )
     };
     let turn = if chassis.turn_reverse { -turn } else { turn };
     if forward > 0 {
-        ((forward + turn).clamp(1, 100), (forward - turn).clamp(1, 100))
+        (
+            (forward + turn).clamp(1, 100),
+            (forward - turn).clamp(1, 100),
+        )
     } else {
         (turn.clamp(-100, 100), (-turn).clamp(-100, 100))
     }
@@ -1810,6 +2265,7 @@ fn steer_turn(dir: i32, amplitude: i32, polarity: i32) -> i32 {
 /// 直线段的前进速度:正常追球按面积分档;抓取门控已 engage 时归零。
 /// engage 意味着"距离已经够了",剩下只差居中 —— 那应该原地转去等,
 /// 边等边蹭会把触发距离变成"等居中的时长"的函数,和 grab_area 脱钩。
+#[cfg(test)]
 fn straight_forward(area_ratio: f32, engaged: bool) -> i32 {
     if engaged {
         0
@@ -1934,8 +2390,57 @@ fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
 
 /// 接近速度分级:远处快跑,近了减速。进入抓取距离(≥ GRAB_AREA)后返回 0,
 /// 那时只该对准、不该再往前顶。
+#[cfg(test)]
 fn approach_speed(area_ratio: f32) -> i32 {
     approach_speed_with_cfg(area_ratio, &config::get())
+}
+
+fn relative_distance(area_ratio: f32, cfg: &config::Config) -> f32 {
+    let inv_a = 1.0 / area_ratio.max(1e-5).sqrt();
+    let inv_grab = 1.0 / cfg.grab.grab_area.max(1e-5).sqrt();
+    let inv_far = 1.0 / cfg.chassis.chase_far_area.max(1e-5).sqrt();
+    ((inv_a - inv_grab) / (inv_far - inv_grab).max(1e-4)).clamp(0.0, 1.0)
+}
+fn target_velocity_mm_s(area_ratio: f32, cfg: &config::Config) -> f32 {
+    let far = cfg.chassis.target_v_far_mm_s.max(0.0);
+    if area_ratio >= cfg.grab.grab_area {
+        return 0.0;
+    }
+    if area_ratio <= cfg.chassis.chase_far_area {
+        return far;
+    }
+    let near = cfg.chassis.target_v_near_mm_s.clamp(80.0f32.min(far), far);
+    near + (far - near) * relative_distance(area_ratio, cfg).sqrt()
+}
+fn closed_loop_forward_speed(
+    area_ratio: f32,
+    cfg: &config::Config,
+    encoder_healthy: bool,
+    odom: &Odometry,
+    pi: &mut crate::odometry::VelocityPi,
+    now: Instant,
+) -> i32 {
+    let ff = approach_speed_with_cfg(area_ratio, cfg).clamp(0, 100);
+    let chassis = &cfg.chassis;
+    if ff == 0
+        || !chassis.use_encoder_odom
+        || chassis.vel_pi_kp <= 0.0
+        || chassis.target_v_far_mm_s <= 0.0
+        || !encoder_healthy
+        || !odom.has_fresh_velocity(now, Duration::from_millis(160))
+    {
+        pi.reset();
+        return ff;
+    }
+    let trim = pi.update(
+        target_velocity_mm_s(area_ratio, cfg),
+        odom.v_mm_s,
+        now,
+        chassis.vel_pi_kp,
+        chassis.vel_pi_ki,
+        25.0,
+    );
+    (ff + trim.round() as i32).clamp(20, 95)
 }
 
 fn approach_speed_with_cfg(area_ratio: f32, cfg: &config::Config) -> i32 {
@@ -1946,10 +2451,7 @@ fn approach_speed_with_cfg(area_ratio: f32, cfg: &config::Config) -> i32 {
             return cfg.chassis.chase_speed_far;
         }
         // 按物理距离 z ∝ 1/√area 构造等减速度曲线 v = v_near + (v_far - v_near) * √z_rel。
-        let inv_a = 1.0 / area_ratio.max(1e-5).sqrt();
-        let inv_grab = 1.0 / cfg.grab.grab_area.max(1e-5).sqrt();
-        let inv_far = 1.0 / cfg.chassis.chase_far_area.max(1e-5).sqrt();
-        let z_rel = ((inv_a - inv_grab) / (inv_far - inv_grab).max(1e-4)).clamp(0.0, 1.0);
+        let z_rel = relative_distance(area_ratio, cfg);
         let speed = cfg.chassis.chase_speed_near as f32
             + (cfg.chassis.chase_speed_far - cfg.chassis.chase_speed_near) as f32 * z_rel.sqrt();
         speed.round() as i32
@@ -1972,12 +2474,18 @@ const BACKOFF_SETTLE_MS: u64 = 200;
 fn backoff_pulse_with_odom(robot: &mut RobotState, motor: &mut Motor, cfg: &config::Config) {
     let speed = -cfg.chassis.backward_speed;
     let max_ms = cfg.grab.grab_backoff_ms;
-    if cfg.chassis.use_encoder_odom && cfg.grab.backoff_dist_mm > 0.0 && motor.encoder_healthy() {
-        let now = Instant::now();
+    if cfg.chassis.use_encoder_odom && cfg.grab.backoff_dist_mm > 0.0 && motor.encoder_poll_ready()
+    {
+        let mut origin = None;
         if let Ok((l, r)) = motor.read_encoder() {
-            robot.odom.update_timed(l, r, &cfg.chassis, cfg.motor.ppr, now);
+            let sampled = Instant::now();
+            robot
+                .odom
+                .update_timed(l, r, &cfg.chassis, cfg.motor.ppr, sampled);
+            if pose_trusted(robot, motor, cfg) {
+                origin = Some((robot.odom.x_mm, robot.odom.y_mm));
+            }
         }
-        let (x0, y0) = (robot.odom.x_mm, robot.odom.y_mm);
         let deadline = Instant::now() + Duration::from_millis(max_ms);
         loop {
             motor.drive(speed, speed);
@@ -1986,12 +2494,18 @@ fn backoff_pulse_with_odom(robot: &mut RobotState, motor: &mut Motor, cfg: &conf
                 break;
             }
             thread::sleep((deadline - now).min(Duration::from_millis(30)));
+            if !motor.encoder_poll_ready() {
+                continue;
+            }
             if let Ok((l, r)) = motor.read_encoder() {
                 robot
                     .odom
                     .update_timed(l, r, &cfg.chassis, cfg.motor.ppr, Instant::now());
-                if robot.odom.distance_from(x0, y0) >= cfg.grab.backoff_dist_mm {
-                    break;
+                if pose_trusted(robot, motor, cfg) {
+                    let (x0, y0) = *origin.get_or_insert((robot.odom.x_mm, robot.odom.y_mm));
+                    if robot.odom.distance_from(x0, y0) >= cfg.grab.backoff_dist_mm {
+                        break;
+                    }
                 }
             }
         }
@@ -2006,6 +2520,8 @@ fn backoff_pulse_with_odom(robot: &mut RobotState, motor: &mut Motor, cfg: &conf
 /// 直接进入一段后退脉冲(球底出镜头时的贴脸脱离路径;内部重置门控,把
 /// 这轮当全新的"太近"处理)。分段节奏与 start_grab 的太近分支一致。
 fn begin_backoff(robot: &mut RobotState) {
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
     robot.gate.reset();
     robot.backoff_retries = 0;
     robot.steer_phase = SteerPhase::Straight;
@@ -2014,6 +2530,8 @@ fn begin_backoff(robot: &mut RobotState) {
 
 /// 确认够近且居中后进入抓取序列。太近的话先安排一段后退,否则直接开始左转微调。
 fn start_grab(robot: &mut RobotState, area_ratio: f32) {
+    robot.vel_pi.reset();
+    robot.reverse_braked = false;
     let cfg = config::get();
     robot.gate.reset();
     robot.backoff_retries = 0;
@@ -2038,7 +2556,15 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
 /// 分支接管。为假(旧行为):回初始位置 → 原地松爪 → 继续追球。
 ///
 /// 单独抽出来是因为 `arm.grab()` 阻塞约 3.7s(`arm.rs:62-75`),想验证这一段就得绕开它。
-fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict: GrabVerdict) {
+fn finish_grab(
+    robot: &mut RobotState,
+    motor: &Motor,
+    now: Instant,
+    bucket_mode: bool,
+    verdict: GrabVerdict,
+) {
+    robot.last_transport_verify = None;
+    robot.transport_miss_streak = 0;
     let cfg = config::get();
     robot.track = BallTrack::default();
     robot.pending_lift_verify = None;
@@ -2047,7 +2573,7 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
     {
         // 空合:开爪归位后回追球,重新走一轮 追球 → 抓球,不进桶流程。
         eprintln!("[grab] {verdict:?} -> reopen and resume chase");
-        record_grab_miss(robot, now, &cfg);
+        record_grab_miss(robot, motor, now, &cfg);
         robot.gate.reset();
         robot.steer_phase = SteerPhase::Straight;
         robot.grab_phase = GrabPhase::Closing {
@@ -2135,7 +2661,61 @@ fn handle_backoff_abort(
 ///
 /// `bucket_mode` 决定抓完这一格球后的去向:真 → 转入追桶/放桶;假 → 原地松爪回追球。
 fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket_mode: bool) {
-    advance_grab_with_cfg(robot, motor, arm, bucket_mode, &config::get(), Instant::now());
+    advance_grab_with_cfg(
+        robot,
+        motor,
+        arm,
+        bucket_mode,
+        &config::get(),
+        Instant::now(),
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ClampPollDecision {
+    Continue,
+    EarlyHeld,
+    EarlyMissed,
+}
+fn eval_clamp_early_pulse(
+    pulse: Option<i32>,
+    prev_pulse: &mut Option<i32>,
+    stall_hits: &mut u8,
+    cfg: &config::ArmConfig,
+) -> ClampPollDecision {
+    use crate::arm::{claw_verdict_from_pulse, pulse_to_angle};
+    let Some(current) = pulse else {
+        return ClampPollDecision::Continue;
+    };
+    let verdict = claw_verdict_from_pulse(pulse, cfg);
+    let previous = prev_pulse.replace(current);
+    let stable = previous.is_some_and(|prev| {
+        current.abs_diff(prev) <= cfg.clamp_stall_delta_pulse.max(1) as u32
+            && std::mem::discriminant(&claw_verdict_from_pulse(Some(prev), cfg))
+                == std::mem::discriminant(&verdict)
+    });
+    if !stable {
+        *stall_hits = 0;
+        return ClampPollDecision::Continue;
+    }
+    *stall_hits = stall_hits.saturating_add(1);
+    match verdict {
+        GrabVerdict::Held { pulse: p } => {
+            // Require the claw to have genuinely closed away from `id2_angle_open` so a
+            // sluggish/unmoved wide-open claw never triggers a false `EarlyHeld` lift.
+            let open_span = (cfg.id2_angle_open - cfg.id2_angle_close).max(0.0);
+            let min_closed_deg = (open_span * 0.15).min(12.0);
+            let closed_enough =
+                open_span <= 1.0 || pulse_to_angle(p, cfg) <= cfg.id2_angle_open - min_closed_deg;
+            if closed_enough {
+                ClampPollDecision::EarlyHeld
+            } else {
+                ClampPollDecision::Continue
+            }
+        }
+        GrabVerdict::Missed { .. } if cfg.verify_after_close => ClampPollDecision::EarlyMissed,
+        _ => ClampPollDecision::Continue,
+    }
 }
 
 fn advance_grab_with_cfg(
@@ -2151,6 +2731,9 @@ fn advance_grab_with_cfg(
 
         GrabPhase::Backoff => {
             // 后退脉冲必须按墙钟/编码器距离跑完:位移是硬输出,不能由帧节奏决定。
+            if take_lowered_arm(robot) {
+                arm.grab_pos();
+            }
             backoff_pulse_with_odom(robot, motor, cfg);
             robot.settle_samples = SettleSamples::after_pulse();
             robot.gate.reset();
@@ -2185,6 +2768,7 @@ fn advance_grab_with_cfg(
         }
 
         GrabPhase::Turn => {
+            let finished_at = robot.arm_lower_finish_at.take();
             let pre_lowered_at = robot.arm_pre_lowered_at.take();
             let had_blind_turn = cfg.grab.grab_turn_count > 0;
             if had_blind_turn {
@@ -2192,7 +2776,18 @@ fn advance_grab_with_cfg(
                 robot.needs_fresh_capture = true;
             }
             motor.brake();
-            let settle_ms = if let Some(started_at) = pre_lowered_at.filter(|_| !had_blind_turn) {
+            let settle_ms = if let Some(finished) = finished_at.filter(|_| !had_blind_turn) {
+                let remaining = cfg
+                    .arm
+                    .pre_lower_settle_ms
+                    .saturating_sub(now.saturating_duration_since(finished).as_millis() as u64);
+                let full = pre_lowered_at.map_or(0, |start| {
+                    cfg.arm
+                        .grab_settle_pre_close_ms
+                        .saturating_sub(now.saturating_duration_since(start).as_millis() as u64)
+                });
+                remaining.max(full)
+            } else if let Some(started_at) = pre_lowered_at.filter(|_| !had_blind_turn) {
                 let elapsed_ms = now.saturating_duration_since(started_at).as_millis() as u64;
                 let remaining_full = cfg.arm.grab_settle_pre_close_ms.saturating_sub(elapsed_ms);
                 let min_pre_elapsed = cfg.arm.pre_lower_finish_ms.max(100) as u64;
@@ -2209,23 +2804,98 @@ fn advance_grab_with_cfg(
                 cfg.arm.grab_settle_pre_close_ms
             };
             let lower_started = if had_blind_turn { Instant::now() } else { now };
-            robot.grab_phase = GrabPhase::Lowering {
-                until: lower_started + Duration::from_millis(settle_ms),
-            };
+            if settle_ms == 0 {
+                // Concurrent `lower_finish` already completed during braking/dwell:
+                // close the claw immediately without wasting an extra Lowering tick.
+                arm.close();
+                robot.grab_phase = GrabPhase::Clamping {
+                    started: lower_started,
+                    until: lower_started + Duration::from_millis(cfg.arm.grab_settle_close_ms),
+                    last_poll: None,
+                    prev_pulse: None,
+                    stall_hits: 0,
+                };
+            } else {
+                robot.grab_phase = GrabPhase::Lowering {
+                    until: lower_started + Duration::from_millis(settle_ms),
+                };
+            }
         }
         GrabPhase::Lowering { until } if now >= until => {
             arm.close();
+            let started = Instant::now();
             robot.grab_phase = GrabPhase::Clamping {
-                until: Instant::now() + Duration::from_millis(cfg.arm.grab_settle_close_ms),
+                started,
+                until: started + Duration::from_millis(cfg.arm.grab_settle_close_ms),
+                last_poll: None,
+                prev_pulse: None,
+                stall_hits: 0,
             };
         }
-        GrabPhase::Clamping { until } if now >= until => {
-            if cfg.arm.verify_after_close {
-                if let GrabVerdict::Missed { pulse } = arm.verify_once() {
+        GrabPhase::Clamping {
+            started,
+            until,
+            mut last_poll,
+            mut prev_pulse,
+            mut stall_hits,
+        } => {
+            let decision = if now >= until {
+                if cfg.arm.verify_after_close {
+                    if let GrabVerdict::Missed { pulse } = arm.verify_once() {
+                        prev_pulse = Some(pulse);
+                        ClampPollDecision::EarlyMissed
+                    } else {
+                        ClampPollDecision::EarlyHeld
+                    }
+                } else {
+                    ClampPollDecision::EarlyHeld
+                }
+            } else if cfg.arm.grab_verify
+                && cfg.arm.clamp_early_poll_ms > 0
+                && now.saturating_duration_since(started)
+                    >= Duration::from_millis(cfg.arm.clamp_early_poll_ms)
+                && last_poll.is_none_or(|last| {
+                    now.saturating_duration_since(last)
+                        >= Duration::from_millis(cfg.arm.clamp_early_interval_ms.max(15))
+                })
+            {
+                let pulse = arm.read_claw_pulse_fast(Duration::from_millis(40), &cfg.arm);
+                last_poll = Some(now.max(Instant::now()));
+                eval_clamp_early_pulse(pulse, &mut prev_pulse, &mut stall_hits, &cfg.arm)
+            } else {
+                return;
+            };
+            match decision {
+                ClampPollDecision::Continue => {
+                    robot.grab_phase = GrabPhase::Clamping {
+                        started,
+                        until,
+                        last_poll,
+                        prev_pulse,
+                        stall_hits,
+                    }
+                }
+                ClampPollDecision::EarlyHeld => {
+                    if now < until {
+                        eprintln!(
+                            "[grab] PRAD stall early-held ({}ms, pulse {:?}) -> lifting",
+                            now.saturating_duration_since(started).as_millis(),
+                            prev_pulse
+                        );
+                    }
+                    arm.lift();
+                    let started = Instant::now();
+                    robot.grab_phase = GrabPhase::Lifting {
+                        started,
+                        until: started + Duration::from_millis(cfg.arm.grab_settle_lift_ms),
+                    };
+                }
+                ClampPollDecision::EarlyMissed => {
                     eprintln!(
-                        "[grab] early verify missed (pulse {pulse}) -> fast reopen without lifting"
+                        "[grab] early verify missed (pulse {:?}) -> fast reopen without lifting",
+                        prev_pulse
                     );
-                    record_grab_miss(robot, now, cfg);
+                    record_grab_miss(robot, motor, Instant::now(), cfg);
                     arm.grab_pos();
                     maybe_miss_backoff(robot, motor, cfg);
                     robot.gate.reset();
@@ -2234,15 +2904,8 @@ fn advance_grab_with_cfg(
                     robot.grab_phase = GrabPhase::Homing {
                         until: Instant::now() + Duration::from_millis(cfg.grab.grab_home_ms),
                     };
-                    return;
                 }
             }
-            arm.lift();
-            let lifted_at = Instant::now();
-            robot.grab_phase = GrabPhase::Lifting {
-                started: lifted_at,
-                until: lifted_at + Duration::from_millis(cfg.arm.grab_settle_lift_ms),
-            };
         }
         GrabPhase::Lifting { started, until } => {
             if now >= until {
@@ -2250,12 +2913,12 @@ fn advance_grab_with_cfg(
                 let missed = matches!(verdict, GrabVerdict::Missed { .. })
                     || (matches!(verdict, GrabVerdict::Unknown) && cfg.arm.grab_verify);
                 if !missed {
-                    remove_grabbed_ball_from_map(robot, cfg);
+                    remove_grabbed_ball_from_map(robot, motor, cfg);
                 }
-                finish_grab(robot, Instant::now(), bucket_mode, verdict);
                 if missed {
                     maybe_miss_backoff(robot, motor, cfg);
                 }
+                finish_grab(robot, motor, Instant::now(), bucket_mode, verdict);
             } else if bucket_mode
                 && cfg.arm.lift_turn_delay_ms > 0
                 && now.saturating_duration_since(started)
@@ -2263,7 +2926,7 @@ fn advance_grab_with_cfg(
             {
                 // 球已离地：不等整段抬臂走完，立即转入追桶转向，抬臂到期时异步补验夹爪。
                 eprintln!("[bucket] ball cleared floor -> parallel lift & bucket search");
-                remove_grabbed_ball_from_map(robot, cfg);
+                remove_grabbed_ball_from_map(robot, motor, cfg);
                 robot.pending_lift_verify = Some(until);
                 robot.grab_phase = GrabPhase::Idle;
                 robot.status = RobotStatus::ChaseTennis;
@@ -2274,7 +2937,7 @@ fn advance_grab_with_cfg(
                 robot.bucket.start();
             }
         }
-        GrabPhase::Lowering { .. } | GrabPhase::Clamping { .. } => {}
+        GrabPhase::Lowering { .. } => {}
 
         GrabPhase::Closing { until } => {
             if now < until {
@@ -2395,6 +3058,509 @@ fn sleep_us(us: u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dual_class_chase_updates_bucket_hint_without_hsv_and_respects_ball_conf() {
+        let mut items = [ball(100., 100., 20.), ball(480., 200., 100.)];
+        items[0].score = 0.46;
+        items[1].cls = 1;
+        items[1].score = 0.7;
+        let cfg = config::BucketConfig::default();
+        let frame = crate::bucket::FrameView {
+            pixels: &[],
+            width: 640,
+            height: 360,
+            planar: crate::camera::PlanarFormat::I422,
+        };
+        assert!(
+            crate::bucket::verified_yolo_bucket(frame, &items, None, &cfg)
+                .unwrap()
+                .cx
+                > 320
+        );
+        assert!(BallTrack::default()
+            .select_with_odom(&items, 640, 360, 3, None, 0.50, None, Instant::now())
+            .is_none());
+        // Low-score cls=0 (admitted when yolo_conf < ball_conf) must not trigger the
+        // crowd penalty on a valid adjacent ball.
+        let real = ball(320., 180., 30.);
+        let mut sub_thresh = ball(326., 180., 30.);
+        sub_thresh.score = 0.46;
+        let with_noise = [real, sub_thresh];
+        let clean = [real];
+        assert_eq!(
+            super::acquisition_score(&with_noise[0], 640, 360, &with_noise, 0.50),
+            super::acquisition_score(&clean[0], 640, 360, &clean, 0.50)
+        );
+        // Bucket vision_mode=Hsv stays inactive even with a 2-class model.
+        assert!(!config::BucketVisionMode::Hsv.active(Some(2)));
+        assert!(config::BucketVisionMode::Hybrid.active(Some(2)));
+        assert!(!config::BucketVisionMode::Hybrid.active(Some(1)));
+    }
+
+    #[test]
+    fn bucket_stop_requires_a_fresh_sample_after_braking_and_a_healthy_encoder() {
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        cfg.bucket.instant_stop_release = true;
+        cfg.chassis.stop_v_mm_s = 50.0;
+        let phase = super::BucketPhase::Braking {
+            started: now,
+            until: now + Duration::from_millis(500),
+        };
+        robot.odom.v_mm_s = 0.0;
+        assert!(!super::bucket_stop_confirmed(
+            phase,
+            &robot.odom,
+            true,
+            &cfg,
+            now
+        ));
+        let sampled = now + Duration::from_millis(30);
+        robot
+            .odom
+            .update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, sampled);
+        robot.odom.v_mm_s = 0.0;
+        assert!(super::bucket_stop_confirmed(
+            phase,
+            &robot.odom,
+            true,
+            &cfg,
+            sampled
+        ));
+        assert!(!super::bucket_stop_confirmed(
+            phase,
+            &robot.odom,
+            false,
+            &cfg,
+            sampled
+        ));
+        assert!(!super::bucket_stop_confirmed(
+            phase,
+            &robot.odom,
+            true,
+            &cfg,
+            sampled + Duration::from_millis(161)
+        ));
+        robot.odom.omega_rad_s = 0.7;
+        assert!(!super::bucket_stop_confirmed(
+            phase,
+            &robot.odom,
+            true,
+            &cfg,
+            sampled
+        ));
+    }
+
+    #[test]
+    fn pose_trusted_survives_stationary_arm_gap_but_rejects_unhealthy_encoder() {
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        cfg.chassis.multi_ball = true;
+        cfg.chassis.arena_map = true;
+        cfg.grab.cooldown_sec = 15;
+        let after_arm_gap = now + Duration::from_secs(1);
+        robot.arena_map.observe_ball(300.0, 500.0, after_arm_gap);
+
+        // 1. Healthy encoder whose velocity sample aged >160ms during stationary arm grab:
+        //    2D pose is STILL valid for cooldown & ArenaMap search hints.
+        let healthy_motor = Motor::mock();
+        assert!(!super::usable_pose(
+            &robot,
+            &healthy_motor,
+            &cfg,
+            after_arm_gap
+        ));
+        assert!(super::pose_trusted(&robot, &healthy_motor, &cfg));
+        for _ in 0..2 {
+            super::record_grab_miss(&mut robot, &healthy_motor, after_arm_gap, &cfg);
+        }
+        let dist = super::approx_ball_dist_mm(robot.last_ball_area.max(cfg.grab.grab_area));
+        let (x, y) = robot.odom.project_ball(dist, robot.last_ball_bearing);
+        assert!(robot.odom.is_cooled_down(x, y, after_arm_gap));
+        super::reset_after_bucket(&mut robot, &healthy_motor, after_arm_gap, &cfg);
+        assert_eq!(robot.next_search_hint, Some(-1));
+
+        // 2. Tripped/unhealthy encoder MUST NOT record cooldowns or emit search hints.
+        let (_, mut bad_robot, _) = feedback_fixture();
+        bad_robot
+            .arena_map
+            .observe_ball(300.0, 500.0, after_arm_gap);
+        let mut tripped_motor = Motor::mock();
+        tripped_motor.mock_encoder_failures(3);
+        assert!(!super::pose_trusted(&bad_robot, &tripped_motor, &cfg));
+        for _ in 0..2 {
+            super::record_grab_miss(&mut bad_robot, &tripped_motor, after_arm_gap, &cfg);
+        }
+        assert!(!bad_robot.odom.is_cooled_down(x, y, after_arm_gap));
+        super::reset_after_bucket(&mut bad_robot, &tripped_motor, after_arm_gap, &cfg);
+        assert!(bad_robot.next_search_hint.is_none());
+    }
+
+    fn feedback_fixture() -> (config::Config, RobotState, Instant) {
+        let mut cfg = config::Config::default();
+        cfg.chassis.use_encoder_odom = true;
+        cfg.chassis.vel_pi_kp = 0.045;
+        cfg.chassis.target_v_far_mm_s = 680.;
+        cfg.chassis.target_v_near_mm_s = 180.;
+        cfg.chassis.reverse_brake_speed = 30;
+        cfg.chassis.reverse_brake_ms = 1;
+        let now = Instant::now();
+        let mut robot = RobotState::default();
+        robot.odom.update_timed(
+            0,
+            0,
+            &cfg.chassis,
+            cfg.motor.ppr,
+            now - Duration::from_millis(50),
+        );
+        robot
+            .odom
+            .update_timed(500, 500, &cfg.chassis, cfg.motor.ppr, now);
+        (cfg, robot, now)
+    }
+    #[test]
+    fn velocity_pi_degrades_to_feedforward_when_encoder_unhealthy_or_stale() {
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        let ff = super::approach_speed_with_cfg(0.01, &cfg);
+        robot.odom.v_mm_s = 50.;
+        for (enabled, healthy, age, expected) in [
+            (true, true, 0, ff + 25),
+            (true, false, 0, ff),
+            (true, true, 161, ff),
+            (false, true, 0, ff),
+        ] {
+            cfg.chassis.use_encoder_odom = enabled;
+            assert_eq!(
+                super::closed_loop_forward_speed(
+                    0.01,
+                    &cfg,
+                    healthy,
+                    &robot.odom,
+                    &mut robot.vel_pi,
+                    now + Duration::from_millis(age)
+                ),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn target_velocity_curve_is_bounded_and_monotone() {
+        let (cfg, _, _) = feedback_fixture();
+        assert_eq!(super::target_velocity_mm_s(0., &cfg), 680.);
+        let mut last = 680.;
+        for tick in 1..100 {
+            let area = cfg.grab.grab_area * tick as f32 / 100.;
+            let v = super::target_velocity_mm_s(area, &cfg);
+            assert!((180.0..=last).contains(&v));
+            last = v;
+        }
+        assert_eq!(super::target_velocity_mm_s(cfg.grab.grab_area, &cfg), 0.);
+    }
+    #[test]
+    fn reverse_pulse_brake_fires_once_and_never_oscillates() {
+        use crate::commands::{take, Event};
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        robot.odom.v_mm_s = 400.;
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        for (enabled, speed, expected) in [
+            (false, 400., false),
+            (true, 200., false),
+            (true, 400., true),
+            (true, 400., false),
+        ] {
+            take();
+            cfg.chassis.use_encoder_odom = enabled;
+            robot.odom.v_mm_s = speed;
+            super::pre_brake_actions(&mut robot, &mut motor, &mut arm, &cfg, now, true, false);
+            let events = take();
+            assert_eq!(
+                events
+                    .iter()
+                    .any(|event| matches!(event, Event::Motor(0x10, _))),
+                expected
+            );
+            assert!(events
+                .iter()
+                .any(|event| matches!(event, Event::Motor(0x12, _))));
+        }
+        assert!(robot.reverse_braked && robot.needs_fresh_capture);
+    }
+    #[test]
+    fn reverse_pulse_brake_clamps_duration_and_speed() {
+        let (mut cfg, _, _) = feedback_fixture();
+        cfg.chassis.reverse_brake_ms = 500;
+        cfg.chassis.reverse_brake_speed = 90;
+        assert_eq!(super::reverse_pulse(&cfg.chassis), (-45, 80));
+        cfg.chassis.reverse_brake_speed = 1;
+        assert_eq!(super::reverse_pulse(&cfg.chassis), (-15, 80));
+    }
+    #[test]
+    fn brake_lower_finish_skips_duplicate_command_and_trims_settle() {
+        use crate::commands::{take, Event};
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        cfg.arm.brake_lower_finish_area = 0.3;
+        cfg.grab.grab_turn_count = 0;
+        cfg.arm.pre_lower_finish_ms = 150;
+        cfg.arm.pre_lower_settle_ms = 180;
+        cfg.arm.grab_settle_pre_close_ms = 600;
+        robot.gate.ema = 0.35;
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        robot.arm_pre_lowered_at = Some(now);
+        super::pre_brake_actions(&mut robot, &mut motor, &mut arm, &cfg, now, true, false);
+        assert!(robot.arm_lower_finish_at.is_none());
+        robot.arm_pre_lowered_at = Some(now - Duration::from_secs(1));
+        super::pre_brake_actions(&mut robot, &mut motor, &mut arm, &cfg, now, true, false);
+        let fin_at = robot.arm_lower_finish_at.unwrap();
+        // Partial overlap (100ms elapsed < 180ms settle): enters Lowering with 80ms left and no duplicate lower command.
+        let mut partial = robot;
+        partial.grab_phase = GrabPhase::Turn;
+        take();
+        super::advance_grab_with_cfg(
+            &mut partial,
+            &mut motor,
+            &mut arm,
+            true,
+            &cfg,
+            fin_at + Duration::from_millis(100),
+        );
+        assert!(
+            matches!(partial.grab_phase, GrabPhase::Lowering { until } if until == fin_at + Duration::from_millis(180))
+        );
+        assert!(!take().iter().any(|event| matches!(event, Event::Servo(_))));
+
+        // Full overlap (190ms elapsed >= 180ms settle): skips Lowering completely and jumps straight to arm.close() + Clamping!
+        let end = fin_at + Duration::from_millis(190);
+        robot.grab_phase = GrabPhase::Turn;
+        take();
+        super::advance_grab_with_cfg(&mut robot, &mut motor, &mut arm, true, &cfg, end);
+        assert!(matches!(robot.grab_phase, GrabPhase::Clamping { .. }));
+        let cmds: Vec<String> = take()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Servo(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cmds.len(),
+            1,
+            "only close (#002) should be emitted, got {cmds:?}"
+        );
+        assert!(
+            cmds[0].starts_with("#002"),
+            "expected claw close, got {cmds:?}"
+        );
+    }
+    #[test]
+    fn backoff_lifts_arm_if_lower_finish_was_triggered() {
+        use crate::commands::{take, Event};
+        let mut cfg = config::Config::default();
+        cfg.grab.grab_backoff_ms = 1;
+        let now = Instant::now();
+        let mut robot = RobotState {
+            arm_lower_finish_at: Some(now),
+            grab_phase: GrabPhase::Backoff,
+            ..Default::default()
+        };
+        take();
+        super::advance_grab_with_cfg(
+            &mut robot,
+            &mut Motor::mock(),
+            &mut Arm::mock(),
+            true,
+            &cfg,
+            now,
+        );
+        let events = take();
+        let arm = events
+            .iter()
+            .position(|e| matches!(e, Event::Servo(_)))
+            .unwrap();
+        let reverse = events
+            .iter()
+            .position(|e| matches!(e, Event::Motor(0x10, _)))
+            .unwrap();
+        assert!(arm < reverse);
+        assert!(robot.arm_lower_finish_at.is_none() && robot.needs_fresh_capture);
+    }
+    fn clamp_fixture() -> (config::Config, RobotState, Instant) {
+        let mut cfg = config::Config::default();
+        cfg.arm.grab_verify = true;
+        cfg.arm.clamp_early_poll_ms = 100;
+        cfg.arm.clamp_early_interval_ms = 25;
+        cfg.grab.miss_backoff_ms = 1;
+        let now = Instant::now();
+        let robot = RobotState {
+            grab_phase: GrabPhase::Clamping {
+                started: now - Duration::from_millis(140),
+                until: now + Duration::from_secs(1),
+                last_poll: None,
+                prev_pulse: None,
+                stall_hits: 0,
+            },
+            ..Default::default()
+        };
+        (cfg, robot, now)
+    }
+    #[test]
+    fn clamp_early_exit_held_on_two_stationary_pulses() {
+        let (cfg, mut robot, now) = clamp_fixture();
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        // Default ArmConfig: open=140° (pulse ~1537), close=90° (pulse ~1167), tol=15° (cutoff 105° ~1278).
+        // Ball-held ~120° -> pulse ~1389 (strictly inside (105°, 132.5°]).
+        let held_p = 1389;
+        for (tick, pulse) in [
+            (0, Some(held_p + 60)),
+            (1, Some(held_p)),
+            (2, None),
+            (3, Some(held_p - 2)),
+        ] {
+            Arm::mock_pulses([pulse, None]);
+            super::advance_grab_with_cfg(
+                &mut robot,
+                &mut motor,
+                &mut arm,
+                true,
+                &cfg,
+                now + Duration::from_millis(tick * 40),
+            );
+            assert_eq!(
+                matches!(robot.grab_phase, GrabPhase::Lifting { .. }),
+                tick == 3
+            );
+        }
+
+        // Adversarial: claw stuck wide open at id2_angle_open (~140°, pulse 1537) for 2 polls
+        // must NOT trigger a false EarlyHeld lift!
+        let (cfg2, mut open_robot, now2) = clamp_fixture();
+        for tick in [0u64, 40, 80] {
+            Arm::mock_pulses([Some(1537), None]);
+            super::advance_grab_with_cfg(
+                &mut open_robot,
+                &mut motor,
+                &mut arm,
+                true,
+                &cfg2,
+                now2 + Duration::from_millis(tick),
+            );
+            assert!(
+                matches!(open_robot.grab_phase, GrabPhase::Clamping { .. }),
+                "wide-open claw at id2_angle_open must never fire EarlyHeld"
+            );
+        }
+    }
+
+    #[test]
+    fn lowered_arm_creep_and_engaged_clip_do_not_thrash_and_pi_trims_downward() {
+        use crate::commands::{take, Event};
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        cfg.arm.brake_lower_finish_area = 0.34;
+        cfg.arm.pre_lower_area = 0.16;
+        cfg.chassis.chase_speed_near = 28;
+        let mut arm = Arm::mock();
+
+        // 1. Centered creep inside finish zone keeps lowered claw without thrashing to grab_pos.
+        robot.gate.ema = 0.36;
+        robot.arm_pre_lowered_at = Some(now - Duration::from_millis(300));
+        robot.arm_lower_finish_at = Some(now - Duration::from_millis(50));
+        take();
+        super::settle_lowered_arm_for_creep(&mut robot, &mut arm, &cfg, now, true, false);
+        assert!(robot.arm_lower_finish_at.is_some());
+        assert!(take().is_empty());
+
+        // 2. Off-center creep lifts ONLY back to pre_lower (not full grab_pos) and clears finish timestamp.
+        take();
+        super::settle_lowered_arm_for_creep(&mut robot, &mut arm, &cfg, now, false, false);
+        assert!(robot.arm_lower_finish_at.is_none());
+        assert_eq!(robot.arm_pre_lowered_at, Some(now));
+        assert!(take().iter().any(|e| matches!(e, Event::Servo(_))));
+
+        // 3. Transport drop verify is skipped inside bucket brake zone to avoid blind coasting.
+        let mut t_cfg = cfg;
+        t_cfg.arm.grab_verify = true;
+        t_cfg.bucket.transport_verify_ms = 1;
+        t_cfg.bucket.area_brake = 0.55;
+        let mut t_robot = RobotState::default();
+        t_robot.bucket.force_approaching(0.65);
+        t_robot.last_transport_verify = Some(now - Duration::from_secs(1));
+        Arm::mock_pulses([Some(t_cfg.arm.pulse_min); 2]);
+        super::poll_transport_drop_verify(&mut t_robot, &mut Motor::mock(), &mut arm, now, &t_cfg);
+        assert!(
+            t_robot.bucket.is_active(),
+            "transport verify must skip PRAD polling inside bucket brake zone"
+        );
+
+        // 4. Fresh-battery downward PI trim can slow below chase_speed_near (28) down to stiction floor (20).
+        let mut pi_cfg = cfg;
+        pi_cfg.chassis.chase_speed_near = 28;
+        pi_cfg.chassis.chase_speed_far = 68;
+        pi_cfg.chassis.smooth_approach = true;
+        pi_cfg.chassis.vel_pi_kp = 0.08;
+        pi_cfg.chassis.target_v_far_mm_s = 680.0;
+        pi_cfg.chassis.target_v_near_mm_s = 180.0;
+        robot.odom.v_mm_s = 450.0;
+        robot.vel_pi.reset();
+        let cmd = super::closed_loop_forward_speed(
+            0.38,
+            &pi_cfg,
+            true,
+            &robot.odom,
+            &mut robot.vel_pi,
+            now,
+        );
+        assert!(
+            (20..28).contains(&cmd),
+            "fresh-battery overspeed near ball must trim below chase_speed_near (28) down to >=20, got {cmd}"
+        );
+    }
+    #[test]
+    fn clamp_early_exit_missed_aborts_when_verify_after_close_enabled() {
+        for enabled in [false, true] {
+            let (mut cfg, mut robot, now) = clamp_fixture();
+            cfg.arm.verify_after_close = enabled;
+            let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+            Arm::mock_pulses([Some(cfg.arm.pulse_min); 2]);
+            for tick in [0, 50] {
+                super::advance_grab_with_cfg(
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    true,
+                    &cfg,
+                    now + Duration::from_millis(tick),
+                );
+            }
+            assert_eq!(
+                matches!(robot.grab_phase, GrabPhase::Homing { .. }),
+                enabled
+            );
+            assert_eq!(robot.needs_fresh_capture, enabled);
+        }
+    }
+    #[test]
+    fn transport_verify_ignores_unknown_and_aborts_on_double_missed_without_cooldown() {
+        let (mut cfg, mut robot, now) = feedback_fixture();
+        cfg.arm.grab_verify = true;
+        cfg.bucket.transport_verify_ms = 1;
+        cfg.grab.cooldown_sec = 15;
+        cfg.chassis.multi_ball = true;
+        robot.consecutive_misses = 1;
+        robot.bucket.start();
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        for (pair, drop) in [
+            ([None, None], false),
+            ([Some(cfg.arm.pulse_min), Some(cfg.arm.pulse_max)], false),
+            ([Some(cfg.arm.pulse_min); 2], true),
+        ] {
+            robot.last_transport_verify = Some(now - Duration::from_secs(1));
+            Arm::mock_pulses(pair);
+            super::poll_transport_drop_verify(&mut robot, &mut motor, &mut arm, now, &cfg);
+            assert_eq!(!robot.bucket.is_active(), drop);
+        }
+        assert!(matches!(robot.grab_phase, GrabPhase::Homing { .. }));
+        assert!(robot.needs_fresh_capture);
+        assert_eq!(robot.consecutive_misses, 1);
+        assert!(robot.last_transport_verify.is_none());
+        assert_eq!(robot.transport_miss_streak, 0);
+    }
     use super::{
         advance_grab, advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped,
         blind_turn_plan, blind_turn_sequence, brake_scale, finish_grab, grab_turn_wheels,
@@ -2470,7 +3636,7 @@ mod tests {
             ball(355., 110., 40.),
             ball(288., 210., 40.),
         ];
-        let score = |index: usize| super::acquisition_score(&items[index], 640, 360, &items);
+        let score = |index: usize| super::acquisition_score(&items[index], 640, 360, &items, 0.0);
         assert!(score(3) > score(1));
         assert!(score(3) > score(0));
     }
@@ -2531,8 +3697,10 @@ mod tests {
         }
         assert!(matches!(robot.grab_phase, GrabPhase::Idle));
         assert!(take().iter().all(|event| matches!(event, Event::Motor(..))));
-        let mut empty = BallTrack::default();
-        empty.missed = 5;
+        let mut empty = BallTrack {
+            missed: 5,
+            ..Default::default()
+        };
         let side = empty.search_sign(640, 3);
         empty.missed += 30;
         assert_eq!(empty.search_sign(640, 3), -side);
@@ -2578,7 +3746,13 @@ mod tests {
             );
         }
         assert!(matches!(robot.grab_phase, GrabPhase::Idle));
-        finish_grab(&mut robot, Instant::now(), true, GrabVerdict::Unknown);
+        finish_grab(
+            &mut robot,
+            &Motor::mock(),
+            Instant::now(),
+            true,
+            GrabVerdict::Unknown,
+        );
         assert!(!robot.bucket.is_active());
     }
 
@@ -2670,20 +3844,24 @@ mod tests {
     fn pulse_ends_early_when_braked_or_overshot() {
         // 预测刹车说"下一帧就要过线了" → 立刻收,别转满。
         let now = Instant::now();
-        let mut robot = RobotState::default();
-        robot.steer_phase = SteerPhase::Correcting {
-            until: now + Duration::from_millis(250),
-            dir: 1,
+        let mut robot = RobotState {
+            steer_phase: SteerPhase::Correcting {
+                until: now + Duration::from_millis(250),
+                dir: 1,
+            },
+            ..Default::default()
         };
         // 上一帧偏差 300、这一帧 100(travel 200 ≥ room 100)→ 刹车到 0 → 结束脉冲。
         advance_steer_phase(&mut robot, 100, Some(300), W, 0.05, now);
         assert!(matches!(robot.steer_phase, SteerPhase::Settling { .. }));
 
         // 偏差翻号(转过头)→ 同样立刻收。
-        let mut robot = RobotState::default();
-        robot.steer_phase = SteerPhase::Correcting {
-            until: now + Duration::from_millis(250),
-            dir: 1,
+        let mut robot = RobotState {
+            steer_phase: SteerPhase::Correcting {
+                until: now + Duration::from_millis(250),
+                dir: 1,
+            },
+            ..Default::default()
         };
         advance_steer_phase(&mut robot, -40, Some(120), W, 0.05, now);
         assert!(matches!(robot.steer_phase, SteerPhase::Settling { .. }));
@@ -2774,11 +3952,15 @@ mod tests {
         );
         assert_eq!(turn_amplitude(TURN_INPLACE_AREA), TURN_PULSE_SPEED);
         assert_eq!(turn_amplitude(0.30), TURN_PULSE_SPEED);
-        assert!(
-            TURN_PULSE_SPEED_DIFF < TURN_PULSE_SPEED,
-            "差速段要比原地转轻"
-        );
-        assert!(TURN_PULSE_SPEED_DIFF > 0);
+        const {
+            assert!(
+                TURN_PULSE_SPEED_DIFF < TURN_PULSE_SPEED,
+                "差速段要比原地转轻"
+            );
+        }
+        const {
+            assert!(TURN_PULSE_SPEED_DIFF > 0);
+        }
     }
 
     #[test]
@@ -2802,7 +3984,9 @@ mod tests {
         assert_eq!(l - r, 2 * TURN_PULSE_SPEED);
         assert_eq!(l + r, 0, "原地转:两轮等幅反向,没有净前进");
         // 阈值必须落在抓取距离之内,否则"近了原地转"永远不会发生。
-        assert!(TURN_INPLACE_AREA < GRAB_AREA);
+        const {
+            assert!(TURN_INPLACE_AREA < GRAB_AREA);
+        }
     }
 
     /// `arm.grab()` 之后的收尾:进入 Closing,再由 Closing→Releasing→Homing 把球放开
@@ -2811,7 +3995,13 @@ mod tests {
     fn grab_tail_goes_home_then_releases() {
         let mut robot = RobotState::default();
         let now = Instant::now();
-        finish_grab(&mut robot, now, false, GrabVerdict::Held { pulse: 1200 });
+        finish_grab(
+            &mut robot,
+            &Motor::mock(),
+            now,
+            false,
+            GrabVerdict::Held { pulse: 1200 },
+        );
 
         // 不松爪、也不停在 Idle:先走归位/放开的三段。
         assert!(matches!(robot.grab_phase, GrabPhase::Closing { .. }));
@@ -2823,6 +4013,7 @@ mod tests {
         let mut robot = RobotState::default();
         finish_grab(
             &mut robot,
+            &Motor::mock(),
             Instant::now(),
             true,
             GrabVerdict::Held { pulse: 1200 },
@@ -2849,6 +4040,7 @@ mod tests {
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
         finish_grab(
             &mut robot,
+            &Motor::mock(),
             Instant::now(),
             true,
             GrabVerdict::Missed { pulse: 790 },
@@ -3072,9 +4264,13 @@ mod tests {
         assert_eq!(approach_speed(0.35), CHASE_SPEED_NEAR);
         // 已进入抓取距离:只对准,不再前进。
         assert_eq!(approach_speed(GRAB_AREA), 0);
-        assert!(CHASE_SPEED_FAR > CHASE_SPEED_MID && CHASE_SPEED_MID > CHASE_SPEED_NEAR);
+        const {
+            assert!(CHASE_SPEED_FAR > CHASE_SPEED_MID && CHASE_SPEED_MID > CHASE_SPEED_NEAR);
+        }
         // 最低档不能低于实测能推得动整车的量级(老 CHASE_SPEED = 20)。
-        assert!(CHASE_SPEED_NEAR >= 20);
+        const {
+            assert!(CHASE_SPEED_NEAR >= 20);
+        }
     }
 
     /// 抓取盲转方向把两轮目标镜像:`Left` 左转、`Right` 右转。
@@ -3338,13 +4534,20 @@ mod tests {
         let v_near = super::approach_speed_with_cfg(0.36, &cfg);
         let v_stop = super::approach_speed_with_cfg(0.40, &cfg);
         assert_eq!(v_far, 65);
-        assert!(v_mid > 45 && v_mid < 65, "mid speed should stay brisk: {v_mid}");
-        assert!(v_near >= 25 && v_near < v_mid, "near speed decelerates smoothly: {v_near}");
+        assert!(
+            v_mid > 45 && v_mid < 65,
+            "mid speed should stay brisk: {v_mid}"
+        );
+        assert!(
+            v_near >= 25 && v_near < v_mid,
+            "near speed decelerates smoothly: {v_near}"
+        );
         assert_eq!(v_stop, 0);
 
         // Predictive area lookahead projects positive growth rate forward.
         let t0 = Instant::now();
-        let pred = super::predicted_area_ratio(0.36, Some((t0, 0.30)), t0 + Duration::from_millis(50), 60);
+        let pred =
+            super::predicted_area_ratio(0.36, Some((t0, 0.30)), t0 + Duration::from_millis(50), 60);
         assert!(pred > 0.40, "expected lookahead area > 0.40, got {pred}");
         assert_eq!(
             super::predicted_area_ratio(0.36, Some((t0, 0.30)), t0 + Duration::from_millis(50), 0),
@@ -3354,16 +4557,24 @@ mod tests {
 
     #[test]
     fn continuous_pd_is_smooth_across_deadzone_and_keeps_inner_wheel_rolling() {
-        let mut chassis = config::ChassisConfig::default();
-        chassis.pd_kp = 36.0;
-        chassis.pd_kd = 0.0;
-        chassis.lane_break_px = 40;
-        chassis.turn_pulse_speed_diff = 35;
+        let chassis = config::ChassisConfig {
+            pd_kp: 36.0,
+            pd_kd: 0.0,
+            lane_break_px: 40,
+            turn_pulse_speed_diff: 35,
+            ..Default::default()
+        };
         // Inside deadzone -> straight.
-        assert_eq!(super::pd_wheel_speeds(40, None, 640, 30, None, &chassis), (30, 30));
+        assert_eq!(
+            super::pd_wheel_speeds(40, None, 640, 30, None, &chassis),
+            (30, 30)
+        );
         // Just outside deadzone (+41px -> excess=1px) -> smooth (no big step jump!).
         let (l, r) = super::pd_wheel_speeds(41, None, 640, 30, None, &chassis);
-        assert!((l - r).abs() <= 2, "expected smooth deadzone exit, got ({l},{r})");
+        assert!(
+            (l - r).abs() <= 2,
+            "expected smooth deadzone exit, got ({l},{r})"
+        );
         // Extreme error with modest forward -> inner wheel stays >= 1 (never 0 brake).
         let (l2, r2) = super::pd_wheel_speeds(320, None, 640, 20, None, &chassis);
         assert_eq!(r2, 1, "inner wheel must clamp to >= 1 while moving forward");
@@ -3390,7 +4601,10 @@ mod tests {
         let (area, fatal) = super::effective_ball_area_ratio(&clipped_ball, 640, 360, &cfg);
         let expect = (300.0 * 300.0) / (640.0 * 360.0); // ~0.3906 < 0.55
         assert!((area - expect).abs() < 1e-4);
-        assert!(!fatal, "unclipped width in [grab_area, grab_area_max) should not panic-backoff");
+        assert!(
+            !fatal,
+            "unclipped width in [grab_area, grab_area_max) should not panic-backoff"
+        );
 
         // Disabled -> falls back to fatal clip.
         cfg.grab.clip_width_ranging = false;
@@ -3428,7 +4642,10 @@ mod tests {
         };
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
         super::advance_grab_with_cfg(&mut robot, &mut motor, &mut arm, true, &cfg, now);
-        assert!(robot.bucket.is_active(), "should start bucket search after lift_turn_delay_ms");
+        assert!(
+            robot.bucket.is_active(),
+            "should start bucket search after lift_turn_delay_ms"
+        );
         assert!(robot.pending_lift_verify.is_some());
         assert!(matches!(robot.grab_phase, GrabPhase::Idle));
 
@@ -3449,15 +4666,28 @@ mod tests {
     fn non_vision_arm_phases_are_decoupled_from_vision_loop() {
         let now = Instant::now();
         assert!(super::grab_phase_needs_vision(GrabPhase::Idle));
-        assert!(super::grab_phase_needs_vision(GrabPhase::Backoff));
-        assert!(super::grab_phase_needs_vision(GrabPhase::Turn));
-        assert!(!super::grab_phase_needs_vision(GrabPhase::Lowering { until: now }));
-        assert!(!super::grab_phase_needs_vision(GrabPhase::Clamping { until: now }));
+        assert!(super::grab_phase_needs_vision(GrabPhase::BackoffSettle {
+            until: now
+        }));
+        assert!(!super::grab_phase_needs_vision(GrabPhase::Backoff));
+        assert!(!super::grab_phase_needs_vision(GrabPhase::Turn));
+        assert!(!super::grab_phase_needs_vision(GrabPhase::Lowering {
+            until: now
+        }));
+        assert!(!super::grab_phase_needs_vision(GrabPhase::Clamping {
+            started: now,
+            until: now,
+            last_poll: None,
+            prev_pulse: None,
+            stall_hits: 0
+        }));
         assert!(!super::grab_phase_needs_vision(GrabPhase::Lifting {
             started: now,
             until: now
         }));
-        assert!(!super::grab_phase_needs_vision(GrabPhase::Homing { until: now }));
+        assert!(!super::grab_phase_needs_vision(GrabPhase::Homing {
+            until: now
+        }));
     }
 
     #[test]
@@ -3513,10 +4743,20 @@ mod tests {
         // (and when encoder velocity exceeds kinematic braking distance).
         let now = Instant::now();
         assert!(super::should_pre_brake(
-            0.35, 0.40, true, &robot.odom, &cfg, now
+            0.35,
+            0.40,
+            true,
+            &robot.odom,
+            &cfg,
+            now
         ));
         assert!(!super::should_pre_brake(
-            0.35, 0.40, false, &robot.odom, &cfg, now
+            0.35,
+            0.40,
+            false,
+            &robot.odom,
+            &cfg,
+            now
         ));
 
         // Kinematic velocity pre-brake test (ppr=4680, wheel_d=62mm -> ~24 ticks/mm).
@@ -3524,9 +4764,17 @@ mod tests {
         cfg.chassis.use_encoder_odom = true;
         cfg.chassis.brake_decel_mm_s2 = 600.0;
         let t0 = Instant::now();
-        robot.odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, t0);
+        robot
+            .odom
+            .update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, t0);
         // Slow crawl (~100 mm/s): braking distance (~13mm) < dist_rem (~20.6mm) -> false.
-        robot.odom.update_timed(120, 120, &cfg.chassis, cfg.motor.ppr, t0 + Duration::from_millis(50));
+        robot.odom.update_timed(
+            120,
+            120,
+            &cfg.chassis,
+            cfg.motor.ppr,
+            t0 + Duration::from_millis(50),
+        );
         assert!(!super::should_pre_brake(
             0.30,
             0.30,
@@ -3536,7 +4784,13 @@ mod tests {
             t0 + Duration::from_millis(60),
         ));
         // Brisk approach (~450 mm/s): braking distance >> dist_rem (~20.6mm) -> true.
-        robot.odom.update_timed(680, 680, &cfg.chassis, cfg.motor.ppr, t0 + Duration::from_millis(100));
+        robot.odom.update_timed(
+            680,
+            680,
+            &cfg.chassis,
+            cfg.motor.ppr,
+            t0 + Duration::from_millis(100),
+        );
         assert!(super::should_pre_brake(
             0.30,
             0.30,
@@ -3577,7 +4831,9 @@ mod tests {
         );
         let events = take();
         assert!(
-            events.iter().any(|e| matches!(e, Event::Servo(s) if s.ends_with("T160!"))),
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Servo(s) if s.ends_with("T160!"))),
             "expected lower_finish T160! command, got {events:?}"
         );
 
@@ -3613,7 +4869,9 @@ mod tests {
         assert!(robot.needs_fresh_capture);
         let miss_events = take();
         assert!(
-            miss_events.iter().any(|e| matches!(e, Event::Motor(0x10, p) if i16::from_be_bytes([p[1], p[2]]) < 0)),
+            miss_events.iter().any(
+                |e| matches!(e, Event::Motor(0x10, p) if i16::from_be_bytes([p[1], p[2]]) < 0)
+            ),
             "miss_backoff_ms must reverse wheels before re-chasing"
         );
     }
@@ -3629,8 +4887,20 @@ mod tests {
         let mut robot = RobotState::default();
         // Ball remembered to the left (+Y -> CCW -> hint = -1).
         robot.arena_map.observe_ball(300.0, 500.0, now);
-        super::reset_after_bucket(&mut robot, now, &cfg);
+        let prior = now - Duration::from_millis(30);
+        robot
+            .odom
+            .update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, prior);
+        robot
+            .odom
+            .update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, now);
+        super::reset_after_bucket(&mut robot, &Motor::mock(), now, &cfg);
         assert_eq!(robot.next_search_hint, Some(-1));
-        assert_eq!(robot.track.search_sign_with_hint(640, 8, robot.next_search_hint), -1);
+        assert_eq!(
+            robot
+                .track
+                .search_sign_with_hint(640, 8, robot.next_search_hint),
+            -1
+        );
     }
 }

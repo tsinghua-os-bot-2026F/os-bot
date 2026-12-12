@@ -4,8 +4,10 @@
 *.rs text eol=lf
 *.toml text eol=lf
 *.md text eol=lf
+*.patch text eol=lf
 *.cvimodel binary
 *.dtb binary
 *.bin binary
 *.uimg binary
 *.zip binary
+workstream-c/out/app/akars binary

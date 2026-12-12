@@ -54,6 +54,8 @@ pub const TCIOFLUSH: c_int = 2;
 
 pub const SIGINT: c_int = 2;
 pub const SIGTERM: c_int = 15;
+pub const PROT_READ: c_int = 1;
+pub const MAP_SHARED: c_int = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -71,6 +73,15 @@ pub struct Termios {
 pub type SignalHandler = extern "C" fn(c_int);
 
 unsafe extern "C" {
+    pub fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    pub fn munmap(addr: *mut c_void, length: usize) -> c_int;
     pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     pub fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
     pub fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;

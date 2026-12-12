@@ -10,6 +10,7 @@
 //! UART1 is muxed onto the JTAG pads (function select = 4):
 //!   - `JTAG_CPU_TMS` @ FMUX 0x64 -> UART1_TX
 //!   - `JTAG_CPU_TCK` @ FMUX 0x68 -> UART1_RX
+//!
 //! Configuring this consumes the JTAG pins (debug JTAG becomes unavailable).
 
 use std::io::{self, Write};

@@ -39,6 +39,8 @@ struct DetectCli {
 /// settle (warm up).
 #[derive(Debug)]
 struct CaptureCli {
+    burst: u32,
+    interval_ms: u64,
     camera: String,
     output: PathBuf,
     warmup: u32,
@@ -56,6 +58,7 @@ struct SelfcheckCli {
     arm: String,
     config: PathBuf,
     frames: u32,
+    soak_secs: u32,
     classes: i32,
     conf: f32,
     iou: f32,
@@ -139,6 +142,8 @@ impl Default for CaptureCli {
         Self {
             camera: "/dev/cvi-usb-camera0".to_string(),
             output: PathBuf::from("capture.jpg"),
+            burst: 1,
+            interval_ms: 250,
             warmup: 30,
             bucket: false,
             config: PathBuf::from(DEFAULT_CONFIG_PATH),
@@ -155,6 +160,7 @@ impl Default for SelfcheckCli {
             arm: "/dev/ttyS2".to_string(),
             config: PathBuf::from(DEFAULT_CONFIG_PATH),
             frames: 20,
+            soak_secs: 0,
             classes: 1,
             conf: 0.5,
             iou: 0.5,
@@ -250,7 +256,7 @@ fn run_selfcheck(cli: SelfcheckCli) {
     );
 
     let mut failures = 0u32;
-    let mut last_frame = akars::camera::CameraFrame::default();
+    let mut last_frame: akars::camera::CameraFrame = Default::default();
     let mut have_frame = false;
 
     // 1. Camera check
@@ -261,36 +267,108 @@ fn run_selfcheck(cli: SelfcheckCli) {
                 "[selfcheck] [OK] camera {}: {}x{} format={} connected={}",
                 cli.camera, info.width, info.height, info.format, info.connected
             );
-            if cfg.chassis.lock_exposure {
-                let lock_res = camera.try_set_exposure_lock(true);
-                eprintln!("[selfcheck] camera lock_exposure probe: {lock_res:?}");
+            if let Ok(Some(prior)) = camera.try_get_diag() {
+                eprintln!(
+                    "[selfcheck] camera before tuning: flags=0x{:x} exp={} recov={} jpu_reset={}",
+                    prior.ctrl_flags,
+                    prior.cur_exposure_100us,
+                    prior.uvc_recoveries,
+                    prior.jpu_resets
+                );
             }
+            if let Err(err) = camera.prepare(&cfg.chassis) {
+                eprintln!("[selfcheck] [FAIL] camera warmup: {err}");
+                failures += 1;
+            }
+            let before = camera.try_get_diag();
             let n = cli.frames.max(3);
-            let mut times_us = Vec::with_capacity(n as usize);
+            let capacity = n.max(cli.soak_secs * 32) as usize;
+            let mut times_us = Vec::with_capacity(capacity);
+            let mut scratch = akars::camera::CameraFrame::default();
+            let mut gaps = 0usize;
+            let mut waits = Vec::with_capacity(capacity);
+            let mut segments = [(); 3].map(|_| Vec::with_capacity(capacity));
             let t_all = Instant::now();
-            for _ in 0..n {
+            let mut delivered = t_all;
+            loop {
                 let t0 = Instant::now();
-                match camera.get_frame_into(&mut last_frame) {
-                    Ok(()) => {
+                match camera.frame_view(&mut scratch) {
+                    Ok(view) => {
                         times_us.push(t0.elapsed().as_micros() as u64);
+                        let now = Instant::now();
+                        if have_frame && now.duration_since(delivered).as_micros() > 66_666 {
+                            gaps += 1;
+                        }
+                        delivered = now;
                         have_frame = true;
+                        if times_us.len() >= n as usize
+                            && now.duration_since(t_all).as_secs() >= u64::from(cli.soak_secs)
+                        {
+                            last_frame.width = view.width;
+                            last_frame.height = view.height;
+                            last_frame.pixels.clear();
+                            last_frame.pixels.extend_from_slice(view.pixels);
+                            break;
+                        }
                     }
                     Err(err) => {
                         eprintln!("[selfcheck] [FAIL] camera frame error: {err}");
+                        have_frame = false;
                         failures += 1;
                         break;
                     }
                 }
+                if !matches!(before, Ok(Some(_))) {
+                    continue;
+                }
+                if let Ok(Some(diag)) = camera.try_get_diag() {
+                    waits.push(diag.last_wait_uframes);
+                    segments[0].push(diag.last_uvc_us);
+                    segments[1].push(diag.last_jpu_us);
+                    segments[2].push(diag.last_copy_us);
+                }
             }
-            if !times_us.is_empty() {
-                times_us.sort_unstable();
+            let seconds = delivered.duration_since(t_all).as_secs_f64();
+            match (before, camera.try_get_diag()) {
+                (Ok(Some(start)), Ok(Some(end))) => {
+                    let diag = end.since(start);
+                    let divisor = diag.frames_ok.max(1) as f64 * 1000.0;
+                    if have_frame {
+                        waits.push(end.last_wait_uframes);
+                        segments[0].push(end.last_uvc_us);
+                        segments[1].push(end.last_jpu_us);
+                        segments[2].push(end.last_copy_us);
+                    }
+                    let stage_p95 = segments.map(|mut samples| percentile(&mut samples, 95));
+                    eprintln!("[selfcheck] camera kernel diag: uvc_avg={:.3}ms jpu_avg={:.3}ms copy_avg={:.3}ms invalid={} recov={} jpu_reset={} flags=0x{:x} exp={} frames={} wait_uf_p95={} uvc_p95_us={} jpu_p95_us={} copy_p95_us={} mmap={}",
+                        diag.sum_uvc_us as f64 / divisor, diag.sum_jpu_us as f64 / divisor, diag.sum_copy_us as f64 / divisor,
+                        diag.invalid_frames, diag.uvc_recoveries, diag.jpu_resets, diag.ctrl_flags, diag.cur_exposure_100us,
+                        diag.frames_ok, percentile(&mut waits, 95), stage_p95[0], stage_p95[1], stage_p95[2], camera.mapped());
+                    if diag.frames_ok != times_us.len() as u64
+                        || waits.len() != times_us.len()
+                        || (cli.soak_secs > 0 && (diag.uvc_recoveries != 0 || diag.jpu_resets != 0))
+                    {
+                        eprintln!("[selfcheck] [FAIL] camera counters or recovery during soak");
+                        failures += 1;
+                    }
+                    if cfg.chassis.lock_exposure && diag.ctrl_flags & 3 != 3 {
+                        eprintln!("[selfcheck] [WARN] exposure/WB lock not confirmed");
+                    }
+                }
+                (Ok(None), Ok(None)) => eprintln!("[selfcheck] camera kernel diag unavailable"),
+                (first, last) => {
+                    failures += 1;
+                    eprintln!("[selfcheck] [FAIL] inconsistent diagnostics: {first:?} {last:?}");
+                }
+            }
+            if have_frame {
                 let sum: u64 = times_us.iter().sum();
                 let avg_ms = sum as f64 / times_us.len() as f64 / 1000.0;
-                let p95_ms = times_us[(times_us.len() * 95 / 100).min(times_us.len() - 1)] as f64
-                    / 1000.0;
-                let fps = times_us.len() as f64 / t_all.elapsed().as_secs_f64().max(1e-6);
+                let p95_ms = percentile(&mut times_us, 95) as f64 / 1000.0;
+                let p50_ms = times_us[times_us.len().div_ceil(2) - 1] as f64 / 1000.0;
+                let fps = times_us.len() as f64 / seconds.max(1e-6);
                 eprintln!(
-                    "[selfcheck] [OK] camera {} frames: avg={avg_ms:.1}ms p95={p95_ms:.1}ms ({fps:.1} fps)",
+                    "[selfcheck] [OK] camera {} frames: avg={avg_ms:.3}ms p95={p95_ms:.3}ms ({fps:.2} fps) p50={p50_ms:.3}ms seconds={seconds:.3} gaps_over_2_periods={gaps}",
                     times_us.len()
                 );
                 let mut vision = akars::bucket::BucketVision::default();
@@ -317,17 +395,33 @@ fn run_selfcheck(cli: SelfcheckCli) {
     match open_model(&cli.model) {
         Ok(mut model) => {
             eprintln!("[selfcheck] [OK] model: {}", model.summary());
+            eprintln!(
+                "[selfcheck] classes={:?} vision={}",
+                model.model_classes(),
+                cfg.bucket.vision_mode.description(model.model_classes())
+            );
             if have_frame {
+                let hybrid_bucket = cfg.bucket.vision_mode.active(model.model_classes());
+                let bucket_conf = if hybrid_bucket {
+                    cfg.bucket.yolo_conf
+                } else {
+                    cli.conf
+                };
                 let inf_cfg = InferenceConfig {
                     classes_num: cli.classes,
-                    confidence_threshold: cli.conf,
+                    confidence_threshold: if hybrid_bucket {
+                        cli.conf.min(cfg.bucket.yolo_conf)
+                    } else {
+                        cli.conf
+                    },
                     iou_threshold: cli.iou,
                 };
                 let mut dets = Vec::with_capacity(64);
                 let mut pre_sum = 0i64;
                 let mut fwd_sum = 0i64;
                 let mut post_sum = 0i64;
-                let runs = 12usize;
+                let runs = cli.frames.max(1) as usize;
+                let mut forward_samples = Vec::with_capacity(runs);
                 let mut ok_runs = 0usize;
                 // 2 warmup runs
                 for _ in 0..2 {
@@ -335,9 +429,11 @@ fn run_selfcheck(cli: SelfcheckCli) {
                 }
                 for _ in 0..runs {
                     let mut timing = InferTiming::default();
-                    match model.infer_timed_into(&last_frame, inf_cfg, Some(&mut timing), &mut dets) {
+                    match model.infer_timed_into(&last_frame, inf_cfg, Some(&mut timing), &mut dets)
+                    {
                         Ok(()) => {
                             pre_sum += timing.preprocess_us;
+                            forward_samples.push(timing.forward_us);
                             fwd_sum += timing.forward_us;
                             post_sum += timing.postprocess_us;
                             ok_runs += 1;
@@ -350,6 +446,17 @@ fn run_selfcheck(cli: SelfcheckCli) {
                     }
                 }
                 if ok_runs > 0 {
+                    forward_samples.sort_unstable();
+                    eprintln!(
+                        "[selfcheck] TPU p95={:.3}ms ball={} bucket={}",
+                        forward_samples[(ok_runs * 95).div_ceil(100) - 1] as f64 / 1000.,
+                        dets.iter()
+                            .filter(|item| item.cls == 0 && item.score >= cli.conf)
+                            .count(),
+                        dets.iter()
+                            .filter(|item| item.cls == 1 && item.score >= bucket_conf)
+                            .count()
+                    );
                     let pre_ms = pre_sum as f64 / ok_runs as f64 / 1000.0;
                     let fwd_ms = fwd_sum as f64 / ok_runs as f64 / 1000.0;
                     let post_ms = post_sum as f64 / ok_runs as f64 / 1000.0;
@@ -361,8 +468,8 @@ fn run_selfcheck(cli: SelfcheckCli) {
                     );
                     for (i, d) in dets.iter().take(5).enumerate() {
                         eprintln!(
-                            "  det#{i}: score={:.3} cx={:.1} cy={:.1} w={:.1} h={:.1}",
-                            d.score, d.bbox.x, d.bbox.y, d.bbox.w, d.bbox.h
+                            "  det#{i}: cls={} score={:.3} cx={:.1} cy={:.1} w={:.1} h={:.1}",
+                            d.cls, d.score, d.bbox.x, d.bbox.y, d.bbox.w, d.bbox.h
                         );
                     }
                 }
@@ -413,7 +520,9 @@ fn run_selfcheck(cli: SelfcheckCli) {
                                     );
                                 }
                             }
-                            Err(err) => eprintln!("[selfcheck] [WARN] post-pulse encoder read failed: {err}"),
+                            Err(err) => eprintln!(
+                                "[selfcheck] [WARN] post-pulse encoder read failed: {err}"
+                            ),
                         }
                     }
                 }
@@ -430,15 +539,13 @@ fn run_selfcheck(cli: SelfcheckCli) {
 
     // 4. Arm & PRAD check
     match Arm::open(&cli.arm, 115200) {
-        Ok(mut arm) => {
-            match arm.read_pulse(2) {
-                Some(pulse) => eprintln!("[selfcheck] [OK] arm {} PRAD servo2 pulse={pulse}", cli.arm),
-                None => eprintln!(
-                    "[selfcheck] [WARN] arm {} opened, PRAD servo2 unavailable (grab_verify={})",
-                    cli.arm, cfg.arm.grab_verify
-                ),
-            }
-        }
+        Ok(mut arm) => match arm.read_pulse(2) {
+            Some(pulse) => eprintln!("[selfcheck] [OK] arm {} PRAD servo2 pulse={pulse}", cli.arm),
+            None => eprintln!(
+                "[selfcheck] [WARN] arm {} opened, PRAD servo2 unavailable (grab_verify={})",
+                cli.arm, cfg.arm.grab_verify
+            ),
+        },
         Err(err) => {
             eprintln!("[selfcheck] [FAIL] arm {}: {err}", cli.arm);
             failures += 1;
@@ -451,6 +558,14 @@ fn run_selfcheck(cli: SelfcheckCli) {
         eprintln!("[selfcheck] RESULT: {failures} FAILURE(S)");
         std::process::exit(1);
     }
+}
+
+fn percentile<Value: Copy + Ord + Default>(samples: &mut [Value], percent: usize) -> Value {
+    samples.sort_unstable();
+    samples
+        .get((samples.len() * percent).div_ceil(100).saturating_sub(1))
+        .copied()
+        .unwrap_or_default()
 }
 
 fn run_armtest(cli: ArmTestCli) {
@@ -684,6 +799,7 @@ fn run_capture(cli: CaptureCli) {
     // 桶色/最小面积的标定同样要看到调好的配置:否则 `capture --bucket` 打出来的
     // 判据和整车实际用的对不上。板端默认路径与其它子命令一致。
     config::init(config::load(&cli.config));
+    akars::robot::install_signal_handlers();
     let mut camera = match UsbCamera::open(&cli.camera) {
         Ok(camera) => {
             let info = camera.info();
@@ -699,10 +815,18 @@ fn run_capture(cli: CaptureCli) {
         }
     };
 
+    if let Err(err) = camera.prepare(&config::get().chassis) {
+        eprintln!("[capture] camera warmup failed: {err}");
+        std::process::exit(1);
+    }
+    let mut frame = akars::camera::CameraFrame::default();
     // Discard the first few frames so the sensor's auto exposure / white
     // balance can settle before we keep one.
     for i in 0..cli.warmup {
-        if let Err(err) = camera.get_frame() {
+        if akars::robot::stop_requested() {
+            return;
+        }
+        if let Err(err) = camera.frame_view(&mut frame) {
             eprintln!("[capture] warm-up frame {i} failed: {err}");
             std::process::exit(1);
         }
@@ -711,40 +835,44 @@ fn run_capture(cli: CaptureCli) {
         eprintln!("[capture] discarded {} warm-up frame(s)", cli.warmup);
     }
 
-    let frame = match camera.get_frame() {
-        Ok(frame) => frame,
-        Err(err) => {
+    let mut saved = 0u32;
+    for index in 0..cli.burst {
+        if akars::robot::stop_requested() {
+            break;
+        }
+        let started = std::time::Instant::now();
+        let output = burst_output_path(&cli.output, cli.burst, index);
+        let frame = camera.frame_view(&mut frame).unwrap_or_else(|err| {
             eprintln!("[capture] failed to capture frame: {err}");
             std::process::exit(1);
-        }
-    };
+        });
 
-    // ── 桶色检测(--bucket):对着真桶标定颜色/距离,不用开整车 ──
-    if cli.bucket {
-        let (w, h) = (frame.width as i32, frame.height as i32);
-        // 本分支取帧路径固定返回 YUV422 planar。
-        let planar = akars::camera::PlanarFormat::I422;
-        let bcfg = config::get().bucket;
-        match akars::bucket::detect_bucket(&frame.pixels, w, h, planar, bcfg.min_area_fullres) {
-            Some(r) => eprintln!(
-                "[bucket] found area={:.3} ({:.0}% of frame) box=({},{},{},{}) center=({},{})",
-                r.area_ratio,
-                r.area_ratio * 100.0,
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                r.cx,
-                r.cy
-            ),
-            None => eprintln!(
-                "[bucket] not found (min_area={} full-res px)",
-                bcfg.min_area_fullres
-            ),
-        }
-        // 判不出来时最有用的一条:桶的实际色相落在哪。
-        let color = akars::bucket::target_color();
-        match akars::bucket::bucket_color_stats(&frame.pixels, w, h, planar) {
+        // ── 桶色检测(--bucket):对着真桶标定颜色/距离,不用开整车 ──
+        if cli.bucket {
+            let (w, h) = (frame.width as i32, frame.height as i32);
+            // 本分支取帧路径固定返回 YUV422 planar。
+            let planar = akars::camera::PlanarFormat::I422;
+            let bcfg = config::get().bucket;
+            match akars::bucket::detect_bucket(frame.pixels, w, h, planar, bcfg.min_area_fullres) {
+                Some(r) => eprintln!(
+                    "[bucket] found area={:.3} ({:.0}% of frame) box=({},{},{},{}) center=({},{})",
+                    r.area_ratio,
+                    r.area_ratio * 100.0,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    r.cx,
+                    r.cy
+                ),
+                None => eprintln!(
+                    "[bucket] not found (min_area={} full-res px)",
+                    bcfg.min_area_fullres
+                ),
+            }
+            // 判不出来时最有用的一条:桶的实际色相落在哪。
+            let color = akars::bucket::target_color();
+            match akars::bucket::bucket_color_stats(frame.pixels, w, h, planar) {
             Some((hue, sat, val, n)) => eprintln!(
                 "[bucket] coloured pixels: mean H={hue} S={sat} V={val} (n={n}, 目标色 {} 判据 {} 且 S≥{} V≥{})",
                 color.name,
@@ -754,24 +882,57 @@ fn run_capture(cli: CaptureCli) {
             ),
             None => eprintln!("[bucket] no coloured pixels in view (S/V 下限全灭)"),
         }
-    }
+        }
 
-    if let Err(err) = akars::image_bridge::save_yuv422p(
-        &frame.pixels,
-        frame.width as i32,
-        frame.height as i32,
-        &cli.output,
-    ) {
-        eprintln!("[capture] failed to write {}: {err}", cli.output.display());
-        std::process::exit(1);
-    }
+        if let Err(err) = akars::image_bridge::save_yuv422p(
+            frame.pixels,
+            frame.width as i32,
+            frame.height as i32,
+            &output,
+        ) {
+            eprintln!("[capture] failed to write {}: {err}", output.display());
+            std::process::exit(1);
+        }
 
-    eprintln!(
-        "[capture] wrote {}x{} frame to {}",
-        frame.width,
-        frame.height,
-        cli.output.display()
-    );
+        saved += 1;
+        eprintln!(
+            "[capture] wrote {}x{} frame to {}",
+            frame.width,
+            frame.height,
+            output.display()
+        );
+        if index + 1 < cli.burst {
+            let interval = std::time::Duration::from_millis(cli.interval_ms);
+            while !akars::robot::stop_requested() {
+                let remaining = interval.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(20)));
+            }
+        }
+    }
+    if cli.burst > 1 {
+        eprintln!(
+            "[capture] burst complete: saved {saved}/{} frame(s)",
+            cli.burst
+        );
+    }
+}
+
+fn burst_output_path(base: &std::path::Path, burst: u32, index: u32) -> PathBuf {
+    if burst <= 1 {
+        return base.to_path_buf();
+    }
+    let stripped = match base.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if matches!(ext.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png") => {
+            base.with_extension("")
+        }
+        _ => base.to_path_buf(),
+    };
+    let mut name = stripped.into_os_string();
+    name.push(format!("_{index:04}.jpg"));
+    PathBuf::from(name)
 }
 
 fn parse_cli(args: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -862,8 +1023,10 @@ fn parse_selfcheck_cli(args: impl Iterator<Item = String>) -> Result<SelfcheckCl
             "--config" => cli.config = PathBuf::from(take_value(&mut args, "--config")?),
             "--frames" => {
                 cli.frames = take_value(&mut args, "--frames")?
-                    .parse()
-                    .map_err(|_| "--frames expects a positive integer".to_string())?;
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| (1..=200_000).contains(value))
+                    .ok_or("--frames expects 1..200000")?;
             }
             "--classes" => {
                 cli.classes = take_value(&mut args, "--classes")?
@@ -879,6 +1042,13 @@ fn parse_selfcheck_cli(args: impl Iterator<Item = String>) -> Result<SelfcheckCl
                 cli.iou = take_value(&mut args, "--iou")?
                     .parse()
                     .map_err(|_| "--iou expects a float".to_string())?;
+            }
+            "--soak-secs" => {
+                cli.soak_secs = take_value(&mut args, "--soak-secs")?
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|value| (1..=3600).contains(value))
+                    .ok_or("--soak-secs expects 1..3600")?;
             }
             "--move-cal" => cli.move_cal = true,
             value if value.starts_with('-') => {
@@ -1092,6 +1262,19 @@ fn parse_capture_cli(args: impl Iterator<Item = String>) -> Result<CaptureCli, S
                     .parse()
                     .map_err(|_| "--warmup expects a non-negative integer".to_string())?;
             }
+            "--burst" => {
+                cli.burst = take_value(&mut args, "--burst")?
+                    .parse()
+                    .map_err(|_| "invalid --burst")?;
+                if cli.burst == 0 {
+                    return Err("--burst must be positive".into());
+                }
+            }
+            "--interval-ms" => {
+                cli.interval_ms = take_value(&mut args, "--interval-ms")?
+                    .parse()
+                    .map_err(|_| "invalid --interval-ms")?
+            }
             "--bucket" => cli.bucket = true,
             value if value.starts_with('-') => {
                 return Err(format!("unknown capture option: {value}"));
@@ -1118,19 +1301,19 @@ fn take_value(
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  akars [hunt] <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--move-cal]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--bucket] [--config PATH]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]\n  akars encoder-probe [DEV] [--no-init] [--watch] [--samples N] [--interval MS]"
+        "Usage:\n  akars [hunt] <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--soak-secs N] [--move-cal]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]\n  akars encoder-probe [DEV] [--no-init] [--watch] [--samples N] [--interval MS]"
     );
 }
 
 fn print_selfcheck_usage() {
     eprintln!(
-        "Usage: akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--move-cal]\n\nVerifies camera FPS, bucket color LUT, TPU model summary/latency, motor/encoder link,\nand arm PRAD feedback before a match. Pass --move-cal ONLY with wheels lifted to\nauto-detect encoder_left_sign / encoder_right_sign.\n\nDefaults:\n  --camera /dev/cvi-usb-camera0\n  --motor /dev/ttyS1\n  --arm /dev/ttyS2\n  --config /root/akars.toml\n  --frames 20"
+        "Usage: akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--soak-secs 1..3600] [--move-cal]\n\nVerifies camera FPS, bucket color LUT, TPU model summary/latency, motor/encoder link,\nand arm PRAD feedback before a match. --soak-secs extends camera sampling only.\nPass --move-cal ONLY with wheels lifted to auto-detect encoder_left_sign / encoder_right_sign.\n\nDefaults:\n  --camera /dev/cvi-usb-camera0\n  --motor /dev/ttyS1\n  --arm /dev/ttyS2\n  --config /root/akars.toml\n  --frames 20"
     );
 }
 
 fn print_capture_usage() {
     eprintln!(
-        "Usage: akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--bucket] [--config PATH]\n\nGrabs a single JPEG frame from the camera, discarding the first N frames so the\nsensor's auto exposure / white balance can settle (warm up).\n\nWith --bucket it also runs the bucket-colour detector on that frame and reports the\nblob it would chase, the area ratio (放球阈值 0.90 / 制动阈值 0.70), and the mean\nH/S/V of the coloured pixels — so the colour thresholds can be calibrated against\nthe real bucket without driving the car.\n\nDefaults:\n  --camera /dev/cvi-usb-camera0\n  --out capture.jpg\n  --warmup 30\n  --config /root/akars.toml"
+        "Usage: akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n\nOpens and warms up the camera once. With --burst N, writes prefix_0000.jpg etc.\nUse Ctrl-C to end a burst early.\n\nWith --bucket it also runs the bucket-colour detector on that frame and reports the\nblob it would chase, the area ratio (放球阈值 0.90 / 制动阈值 0.70), and the mean\nH/S/V of the coloured pixels — so the colour thresholds can be calibrated against\nthe real bucket without driving the car.\n\nDefaults:\n  --camera /dev/cvi-usb-camera0\n  --out capture.jpg\n  --warmup 30\n  --config /root/akars.toml"
     );
 }
 
@@ -1154,12 +1337,60 @@ fn print_armtest_usage() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_soak_and_nearest_rank_percentile() {
+        let parse = |seconds: &str| {
+            super::parse_selfcheck_cli(
+                ["model", "--soak-secs", seconds]
+                    .map(str::to_owned)
+                    .into_iter(),
+            )
+        };
+        assert_eq!(parse("600").unwrap().soak_secs, 600);
+        assert!(parse("0").is_err());
+        assert!(parse("3601").is_err());
+        assert_eq!(
+            super::percentile(&mut (1..=200).rev().collect::<Vec<_>>(), 95),
+            190
+        );
+    }
+
+    #[test]
+    fn capture_burst_validates_count_and_interval() {
+        let parsed = super::parse_capture_cli(
+            ["--burst", "80", "--interval-ms", "250", "/tmp/ds/run"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .unwrap();
+        assert_eq!((parsed.burst, parsed.interval_ms), (80, 250));
+        assert!(super::parse_capture_cli(["--burst", "0"].map(str::to_owned).into_iter()).is_err());
+        assert_eq!(
+            super::burst_output_path(std::path::Path::new("/tmp/ds/arena_run1"), 80, 7),
+            PathBuf::from("/tmp/ds/arena_run1_0007.jpg")
+        );
+        assert_eq!(
+            super::burst_output_path(std::path::Path::new("capture.jpg"), 80, 0),
+            PathBuf::from("capture_0000.jpg")
+        );
+        assert_eq!(
+            super::burst_output_path(std::path::Path::new("/tmp/ds/run.v2"), 80, 12),
+            PathBuf::from("/tmp/ds/run.v2_0012.jpg")
+        );
+        assert_eq!(
+            super::burst_output_path(std::path::Path::new("capture.jpg"), 1, 0),
+            PathBuf::from("capture.jpg")
+        );
+    }
+
     use super::*;
 
     #[test]
     fn parses_bare_hunt_explicit_hunt_and_selfcheck_with_tty_s1_default() {
         let bare = parse_cli(["/root/active.cvimodel".to_string()].into_iter()).unwrap();
-        let Command::Hunt(cli) = bare else { panic!("expected Hunt") };
+        let Command::Hunt(cli) = bare else {
+            panic!("expected Hunt")
+        };
         assert_eq!(cli.motor, "/dev/ttyS1");
         assert_eq!(cli.model, PathBuf::from("/root/active.cvimodel"));
 
@@ -1173,7 +1404,9 @@ mod tests {
             .into_iter(),
         )
         .unwrap();
-        let Command::Hunt(cli2) = explicit else { panic!("expected Hunt") };
+        let Command::Hunt(cli2) = explicit else {
+            panic!("expected Hunt")
+        };
         assert_eq!(cli2.motor, "/dev/ttyS3");
         assert_eq!(cli2.model, PathBuf::from("/root/tennis384-raw.cvimodel"));
 
@@ -1188,7 +1421,9 @@ mod tests {
             .into_iter(),
         )
         .unwrap();
-        let Command::Selfcheck(scli) = sc else { panic!("expected Selfcheck") };
+        let Command::Selfcheck(scli) = sc else {
+            panic!("expected Selfcheck")
+        };
         assert_eq!(scli.motor, "/dev/ttyS1");
         assert!(scli.move_cal);
         assert_eq!(scli.frames, 10);

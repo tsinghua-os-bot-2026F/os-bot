@@ -212,7 +212,15 @@ impl BucketVision {
         previous: Option<BucketResult>,
     ) -> Option<BucketResult> {
         let cfg = config::get().bucket;
-        self.detect_with_cfg(frame, width, height, planar, min_area_fullres, previous, &cfg)
+        self.detect_with_cfg(
+            frame,
+            width,
+            height,
+            planar,
+            min_area_fullres,
+            previous,
+            &cfg,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -237,11 +245,12 @@ impl BucketVision {
 
         // For I422 frames of real camera resolution (>= 64px even height), subsample chroma
         // vertically 2x to match I420's 2x2 grid (half the CPU work, identical area ratio).
-        let (grid_h, eff_sy, row_step) = if planar == PlanarFormat::I422 && height >= 64 && height % 2 == 0 {
-            (layout.ch / 2, 2i32, 2usize)
-        } else {
-            (layout.ch, layout.sy, 1usize)
-        };
+        let (grid_h, eff_sy, row_step) =
+            if planar == PlanarFormat::I422 && height >= 64 && height % 2 == 0 {
+                (layout.ch / 2, 2i32, 2usize)
+            } else {
+                (layout.ch, layout.sy, 1usize)
+            };
         let grid_samples = (layout.cw * grid_h) as usize;
         let min_area_grid = (min_area_fullres / (layout.sx * eff_sy)).max(1);
 
@@ -256,7 +265,85 @@ impl BucketVision {
             &mut self.components,
         );
 
-        let boxes = &self.components.boxes;
+        Self::pick_box_result(
+            &self.components.boxes,
+            width,
+            height,
+            &layout,
+            eff_sy,
+            grid_samples,
+            previous,
+            None,
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detect_near_anchor(
+        &mut self,
+        frame: &[u8],
+        width: i32,
+        height: i32,
+        planar: PlanarFormat,
+        min_area_fullres: i32,
+        anchor_cx: i32,
+        max_dx: i32,
+        cfg: &config::BucketConfig,
+    ) -> Option<BucketResult> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let layout = ChromaLayout::for_format(planar, width, height);
+        let needed = layout.v_off + layout.sample_count();
+        if frame.len() < needed {
+            return None;
+        }
+
+        let (grid_h, eff_sy, row_step) =
+            if planar == PlanarFormat::I422 && height >= 64 && height % 2 == 0 {
+                (layout.ch / 2, 2i32, 2usize)
+            } else {
+                (layout.ch, layout.sy, 1usize)
+            };
+        let grid_samples = (layout.cw * grid_h) as usize;
+        let min_area_grid = (min_area_fullres / (layout.sx * eff_sy)).max(1);
+
+        detect_boxes_fused(
+            frame,
+            width as usize,
+            &layout,
+            grid_h,
+            row_step,
+            cfg.bucket_color,
+            min_area_grid,
+            &mut self.components,
+        );
+
+        Self::pick_box_result(
+            &self.components.boxes,
+            width,
+            height,
+            &layout,
+            eff_sy,
+            grid_samples,
+            None,
+            Some((anchor_cx, max_dx.max(0))),
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pick_box_result(
+        boxes: &[BucketBox],
+        width: i32,
+        height: i32,
+        layout: &ChromaLayout,
+        eff_sy: i32,
+        grid_samples: usize,
+        previous: Option<BucketResult>,
+        anchor_gate: Option<(i32, i32)>,
+        cfg: &config::BucketConfig,
+    ) -> Option<BucketResult> {
         let best = boxes
             .iter()
             .filter(|item| {
@@ -269,6 +356,12 @@ impl BucketVision {
                 if cfg.min_cy_frac > 0.0 {
                     let cy_full = (item.y + item.h / 2) * eff_sy;
                     if (cy_full as f32 / height as f32) < cfg.min_cy_frac {
+                        return false;
+                    }
+                }
+                if let Some((anchor_cx, max_dx)) = anchor_gate {
+                    let cx = (item.x + item.w / 2) * layout.sx;
+                    if (cx - anchor_cx).abs() > max_dx {
                         return false;
                     }
                 }
@@ -440,6 +533,10 @@ impl ColorLut {
 }
 
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Classification takes the sampled channels and both target palettes"
+)]
 fn classify_yuv_cell(
     y0: i32,
     y1: i32,
@@ -664,7 +761,11 @@ fn detect_boxes_fused(
             }
             let y_avg = if is_i420 {
                 let x = col * 2;
-                ((y_row0[x] as u32 + y_row0[x + 1] as u32 + y_row1[x] as u32 + y_row1[x + 1] as u32) >> 2) as u8
+                ((y_row0[x] as u32
+                    + y_row0[x + 1] as u32
+                    + y_row1[x] as u32
+                    + y_row1[x + 1] as u32)
+                    >> 2) as u8
             } else {
                 let x = col * 2;
                 ((y_row0[x] as u32 + y_row0[x + 1] as u32) >> 1) as u8
@@ -684,7 +785,11 @@ fn detect_boxes_fused(
                 }
                 let y_avg = if is_i420 {
                     let x = col * 2;
-                    ((y_row0[x] as u32 + y_row0[x + 1] as u32 + y_row1[x] as u32 + y_row1[x + 1] as u32) >> 2) as u8
+                    ((y_row0[x] as u32
+                        + y_row0[x + 1] as u32
+                        + y_row1[x] as u32
+                        + y_row1[x + 1] as u32)
+                        >> 2) as u8
                 } else {
                     let x = col * 2;
                     ((y_row0[x] as u32 + y_row0[x + 1] as u32) >> 1) as u8
@@ -696,7 +801,11 @@ fn detect_boxes_fused(
             }
             let right = col;
             let id = runs.len();
-            runs.push(Run { left, right, row: gy });
+            runs.push(Run {
+                left,
+                right,
+                row: gy,
+            });
             parents.push(id as i32);
             while prev < preceding.end && runs[prev].right <= left {
                 prev += 1;
@@ -1098,6 +1207,132 @@ pub struct FrameView<'a> {
     pub planar: PlanarFormat,
 }
 
+pub fn select_yolo_bucket(
+    detections: &[crate::detector::Detection],
+    width: i32,
+    height: i32,
+    previous: Option<BucketResult>,
+    cfg: &config::BucketConfig,
+) -> Option<BucketResult> {
+    select_candidate(detections, width, height, previous, cfg, |_| true)
+}
+fn select_candidate(
+    detections: &[crate::detector::Detection],
+    width: i32,
+    height: i32,
+    previous: Option<BucketResult>,
+    cfg: &config::BucketConfig,
+    accept: impl Fn(BucketResult) -> bool,
+) -> Option<BucketResult> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    detections
+        .iter()
+        .filter_map(|item| {
+            let bounds = item.bbox;
+            if item.cls != 1
+                || !item.score.is_finite()
+                || item.score < cfg.yolo_conf
+                || ![bounds.x, bounds.y, bounds.w, bounds.h]
+                    .into_iter()
+                    .all(f32::is_finite)
+                || bounds.w <= 0.0
+                || bounds.h <= 0.0
+            {
+                return None;
+            }
+            let left = (bounds.x - bounds.w * 0.5).floor().clamp(0., width as f32) as i32;
+            let right = (bounds.x + bounds.w * 0.5).ceil().clamp(0., width as f32) as i32;
+            let top = (bounds.y - bounds.h * 0.5).floor().clamp(0., height as f32) as i32;
+            let bottom = (bounds.y + bounds.h * 0.5).ceil().clamp(0., height as f32) as i32;
+            let (w, h) = (right - left, bottom - top);
+            let result = BucketResult {
+                x: left,
+                y: top,
+                w,
+                h,
+                cx: left + w / 2,
+                cy: top + h / 2,
+                area_ratio: (w as f32 / width as f32) * (h as f32 / height as f32),
+            };
+            if w <= 0
+                || h <= 0
+                || (result.cy as f32) < cfg.min_cy_frac * height as f32
+                || !accept(result)
+            {
+                return None;
+            }
+            let consistent = previous.is_some_and(|prev| {
+                (result.cx - prev.cx).abs() <= width / 4
+                    && (result.cy - prev.cy).abs() <= height / 4
+            });
+            Some((consistent, item.score * result.area_ratio, result))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|entry| entry.2)
+}
+pub fn verified_yolo_bucket(
+    frame: FrameView<'_>,
+    detections: &[crate::detector::Detection],
+    previous: Option<BucketResult>,
+    cfg: &config::BucketConfig,
+) -> Option<BucketResult> {
+    if !cfg.yolo_color_verify {
+        return select_yolo_bucket(detections, frame.width, frame.height, previous, cfg);
+    }
+    select_candidate(
+        detections,
+        frame.width,
+        frame.height,
+        previous,
+        cfg,
+        |candidate| {
+            bbox_target_color_ratio(frame, candidate, cfg.bucket_color) >= cfg.yolo_min_color_ratio
+        },
+    )
+}
+pub fn bbox_target_color_ratio(
+    frame: FrameView<'_>,
+    region: BucketResult,
+    color: config::BucketColor,
+) -> f32 {
+    let (width, height) = (frame.width, frame.height);
+    if width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 {
+        return 0.;
+    }
+    let layout = ChromaLayout::for_format(frame.planar, width, height);
+    if frame.pixels.len() < layout.v_off + layout.sample_count() {
+        return 0.;
+    }
+    let (left, right) = (
+        region.x.clamp(0, width),
+        region.x.saturating_add(region.w).clamp(0, width),
+    );
+    let (top, bottom) = (
+        region.y.clamp(0, height),
+        region.y.saturating_add(region.h).clamp(0, height),
+    );
+    let lut = color_lut(color);
+    let preset = color_preset(color);
+    let mut total = 0;
+    let mut hits = 0;
+    for row in (top..bottom).step_by(((bottom - top) / 32).max(layout.sy) as usize) {
+        for col in (left..right).step_by(((right - left) / 32).max(layout.sx) as usize) {
+            let idx = (row / layout.sy * layout.cw + col / layout.sx) as usize;
+            hits += i32::from(matches_yuv_fast(
+                frame.pixels[(row * width + col) as usize],
+                frame.pixels[layout.u_off + idx],
+                frame.pixels[layout.v_off + idx],
+                lut,
+                &preset,
+            ));
+            total += 1;
+        }
+    }
+    hits as f32 / total.max(1) as f32
+}
+
 /// 桶流程是否还在进行中。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BucketOutcome {
@@ -1117,7 +1352,7 @@ pub enum BucketPhase {
     /// 已确认，差速对准并趋近。
     Approaching,
     /// 够近，硬刹 350ms（参考在停车前整段 brake）。
-    Braking { until: Instant },
+    Braking { started: Instant, until: Instant },
     /// 已松爪，等舵机走完再把机械臂归位。
     DepositRelease { until: Instant },
     /// 机械臂归位中，之后放球尾部结束。
@@ -1135,6 +1370,10 @@ pub struct BucketTrack {
     /// 连续看不到桶的帧数（趋近中用它决定退回搜索）。
     lost: i32,
     previous: Option<BucketResult>,
+    last_find_theta: Option<f32>,
+    find_turned_rad: f32,
+    near_hsv_locked: bool,
+    prior_done: bool,
     search_sign: i32,
     aligning_since: Option<Instant>,
 }
@@ -1146,6 +1385,10 @@ impl Default for BucketTrack {
             confirm: 0,
             lost: 0,
             previous: None,
+            last_find_theta: None,
+            find_turned_rad: 0.0,
+            near_hsv_locked: false,
+            prior_done: false,
             search_sign: 1,
             aligning_since: None,
         }
@@ -1168,11 +1411,34 @@ impl BucketTrack {
 
     /// Abort an in-flight bucket search/approach (e.g. mid-lift verify detected a dropped ball).
     pub fn abort(&mut self) {
+        self.last_find_theta = None;
+        self.find_turned_rad = 0.0;
+        self.near_hsv_locked = false;
+        self.prior_done = false;
         self.phase = BucketPhase::Idle;
         self.confirm = 0;
         self.lost = 0;
         self.previous = None;
         self.aligning_since = None;
+    }
+
+    /// Area ratio of the most recently tracked bucket blob, if any.
+    pub fn last_area(&self) -> Option<f32> {
+        self.previous.map(|r| r.area_ratio)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_approaching(&mut self, area_ratio: f32) {
+        self.phase = BucketPhase::Approaching;
+        self.previous = Some(BucketResult {
+            area_ratio,
+            cx: 320,
+            cy: 240,
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 480,
+        });
     }
 
     /// Whether the bucket flow is currently in the post-deposit reverse backoff phase.
@@ -1293,6 +1559,10 @@ impl BucketTrack {
 
     /// 收尾：清干净状态并把控制权交回追球。
     fn finish(&mut self) -> BucketOutcome {
+        self.last_find_theta = None;
+        self.find_turned_rad = 0.0;
+        self.near_hsv_locked = false;
+        self.prior_done = false;
         self.phase = BucketPhase::Idle;
         self.confirm = 0;
         self.lost = 0;
@@ -1312,6 +1582,38 @@ impl BucketTrack {
         now: Instant,
     ) -> BucketOutcome {
         self.step_with_vision(frame, motor, arm, now, &mut BucketVision::default())
+    }
+    fn find_speed(&mut self, cfg: &config::BucketConfig, theta: Option<f32>) -> i32 {
+        let slow = if cfg.search_speed > 0 {
+            cfg.search_speed.clamp(MIN_MOVING_SPEED, 100)
+        } else {
+            return 0;
+        };
+        let Some(angle) = theta.filter(|value| value.is_finite()) else {
+            // Pose lost mid fast-turn: the turned angle can no longer be measured, so
+            // never keep spinning fast blind -- fall back to slow search for good.
+            if self.last_find_theta.take().is_some() {
+                self.prior_done = true;
+            }
+            return slow;
+        };
+        if self.prior_done || cfg.prior_turn_deg <= 0.0 || cfg.prior_turn_speed <= slow || slow > 75
+        {
+            return slow;
+        }
+        if let Some(previous) = self.last_find_theta.replace(angle) {
+            self.find_turned_rad += crate::odometry::wrap_angle(angle - previous).abs();
+        }
+        if self.find_turned_rad
+            < (cfg.prior_turn_deg - cfg.prior_decel_deg.max(0.0))
+                .max(0.0)
+                .to_radians()
+        {
+            cfg.prior_turn_speed.clamp(slow.max(MIN_MOVING_SPEED), 75)
+        } else {
+            self.prior_done = true;
+            slow
+        }
     }
     pub fn set_hint(&mut self, direction: i32) {
         if direction != 0 {
@@ -1337,6 +1639,77 @@ impl BucketTrack {
             _ => {}
         }
     }
+    pub fn previous_result(&self) -> Option<BucketResult> {
+        self.previous
+    }
+    pub fn needs_yolo(&self, cfg: &config::BucketConfig, has_yolo_bucket: bool) -> bool {
+        has_yolo_bucket
+            && cfg.vision_mode == config::BucketVisionMode::Hybrid
+            && !self.near_hsv_locked
+            && matches!(self.phase, BucketPhase::Find | BucketPhase::Approaching)
+    }
+    fn approach_result(
+        &mut self,
+        frame: FrameView<'_>,
+        vision: &mut BucketVision,
+        cfg: &config::BucketConfig,
+        hybrid: bool,
+        candidate: Option<BucketResult>,
+    ) -> Option<BucketResult> {
+        let previous = self.previous;
+        let deposit = if cfg.area_deposit.is_finite() {
+            cfg.area_deposit.clamp(0.02, 1.0)
+        } else {
+            BUCKET_AREA_DEPOSIT
+        };
+        let raw_handoff = if cfg.yolo_handoff_area.is_finite() {
+            cfg.yolo_handoff_area
+        } else {
+            0.55
+        };
+        let handoff = raw_handoff.clamp(0.01, deposit - 0.001);
+        if !hybrid || self.near_hsv_locked {
+            let result = vision.detect_with_cfg(
+                frame.pixels,
+                frame.width,
+                frame.height,
+                frame.planar,
+                cfg.min_area_fullres,
+                previous,
+                cfg,
+            );
+            if hybrid && result.is_some_and(|r| r.area_ratio < handoff * 0.65) {
+                // Unlock back to YOLO on the next frame without discarding this valid
+                // frame or falsely triggering standby/lost-to-Find.
+                self.near_hsv_locked = false;
+            }
+            return result;
+        }
+        let (anchor, min_area, tolerance) = match candidate {
+            Some(r) if r.area_ratio >= handoff => (r, handoff * 0.75, frame.width / 4),
+            None if previous.is_some_and(|r| r.area_ratio >= handoff * 0.70) => {
+                (previous?, handoff, frame.width / 3)
+            }
+            _ => return candidate,
+        };
+        if let Some(result) = vision
+            .detect_near_anchor(
+                frame.pixels,
+                frame.width,
+                frame.height,
+                frame.planar,
+                cfg.min_area_fullres,
+                anchor.cx,
+                tolerance,
+                cfg,
+            )
+            .filter(|r| r.area_ratio >= min_area)
+        {
+            self.near_hsv_locked = true;
+            return Some(result);
+        }
+        candidate
+    }
     pub fn step_with_vision(
         &mut self,
         frame: FrameView<'_>,
@@ -1345,10 +1718,35 @@ impl BucketTrack {
         now: Instant,
         vision: &mut BucketVision,
     ) -> BucketOutcome {
-        let cfg = config::get().bucket;
-        self.step_with_vision_and_cfg(frame, motor, arm, now, vision, &cfg)
+        self.step_with_vision_ext(frame, motor, arm, now, vision, false, None)
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Control inputs and device handles are passed explicitly"
+    )]
+    pub fn step_with_vision_ext(
+        &mut self,
+        frame: FrameView<'_>,
+        motor: &mut Motor,
+        arm: &mut Arm,
+        now: Instant,
+        vision: &mut BucketVision,
+        physically_stopped: bool,
+        odom_theta_rad: Option<f32>,
+    ) -> BucketOutcome {
+        self.step_with_feedback(
+            frame,
+            motor,
+            arm,
+            now,
+            vision,
+            &config::get().bucket,
+            physically_stopped,
+            odom_theta_rad,
+        )
     }
 
+    #[cfg(test)]
     fn step_with_vision_and_cfg(
         &mut self,
         frame: FrameView<'_>,
@@ -1358,6 +1756,54 @@ impl BucketTrack {
         vision: &mut BucketVision,
         cfg: &config::BucketConfig,
     ) -> BucketOutcome {
+        self.step_with_feedback(frame, motor, arm, now, vision, cfg, false, None)
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Control inputs and device handles are passed explicitly"
+    )]
+    fn step_with_feedback(
+        &mut self,
+        frame: FrameView<'_>,
+        motor: &mut Motor,
+        arm: &mut Arm,
+        now: Instant,
+        vision: &mut BucketVision,
+        cfg: &config::BucketConfig,
+        physically_stopped: bool,
+        odom_theta_rad: Option<f32>,
+    ) -> BucketOutcome {
+        self.step_with_hybrid(
+            frame,
+            motor,
+            arm,
+            now,
+            vision,
+            cfg,
+            false,
+            None,
+            physically_stopped,
+            odom_theta_rad,
+        )
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Explicit frame, devices and control feedback"
+    )]
+    pub fn step_with_hybrid(
+        &mut self,
+        frame: FrameView<'_>,
+        motor: &mut Motor,
+        arm: &mut Arm,
+        now: Instant,
+        vision: &mut BucketVision,
+        cfg: &config::BucketConfig,
+        has_yolo_bucket: bool,
+        yolo_bucket: Option<BucketResult>,
+        physically_stopped: bool,
+        odom_theta_rad: Option<f32>,
+    ) -> BucketOutcome {
+        let hybrid = has_yolo_bucket && cfg.vision_mode == config::BucketVisionMode::Hybrid;
         let (width, height, planar) = (frame.width, frame.height, frame.planar);
         let offset =
             (cfg.bucket_cx_offset_px.clamp(-320, 320) as i64 * i64::from(width) / 640) as i32;
@@ -1365,7 +1811,7 @@ impl BucketTrack {
         match self.phase {
             BucketPhase::Idle => BucketOutcome::Finished,
 
-            BucketPhase::Braking { until } => {
+            BucketPhase::Braking { started, until } => {
                 let current = vision.detect_with_cfg(
                     frame.pixels,
                     width,
@@ -1396,7 +1842,12 @@ impl BucketTrack {
                 }
                 self.previous = current;
                 self.lost = 0;
-                if now < until {
+                let stopped = cfg.instant_stop_release
+                    && physically_stopped
+                    && ready
+                    && now.saturating_duration_since(started)
+                        >= Duration::from_millis(cfg.min_brake_ms);
+                if now < until && !stopped {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
@@ -1417,23 +1868,29 @@ impl BucketTrack {
             | BucketPhase::Backoff { .. } => self.step_timed_with_cfg(motor, arm, now, cfg, None),
 
             BucketPhase::Find => {
-                match vision.detect_with_cfg(
-                    frame.pixels,
-                    width,
-                    height,
-                    planar,
-                    cfg.min_area_fullres,
-                    self.previous,
-                    cfg,
-                ) {
+                match if hybrid {
+                    yolo_bucket
+                } else {
+                    vision.detect_with_cfg(
+                        frame.pixels,
+                        width,
+                        height,
+                        planar,
+                        cfg.min_area_fullres,
+                        self.previous,
+                        cfg,
+                    )
+                } {
                     Some(r) => {
+                        self.prior_done = true;
+                        self.last_find_theta = None;
                         self.previous = Some(r);
                         self.confirm += 1;
                         self.lost = 0;
                         // Active brake arrests spin inertia immediately upon spotting the bucket.
                         motor.brake();
-                        let fast_confirmed = cfg.fast_confirm_area > 0.0
-                            && r.area_ratio >= cfg.fast_confirm_area;
+                        let fast_confirmed =
+                            cfg.fast_confirm_area > 0.0 && r.area_ratio >= cfg.fast_confirm_area;
                         if self.confirm >= cfg.confirm_frames || fast_confirmed {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
@@ -1457,7 +1914,8 @@ impl BucketTrack {
                         // 参考固定右转；不按"最后看到的一侧"回摆，因为桶可能从未出现过。
                         // 轮速过极性镜像后，日志里的"右转"始终指物理右转，与丢球搜索一致。
                         let p = turn_polarity() * self.search_sign;
-                        motor.drive(p * cfg.search_speed, -p * cfg.search_speed);
+                        let speed = self.find_speed(cfg, odom_theta_rad);
+                        motor.drive(p * speed, -p * speed);
                         if bucket_log() {
                             eprintln!(
                                 "[bucket] searching sign={} lost={}",
@@ -1470,21 +1928,15 @@ impl BucketTrack {
             }
 
             BucketPhase::Approaching => {
-                match vision.detect_with_cfg(
-                    frame.pixels,
-                    width,
-                    height,
-                    planar,
-                    cfg.min_area_fullres,
-                    self.previous,
-                    cfg,
-                ) {
+                match self.approach_result(frame, vision, cfg, hybrid, yolo_bucket) {
                     None => {
                         self.confirm = 0;
                         self.lost = self.lost.saturating_add(1);
                         if self.lost > cfg.lost_frames {
                             self.previous = None;
                             self.aligning_since = None;
+                            self.prior_done = true;
+                            self.near_hsv_locked = false;
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
                             motor.standby();
@@ -1503,6 +1955,7 @@ impl BucketTrack {
                             let start = *self.aligning_since.get_or_insert(now);
                             if now.saturating_duration_since(start) >= Duration::from_secs(2) {
                                 self.start();
+                                self.prior_done = true;
                                 motor.brake();
                                 return BucketOutcome::Busy;
                             }
@@ -1516,6 +1969,12 @@ impl BucketTrack {
                                 return BucketOutcome::Busy;
                             }
                             motor.brake();
+                            if hybrid && !self.near_hsv_locked {
+                                // Still waiting for near-field HSV handoff while centered;
+                                // guarded by `aligning_since` above so it can never livelock.
+                                self.confirm = 0;
+                                return BucketOutcome::Busy;
+                            }
                             self.confirm += 1;
                             let needed = if cfg.instant_brake_confirm {
                                 1
@@ -1526,6 +1985,7 @@ impl BucketTrack {
                                 return BucketOutcome::Busy;
                             }
                             self.phase = BucketPhase::Braking {
+                                started: now,
                                 until: now + Duration::from_millis(cfg.brake_ms),
                             };
                             motor.brake();
@@ -1584,6 +2044,289 @@ fn near_align_turn_speed(cfg: &config::BucketConfig, abs_offset: i32, width: i32
 
 #[cfg(test)]
 mod tests {
+    fn hybrid_cfg() -> config::BucketConfig {
+        config::BucketConfig {
+            vision_mode: config::BucketVisionMode::Hybrid,
+            confirm_frames: 1,
+            lost_frames: 0,
+            ..Default::default()
+        }
+    }
+    fn sample_box(area: f32) -> BucketResult {
+        BucketResult {
+            x: 0,
+            y: 0,
+            w: 640,
+            h: 480,
+            cx: 320,
+            cy: 240,
+            area_ratio: area,
+        }
+    }
+    fn view(pixels: &[u8]) -> FrameView<'_> {
+        FrameView {
+            pixels,
+            width: 640,
+            height: 480,
+            planar: PlanarFormat::I420,
+        }
+    }
+    fn hybrid_tick(
+        rig: &mut Rig,
+        cfg: &config::BucketConfig,
+        frame: &[u8],
+        candidate: Option<BucketResult>,
+        dual: bool,
+    ) {
+        rig.track.step_with_hybrid(
+            view(frame),
+            &mut rig.motor,
+            &mut rig.arm,
+            Instant::now(),
+            &mut BucketVision::default(),
+            cfg,
+            dual,
+            candidate,
+            false,
+            None,
+        );
+    }
+    #[test]
+    fn hybrid_find_ignores_red_distractor_and_locks_only_on_yolo_bucket() {
+        let mut rig = Rig::new();
+        rig.track.start();
+        let cfg = config::BucketConfig {
+            bucket_color: config::BucketColor::Red,
+            ..hybrid_cfg()
+        };
+        let mut red = bucket_frame();
+        let size = 640 * 480;
+        red[..size].fill(76);
+        red[size..size + size / 4].fill(85);
+        red[size + size / 4..].fill(255);
+        hybrid_tick(&mut rig, &cfg, &red, None, true);
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
+        hybrid_tick(&mut rig, &cfg, &red, Some(sample_box(0.1)), true);
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+    }
+    #[test]
+    fn hybrid_handoff_latches_hsv_with_hysteresis_and_stops_needing_yolo() {
+        let mut rig = Rig::new();
+        let cfg = hybrid_cfg();
+        rig.track.phase = BucketPhase::Approaching;
+        for fraction in [0.56, 0.50, 0.54] {
+            let frame = synthetic(
+                640,
+                480,
+                PlanarFormat::I420,
+                &[(0, 0, ((640.0 * fraction) as usize / 2) * 2, 480)],
+            );
+            hybrid_tick(&mut rig, &cfg, &frame, Some(sample_box(0.56)), true);
+            assert!(rig.track.near_hsv_locked);
+            assert!(!rig.track.needs_yolo(&cfg, true));
+        }
+        hybrid_tick(&mut rig, &cfg, &small_bucket_frame(), None, true);
+        assert!(!rig.track.near_hsv_locked);
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        assert!(rig.track.needs_yolo(&cfg, true));
+    }
+    #[test]
+    fn hybrid_deposit_without_hsv_lock_aligns_and_expires_instead_of_livelocking() {
+        let mut rig = Rig::new();
+        let cfg = hybrid_cfg();
+        let start = Instant::now();
+        rig.track.phase = BucketPhase::Approaching;
+        // YOLO reports area >= area_deposit on a frame with no target-color pixels (e.g. glare).
+        let empty = no_bucket_frame();
+        rig.track.step_with_hybrid(
+            view(&empty),
+            &mut rig.motor,
+            &mut rig.arm,
+            start,
+            &mut BucketVision::default(),
+            &cfg,
+            true,
+            Some(sample_box(0.95)),
+            false,
+            None,
+        );
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        assert!(!rig.track.near_hsv_locked);
+        // After 2 s without HSV lock, the watchdog must escape back to Find instead of deadlocking.
+        rig.track.step_with_hybrid(
+            view(&empty),
+            &mut rig.motor,
+            &mut rig.arm,
+            start + Duration::from_secs(2),
+            &mut BucketVision::default(),
+            &cfg,
+            true,
+            Some(sample_box(0.95)),
+            false,
+            None,
+        );
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
+    }
+    #[test]
+    fn hybrid_handoff_respects_anchor_width_and_one_third_drop_tolerance() {
+        let mut rig = Rig::new();
+        let cfg = hybrid_cfg();
+        rig.track.phase = BucketPhase::Approaching;
+        // Previous YOLO box was narrow (w=180) and off to the right (cx=500),
+        // while ultra-close HSV fills [0..600] (cx=300, dx=200 <= 640/3=213, scale=3.3x).
+        rig.track.previous = Some(BucketResult {
+            x: 410,
+            y: 120,
+            w: 180,
+            h: 240,
+            cx: 500,
+            cy: 240,
+            area_ratio: 0.42,
+        });
+        let close = synthetic(640, 480, PlanarFormat::I420, &[(0, 0, 600, 480)]);
+        hybrid_tick(&mut rig, &cfg, &close, None, true);
+        assert!(rig.track.near_hsv_locked);
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+    }
+    #[test]
+    fn hybrid_ultra_close_yolo_drop_falls_back_to_hsv_without_losing_bucket() {
+        let mut rig = Rig::new();
+        let cfg = hybrid_cfg();
+        rig.track.phase = BucketPhase::Approaching;
+        rig.track.previous = Some(sample_box(0.42));
+        hybrid_tick(&mut rig, &cfg, &bucket_frame(), None, true);
+        assert!(rig.track.near_hsv_locked);
+        assert_ne!(rig.track.phase(), BucketPhase::Find);
+    }
+    #[test]
+    fn yolo_bbox_color_verify_rejects_wrong_color_bucket() {
+        let region = sample_box(1.);
+        let frame = bucket_frame();
+        assert!(bbox_target_color_ratio(view(&frame), region, config::BucketColor::Blue) > 0.5);
+        assert!(bbox_target_color_ratio(view(&frame), region, config::BucketColor::Red) < 0.12);
+    }
+    #[test]
+    fn hybrid_degrades_to_hsv_when_single_class_model() {
+        let cfg = hybrid_cfg();
+        let mut rig = Rig::new();
+        rig.track.start();
+        assert!(!rig.track.needs_yolo(&cfg, false));
+        hybrid_tick(&mut rig, &cfg, &bucket_frame(), None, false);
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+    }
+
+    fn step_feedback(
+        rig: &mut Rig,
+        frame: &[u8],
+        cfg: &config::BucketConfig,
+        now: Instant,
+        stopped: bool,
+        theta: Option<f32>,
+    ) {
+        rig.track.step_with_feedback(
+            FrameView {
+                pixels: frame,
+                width: 640,
+                height: 480,
+                planar: PlanarFormat::I420,
+            },
+            &mut rig.motor,
+            &mut rig.arm,
+            now,
+            &mut BucketVision::default(),
+            cfg,
+            stopped,
+            theta,
+        );
+    }
+    #[test]
+    fn bucket_braking_instant_stop_respects_min_brake_ms_and_ready() {
+        let now = Instant::now();
+        let cfg = config::BucketConfig {
+            instant_stop_release: true,
+            min_brake_ms: 60,
+            ..Default::default()
+        };
+        let full = bucket_frame();
+        let missing = no_bucket_frame();
+        let mut rig = Rig::new();
+        rig.track.phase = BucketPhase::Braking {
+            started: now,
+            until: now + Duration::from_millis(350),
+        };
+        for (delta, stopped, frame, released) in [
+            (59, true, &full, false),
+            (60, false, &full, false),
+            (70, true, &missing, false),
+            (80, true, &full, true),
+        ] {
+            step_feedback(
+                &mut rig,
+                frame,
+                &cfg,
+                now + Duration::from_millis(delta),
+                stopped,
+                None,
+            );
+            assert_eq!(
+                matches!(rig.track.phase(), BucketPhase::DepositRelease { .. }),
+                released
+            );
+        }
+    }
+    #[test]
+    fn bucket_prior_fast_turn_handles_pi_wrap_and_decelerates() {
+        use crate::commands::{take, Event};
+        let cfg = config::BucketConfig {
+            prior_turn_deg: 90.,
+            prior_decel_deg: 30.,
+            prior_turn_speed: 55,
+            search_speed: 30,
+            confirm_frames: 1,
+            lost_frames: 0,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut rig = Rig::new();
+        rig.track.start();
+        assert_eq!(rig.track.find_speed(&cfg, None), 30);
+        assert_eq!(rig.track.find_speed(&cfg, Some(175f32.to_radians())), 55);
+        assert_eq!(rig.track.find_speed(&cfg, Some((-175f32).to_radians())), 55);
+        assert!((rig.track.find_turned_rad.to_degrees() - 10.).abs() < 0.01);
+        assert_eq!(rig.track.find_speed(&cfg, Some((-120f32).to_radians())), 30);
+        // Losing pose mid fast-turn must permanently fall back to slow search.
+        rig.track.start();
+        assert_eq!(rig.track.find_speed(&cfg, Some(0.)), 55);
+        assert_eq!(rig.track.find_speed(&cfg, None), 30);
+        assert!(rig.track.prior_done);
+        assert_eq!(rig.track.find_speed(&cfg, Some(0.1)), 30);
+        rig.track.start();
+        take();
+        step_feedback(&mut rig, &small_bucket_frame(), &cfg, now, false, Some(0.));
+        assert!(take()
+            .iter()
+            .any(|event| matches!(event, Event::Motor(0x12, _))));
+        assert!(rig.track.prior_done);
+        step_feedback(&mut rig, &no_bucket_frame(), &cfg, now, false, Some(0.));
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
+        assert_eq!(rig.track.find_speed(&cfg, Some(0.)), 30);
+        rig.track.abort();
+        assert!(!rig.track.prior_done && rig.track.last_find_theta.is_none());
+    }
+    #[test]
+    fn prior_speed_stays_above_static_friction_and_below_cap() {
+        let mut cfg = config::BucketConfig {
+            search_speed: 5,
+            prior_turn_deg: 180.,
+            prior_turn_speed: 100,
+            ..Default::default()
+        };
+        let mut track = BucketTrack::default();
+        assert_eq!(track.find_speed(&cfg, None), 20);
+        assert_eq!(track.find_speed(&cfg, Some(0.)), 75);
+        cfg.search_speed = 0;
+        assert_eq!(track.find_speed(&cfg, None), 0);
+    }
     use super::*;
     use crate::arm::Arm;
     use crate::motor::Motor;
@@ -1705,7 +2448,7 @@ mod tests {
             assert_eq!(rig.track.phase(), BucketPhase::Approaching);
         }
         rig.step(&near, now);
-        let BucketPhase::Braking { until } = rig.track.phase() else {
+        let BucketPhase::Braking { until, .. } = rig.track.phase() else {
             panic!()
         };
         take();
@@ -1719,7 +2462,7 @@ mod tests {
         for _ in 0..BUCKET_CONFIRM_CNT {
             rig.step(&near, until);
         }
-        let BucketPhase::Braking { until } = rig.track.phase() else {
+        let BucketPhase::Braking { until, .. } = rig.track.phase() else {
             panic!()
         };
         take();
@@ -2090,10 +2833,12 @@ mod tests {
     /// 趋近档 —— 否则制动区里车原地不动,面积不再涨,永远卡在 area_brake~area_deposit。
     #[test]
     fn approach_speeds_clamp_to_the_moving_threshold() {
-        let mut cfg = config::BucketConfig::default();
         // 参考的制动档 5:抬到下限,但仍不高于趋近档。
-        cfg.approach_speed = 25;
-        cfg.brake_speed = 5;
+        let mut cfg = config::BucketConfig {
+            approach_speed: 25,
+            brake_speed: 5,
+            ..Default::default()
+        };
         assert_eq!(approach_speeds(&cfg), (25, MIN_MOVING_SPEED));
 
         // 连趋近档都低于下限:两档一起抬到下限。
@@ -2295,7 +3040,7 @@ mod tests {
         for _ in 0..BUCKET_CONFIRM_CNT {
             rig.step(&bucket_frame(), now);
         }
-        let BucketPhase::Braking { until } = rig.track.phase() else {
+        let BucketPhase::Braking { until, .. } = rig.track.phase() else {
             panic!("期望 Braking,实得 {:?}", rig.track.phase());
         };
         assert_eq!(until - now, Duration::from_millis(BUCKET_BRAKE_MS));
@@ -2365,7 +3110,7 @@ mod tests {
         for _ in 0..BUCKET_CONFIRM_CNT {
             rig.step(&bucket_frame(), now);
         }
-        let BucketPhase::Braking { until } = rig.track.phase() else {
+        let BucketPhase::Braking { until, .. } = rig.track.phase() else {
             panic!("expected braking")
         };
         rig.step(&bucket_frame(), until);
@@ -2427,8 +3172,10 @@ mod tests {
             &[(100, 10, 400, 40), (240, 260, 120, 120)],
         );
         let mut vision = BucketVision::default();
-        let mut cfg = config::BucketConfig::default();
-        cfg.min_cy_frac = 0.25;
+        let mut cfg = config::BucketConfig {
+            min_cy_frac: 0.25,
+            ..Default::default()
+        };
         let r = vision
             .detect_with_cfg(&frame, W, H, PlanarFormat::I420, 1000, None, &cfg)
             .expect("lower bucket should pass min_cy_frac");
@@ -2450,10 +3197,12 @@ mod tests {
 
     #[test]
     fn adaptive_deadzone_and_parallel_deposit_home_work() {
-        let mut cfg = config::BucketConfig::default();
-        cfg.adaptive_dead_zone = true;
-        cfg.center_dead_zone = 15;
-        cfg.search_speed = 32;
+        let mut cfg = config::BucketConfig {
+            adaptive_dead_zone: true,
+            center_dead_zone: 15,
+            search_speed: 32,
+            ..Default::default()
+        };
         assert_eq!(near_align_dead_zone(&cfg, 480), 34);
         assert_eq!(near_align_dead_zone(&cfg, 640), 45);
         assert_eq!(near_align_dead_zone(&cfg, 60), 15);
@@ -2479,7 +3228,11 @@ mod tests {
     fn swar_chroma_guard_matches_scalar_for_all_byte_boundaries() {
         let add_mask = u64::from_ne_bytes([128 - 120; 8]);
         // All < 120 -> true
-        assert!(swar_all_lt_limit(&[0, 10, 64, 118, 119, 119, 50, 119], 0, add_mask));
+        assert!(swar_all_lt_limit(
+            &[0, 10, 64, 118, 119, 119, 50, 119],
+            0,
+            add_mask
+        ));
         // Any single lane at 120, 127, 128, 248, 255 -> false
         for lane in 0..8 {
             for bad in [120u8, 121, 127, 128, 200, 248, 255] {
@@ -2522,12 +3275,14 @@ mod tests {
     fn fast_confirm_instant_brake_specular_fill_and_distance_backoff_work() {
         use crate::commands::{take, Event};
         let now = Instant::now();
-        let mut cfg = config::BucketConfig::default();
-        cfg.fast_confirm_area = 0.08;
-        cfg.instant_brake_confirm = true;
-        cfg.specular_hole_fill = true;
-        cfg.deposit_backoff_ms = 500;
-        cfg.deposit_backoff_dist_mm = 110.0;
+        let cfg = config::BucketConfig {
+            fast_confirm_area: 0.08,
+            instant_brake_confirm: true,
+            specular_hole_fill: true,
+            deposit_backoff_ms: 500,
+            deposit_backoff_dist_mm: 110.0,
+            ..Default::default()
+        };
 
         // 1. Find with fast_confirm_area -> 1 frame confirms & issues active brake (0x12).
         let mut track = BucketTrack::default();
@@ -2569,13 +3324,29 @@ mod tests {
         let mut no_fill_cfg = cfg;
         no_fill_cfg.specular_hole_fill = false;
         let raw = vision
-            .detect_with_cfg(&glare_frame, 640, 480, PlanarFormat::I420, 1000, None, &no_fill_cfg)
+            .detect_with_cfg(
+                &glare_frame,
+                640,
+                480,
+                PlanarFormat::I420,
+                1000,
+                None,
+                &no_fill_cfg,
+            )
             .unwrap();
-        assert!(raw.area_ratio < 0.88, "raw area should dip under glare: {}", raw.area_ratio);
+        assert!(
+            raw.area_ratio < 0.88,
+            "raw area should dip under glare: {}",
+            raw.area_ratio
+        );
         let filled = vision
             .detect_with_cfg(&glare_frame, 640, 480, PlanarFormat::I420, 1000, None, &cfg)
             .unwrap();
-        assert!(filled.area_ratio >= 0.94, "specular fill should recover close area: {}", filled.area_ratio);
+        assert!(
+            filled.area_ratio >= 0.94,
+            "specular fill should recover close area: {}",
+            filled.area_ratio
+        );
 
         // 3. instant_brake_confirm jumps straight into Braking on 1 aligned frame.
         track.step_with_vision_and_cfg(
@@ -2598,11 +3369,23 @@ mod tests {
             until: now + Duration::from_millis(500),
         };
         assert_eq!(
-            track.step_timed_with_cfg(&mut motor, &mut arm, now + Duration::from_millis(50), &cfg, Some(60.0)),
+            track.step_timed_with_cfg(
+                &mut motor,
+                &mut arm,
+                now + Duration::from_millis(50),
+                &cfg,
+                Some(60.0)
+            ),
             BucketOutcome::Busy
         );
         assert_eq!(
-            track.step_timed_with_cfg(&mut motor, &mut arm, now + Duration::from_millis(100), &cfg, Some(115.0)),
+            track.step_timed_with_cfg(
+                &mut motor,
+                &mut arm,
+                now + Duration::from_millis(100),
+                &cfg,
+                Some(115.0)
+            ),
             BucketOutcome::Finished
         );
         assert_eq!(track.phase(), BucketPhase::Idle);

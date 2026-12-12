@@ -1,0 +1,770 @@
+diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
+index 4003ec9..9f4850c 100644
+--- a/src/usb/class/uvc.rs
++++ b/src/usb/class/uvc.rs
+@@ -7,6 +7,7 @@ use crate::usb::error::{UsbError, UsbResult};
+ use crate::usb::host::dwc2::ep0 as dwc2_ep0;
+ use crate::usb::host::dwc2::ep0::{DMA_OFF_UVC_BULK, UVC_BULK_DMA_CAP};
+ use crate::usb::setup;
++use core::sync::atomic::{AtomicU32, Ordering};
+ 
+ const VS_PROBE_CONTROL: u8 = 0x01;
+ const VS_COMMIT_CONTROL: u8 = 0x02;
+@@ -49,7 +50,7 @@ const PU_POWER_LINE_FREQUENCY_CONTROL: u8 = 0x05;
+ // CameraTerminal selectors
+ const CT_AE_MODE_CONTROL: u8 = 0x02;
+ const CT_AE_PRIORITY_CONTROL: u8 = 0x03;
+-#[allow(dead_code)] const CT_EXPOSURE_TIME_ABSOLUTE_CONTROL: u8 = 0x04;
++const CT_EXPOSURE_TIME_ABSOLUTE_CONTROL: u8 = 0x04;
+ const CT_FOCUS_AUTO_CONTROL: u8 = 0x08;
+ 
+ const ENDPOINT_ATTR_ISOCH: u8 = 1;
+@@ -107,55 +108,17 @@ fn uvc_get_max_vs(interface: u8, selector: u8, w_length: u16) -> [u8; 8] {
+     ]
+ }
+ 
+-/// UVC 类控制 `SET_CUR`（**VideoControl 接口**，`wIndex = (entity_id<<8) | interface`）。
+-#[inline]
+-fn uvc_set_cur_vc(interface: u8, entity_id: u8, selector: u8, w_length: u16) -> [u8; 8] {
+-    let wvalue = u16::from(selector) << 8;
+-    let windex = (u16::from(entity_id) << 8) | u16::from(interface);
+-    [
+-        0x21,
+-        0x01,
+-        wvalue as u8,
+-        (wvalue >> 8) as u8,
+-        windex as u8,
+-        (windex >> 8) as u8,
+-        w_length as u8,
+-        (w_length >> 8) as u8,
+-    ]
+-}
+-
+-/// UVC 类控制 `GET_CUR`（VideoControl 接口）。
+-#[inline]
+-fn uvc_get_cur_vc(interface: u8, entity_id: u8, selector: u8, w_length: u16) -> [u8; 8] {
+-    let wvalue = u16::from(selector) << 8;
+-    let windex = (u16::from(entity_id) << 8) | u16::from(interface);
+-    [
+-        0xA1,
+-        0x81,
+-        wvalue as u8,
+-        (wvalue >> 8) as u8,
+-        windex as u8,
+-        (windex >> 8) as u8,
+-        w_length as u8,
+-        (w_length >> 8) as u8,
+-    ]
+-}
+-
+-/// UVC 类控制 `GET_DEF`（VideoControl 接口）：读取摄像头出厂默认值。
+-#[inline]
+-fn uvc_get_def_vc(interface: u8, entity_id: u8, selector: u8, w_length: u16) -> [u8; 8] {
+-    let wvalue = u16::from(selector) << 8;
+-    let windex = (u16::from(entity_id) << 8) | u16::from(interface);
+-    [
+-        0xA1,
+-        0x87,
+-        wvalue as u8,
+-        (wvalue >> 8) as u8,
+-        windex as u8,
+-        (windex >> 8) as u8,
+-        w_length as u8,
+-        (w_length >> 8) as u8,
+-    ]
++const UVC_GET_CUR: u8 = 0x81;
++const UVC_GET_MIN: u8 = 0x82;
++const UVC_GET_MAX: u8 = 0x83;
++const UVC_GET_RES: u8 = 0x84;
++pub const UVC_GET_INFO: u8 = 0x86;
++const UVC_GET_DEF: u8 = 0x87;
++const UVC_SET_CUR: u8 = 0x01;
++
++fn uvc_req_vc(request: u8, interface: u8, entity: u8, selector: u8, length: u16) -> [u8; 8] {
++    let [low, high] = length.to_le_bytes();
++    [0x21 | (request & 0x80), request, 0, selector, interface, entity, low, high]
+ }
+ 
+ // ---------- 视频流参数 ----------
+@@ -683,155 +646,191 @@ pub fn parse_uvc_control_entities(cfg: &[u8], cfg_total: usize) -> Option<UvcCon
+     if found_vc { Some(out) } else { None }
+ }
+ 
+-/// 仅在控制传输出现 STALL 时返回 false，其它错误则当成"不支持"忽略。
+-fn try_set_cur_u8(
+-    dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
+-    entity: u8,
+-    selector: u8,
+-    value: u8,
+-) -> bool {
+-    let setup = uvc_set_cur_vc(vc_if, entity, selector, 1);
+-    let buf = [value];
+-    dwc2_ep0::ep0_control_write(dev, setup, ep0_mps, &buf).is_ok()
++#[derive(Clone, Copy, Debug, Default)]
++pub struct UvcAppliedControls {
++    pub flags: u16,
++    pub exposure_100us: u32,
++    pub white_balance_temp_k: u16,
+ }
+ 
+-#[allow(dead_code)]
+-fn try_get_cur_u8(
++struct ControlPort {
+     dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
++    ep0: u32,
++    interface: u8,
+     entity: u8,
+-    selector: u8,
+-) -> Option<u8> {
+-    let setup = uvc_get_cur_vc(vc_if, entity, selector, 1);
+-    let mut buf = [0u8; 1];
+-    if dwc2_ep0::ep0_control_read(dev, setup, ep0_mps, &mut buf).is_ok() {
+-        Some(buf[0])
+-    } else {
+-        None
+-    }
++    controls: u32,
+ }
+ 
+-#[allow(dead_code)]
+-fn try_get_cur_u16(
+-    dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
+-    entity: u8,
+-    selector: u8,
+-) -> Option<u16> {
+-    let setup = uvc_get_cur_vc(vc_if, entity, selector, 2);
+-    let mut buf = [0u8; 2];
+-    if dwc2_ep0::ep0_control_read(dev, setup, ep0_mps, &mut buf).is_ok() {
+-        Some(u16::from_le_bytes(buf))
+-    } else {
+-        None
++impl ControlPort {
++    fn supports(&self, bit: u8) -> bool {
++        self.controls & (1 << bit) != 0
+     }
+-}
+ 
+-fn try_get_def_u8(
+-    dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
+-    entity: u8,
+-    selector: u8,
+-) -> Option<u8> {
+-    let setup = uvc_get_def_vc(vc_if, entity, selector, 1);
+-    let mut buf = [0u8; 1];
+-    if dwc2_ep0::ep0_control_read(dev, setup, ep0_mps, &mut buf).is_ok() {
+-        Some(buf[0])
+-    } else {
+-        None
++    fn get<const WIDTH: usize>(&self, request: u8, selector: u8) -> Option<[u8; WIDTH]> {
++        let setup = uvc_req_vc(request, self.interface, self.entity, selector, WIDTH as u16);
++        let mut bytes = [0; WIDTH];
++        match dwc2_ep0::ep0_control_read(self.dev, setup, self.ep0, &mut bytes) {
++            Ok(()) => Some(bytes),
++            Err(err) => {
++                log::warn!("UVC GET {request:#x} entity={} selector={selector:#x}: {err:?}", self.entity);
++                None
++            }
++        }
+     }
+-}
+ 
+-fn try_get_def_u16(
+-    dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
+-    entity: u8,
+-    selector: u8,
+-) -> Option<u16> {
+-    let setup = uvc_get_def_vc(vc_if, entity, selector, 2);
+-    let mut buf = [0u8; 2];
+-    if dwc2_ep0::ep0_control_read(dev, setup, ep0_mps, &mut buf).is_ok() {
+-        Some(u16::from_le_bytes(buf))
+-    } else {
+-        None
++    fn set<const WIDTH: usize>(&self, selector: u8, bytes: [u8; WIDTH]) -> bool {
++        let setup = uvc_req_vc(UVC_SET_CUR, self.interface, self.entity, selector, WIDTH as u16);
++        if let Err(err) = dwc2_ep0::ep0_control_write(self.dev, setup, self.ep0, &bytes) {
++            log::warn!("UVC SET entity={} selector={selector:#x}: {err:?}", self.entity);
++            return false;
++        }
++        true
+     }
+-}
+ 
+-fn try_set_cur_u16(
+-    dev: u32,
+-    ep0_mps: u32,
+-    vc_if: u8,
+-    entity: u8,
+-    selector: u8,
+-    value: u16,
+-) -> bool {
+-    let setup = uvc_set_cur_vc(vc_if, entity, selector, 2);
+-    let buf = value.to_le_bytes();
+-    dwc2_ep0::ep0_control_write(dev, setup, ep0_mps, &buf).is_ok()
+-}
++    fn get_u16(&self, request: u8, selector: u8) -> Option<u16> {
++        self.get(request, selector).map(u16::from_le_bytes)
++    }
+ 
+-/// ProcessingUnit 单项控制描述（selector / 宽度 / 可选覆盖值）。
+-struct PuCtrl {
+-    bit: u32,
+-    selector: u8,
+-    width: u8,
+-    name: &'static str,
+-    override_val: Option<u16>,
+-}
++    fn get_u32(&self, request: u8, selector: u8) -> Option<u32> {
++        self.get(request, selector).map(u32::from_le_bytes)
++    }
+ 
+-/// 把 ProcessingUnit 的 1/2 字节控制项设到 `override_val`；为 `None` 则用 `GET_DEF`。
+-/// 只有 `bmControls` 标记支持的 selector 才会发送。
+-fn pu_apply_one(dev: u32, ep0_mps: u32, vc_if: u8, pu: u8, bm: u32, ctrl: PuCtrl) {
+-    if (bm & (1u32 << ctrl.bit)) == 0 {
+-        return;
++    fn set_ae_priority(&self, priority: u8, applied: &mut UvcAppliedControls) {
++        if self.supports(2)
++            && self.set(CT_AE_PRIORITY_CONTROL, [priority])
++            && priority == 0
++            && self.get(UVC_GET_CUR, CT_AE_PRIORITY_CONTROL) == Some([0])
++        {
++            applied.flags |= 4;
++        }
+     }
+-    let want_src = ctrl.override_val.map(|_| "override").unwrap_or("def");
+-    match ctrl.width {
+-        1 => {
+-            let cur = try_get_cur_u8(dev, ep0_mps, vc_if, pu, ctrl.selector);
+-            let want = match ctrl.override_val {
+-                Some(v) => Some(v as u8),
+-                None => try_get_def_u8(dev, ep0_mps, vc_if, pu, ctrl.selector),
+-            };
+-            match (cur, want) {
+-                (Some(c), Some(d)) if c != d => {
+-                    let ok = try_set_cur_u8(dev, ep0_mps, vc_if, pu, ctrl.selector, d);
+-                    log::info!(
+-                        "UVC: PU.{} {c} -> {d} ({want_src}, {})",
+-                        ctrl.name,
+-                        if ok { "ok" } else { "set 失败" }
+-                    );
++
++    fn exposure(&self, tune: &UvcImageTuning, applied: &mut UvcAppliedControls) {
++        let priority = if tune.exposure_time_100us.is_some() { 0 } else { tune.ae_priority.unwrap_or(0) };
++        if tune.exposure_time_100us.is_some() {
++            self.set_ae_priority(priority, applied);
++        }
++        if !self.supports(1) {
++            if tune.exposure_time_100us.is_none() {
++                self.set_ae_priority(priority, applied);
++            }
++            return;
++        }
++        let [modes] = self.get(UVC_GET_RES, CT_AE_MODE_CONTROL).unwrap_or([0x0f]);
++        let set_mode = |mode: u8| modes & mode != 0 && self.set(CT_AE_MODE_CONTROL, [mode]);
++        if let Some(requested) = tune.exposure_time_100us.filter(|_| self.supports(3)) {
++            for mode in [0x01, 0x04] {
++                if !set_mode(mode) {
++                    continue;
++                }
++                let selector = CT_EXPOSURE_TIME_ABSOLUTE_CONTROL;
++                let Some(minimum) = self.get_u32(UVC_GET_MIN, selector) else { break };
++                let Some(maximum) = self.get_u32(UVC_GET_MAX, selector) else { break };
++                if minimum > maximum || maximum == 0 {
++                    log::warn!("UVC invalid exposure range {minimum}..{maximum}");
++                    break;
++                }
++                let exposure = requested.clamp(minimum, maximum);
++                if self.set(selector, exposure.to_le_bytes())
++                    && let Some(actual) = self.get_u32(UVC_GET_CUR, selector)
++                    && actual > 0 && (minimum..=maximum).contains(&actual)
++                    && self.get(UVC_GET_CUR, CT_AE_MODE_CONTROL) == Some([mode]) {
++                    applied.flags |= 1;
++                    applied.exposure_100us = actual;
++                    return;
+                 }
+-                (None, _) => log::warn!("UVC: PU.{} GET_CUR 失败", ctrl.name),
+-                _ => {}
+             }
+         }
+-        2 => {
+-            let cur = try_get_cur_u16(dev, ep0_mps, vc_if, pu, ctrl.selector);
+-            let want = match ctrl.override_val {
+-                Some(v) => Some(v),
+-                None => try_get_def_u16(dev, ep0_mps, vc_if, pu, ctrl.selector),
+-            };
+-            match (cur, want) {
+-                (Some(c), Some(d)) if c != d => {
+-                    let ok = try_set_cur_u16(dev, ep0_mps, vc_if, pu, ctrl.selector, d);
+-                    log::info!(
+-                        "UVC: PU.{} {c} -> {d} ({want_src}, {})",
+-                        ctrl.name,
+-                        if ok { "ok" } else { "set 失败" }
+-                    );
++        let auto_ok = set_mode(0x08)
++            || set_mode(0x02)
++            || (modes & 0x08 == 0 && self.set(CT_AE_MODE_CONTROL, [0x08]))
++            || (modes & 0x02 == 0 && self.set(CT_AE_MODE_CONTROL, [0x02]));
++        if !auto_ok {
++            log::warn!("UVC automatic exposure mode unavailable");
++        }
++        if tune.exposure_time_100us.is_none() || (applied.flags & 4) == 0 {
++            self.set_ae_priority(priority, applied);
++        }
++    }
++
++    fn white_balance(&self, requested: Option<u16>, applied: &mut UvcAppliedControls) {
++        let auto = PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL;
++        let temp = PU_WHITE_BALANCE_TEMPERATURE_CONTROL;
++        let Some(requested) = requested.filter(|_| self.supports(6)) else {
++            if self.supports(12) {
++                self.set(auto, [0]);
++                if self.supports(6)
++                    && let Some(default) = self.get_u16(UVC_GET_DEF, temp)
++                {
++                    self.set(temp, default.to_le_bytes());
+                 }
+-                (None, _) => log::warn!("UVC: PU.{} GET_CUR 失败", ctrl.name),
+-                _ => {}
++                self.set(auto, [1]);
++            } else if self.supports(6) {
++                let default = self.get_u16(UVC_GET_DEF, temp).unwrap_or(4500);
++                self.set(temp, default.to_le_bytes());
++            }
++            return;
++        };
++        let minimum = self.get_u16(UVC_GET_MIN, temp).unwrap_or(1).max(1);
++        let maximum = self.get_u16(UVC_GET_MAX, temp).unwrap_or(u16::MAX);
++        if minimum > maximum {
++            log::warn!("UVC invalid WB range {minimum}..{maximum}");
++            return;
++        }
++        let target = if requested == 0 {
++            if self.supports(12) && self.get(UVC_GET_CUR, auto) != Some([1]) && !self.set(auto, [1]) {
++                return;
+             }
++            self.get_u16(UVC_GET_CUR, temp)
++                .filter(|value| (minimum..=maximum).contains(value))
++                .or_else(|| self.get_u16(UVC_GET_DEF, temp).filter(|value| *value > 0))
++                .unwrap_or(4500)
++        } else {
++            requested
++        }.clamp(minimum, maximum);
++        if self.supports(12) && !self.set(auto, [0]) {
++            return;
++        }
++        if self.set(temp, target.to_le_bytes())
++            && let Some(actual) = self.get_u16(UVC_GET_CUR, temp)
++            && (minimum..=maximum).contains(&actual)
++            && (!self.supports(12) || self.get(UVC_GET_CUR, auto) == Some([0])) {
++            applied.flags |= 2;
++            applied.white_balance_temp_k = actual;
++        } else if self.supports(12) {
++            self.set(auto, [1]);
++        }
++    }
++
++    fn pu_value(&self, bit: u8, selector: u8, requested: Option<u16>) {
++        if !self.supports(bit) {
++            return;
++        }
++        let Some(mut value) = requested.or_else(|| self.get_u16(UVC_GET_DEF, selector)) else { return };
++        if requested.is_some()
++            && matches!(selector, PU_GAIN_CONTROL | PU_BRIGHTNESS_CONTROL)
++            && let (Some(minimum), Some(maximum)) = (
++                self.get_u16(UVC_GET_MIN, selector),
++                self.get_u16(UVC_GET_MAX, selector),
++            )
++        {
++            if selector == PU_BRIGHTNESS_CONTROL {
++                let (low, high) = (minimum as i16, maximum as i16);
++                if low > high {
++                    log::warn!("UVC invalid brightness range {low}..{high}");
++                    return;
++                }
++                value = (value.min(i16::MAX as u16) as i16).clamp(low, high) as u16;
++            } else if minimum <= maximum {
++                value = value.clamp(minimum, maximum);
++            } else {
++                log::warn!("UVC invalid gain range {minimum}..{maximum}");
++                return;
++            }
++        }
++        if self.get_u16(UVC_GET_CUR, selector) != Some(value) {
++            self.set(selector, value.to_le_bytes());
+         }
+-        _ => {}
+     }
+ }
+ 
+@@ -853,128 +852,48 @@ pub struct UvcImageTuning {
+     pub white_balance_temp_k: Option<u16>,
+     /// 0=Disabled, 1=50Hz, 2=60Hz；`None` 时按 50Hz 设置。
+     pub power_line_freq: Option<u8>,
++    pub exposure_time_100us: Option<u32>,
++    pub ae_priority: Option<u8>,
+ }
+ 
+-/// 摄像头初始化常用控制：**自动白平衡**、**自动曝光**、**关闭手动 Hue**、**Power-line 50Hz**、
+-/// **Focus-Auto**。每一项都按 `bmControls` 决定是否发送，不支持就跳过；STALL 也只是日志，不致命。
+-///
+-/// `tune` 中 `Some(v)` 字段会用 `v` 覆盖出厂 def，`None` 字段则沿用 def。
+-///
+-/// `0c45:64ab` 等 SunplusIT/Sonix 摄像头出厂在某些场景下默认白平衡是手动模式，
+-/// 这是图像偏色（偏蓝/偏紫）的最常见原因。
+ pub fn uvc_init_camera_controls(
+     dev: u32,
+-    ep0_mps: u32,
++    ep0: u32,
+     ent: &UvcControlEntities,
+     tune: &UvcImageTuning,
+-) -> UsbResult<()> {
+-    log::info!(
+-        "UVC: VC if={} CT={:?} (bm={:#010x}) PU={:?} (bm={:#010x})",
+-        ent.vc_interface,
+-        ent.camera_terminal_id,
+-        ent.ct_controls,
+-        ent.processing_unit_id,
+-        ent.pu_controls
+-    );
+-
+-    if let Some(pu) = ent.processing_unit_id {
+-        let vc_if = ent.vc_interface;
+-        let bm = ent.pu_controls;
+-
+-        // ① 图像调节参数：tune.* 为 Some 则覆盖；None 则用 GET_DEF。
+-        // PU bmControls 位定义（UVC 1.5）：
+-        //   D0=Brightness D1=Contrast D2=Hue D3=Saturation D4=Sharpness
+-        //   D5=Gamma D6=WB Temp D8=Backlight D9=Gain D10=PowerLineFreq
+-        //   D11=Hue Auto D12=WB Temp Auto
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 0, selector: PU_BRIGHTNESS_CONTROL, width: 2, name: "Brightness", override_val: tune.brightness });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 1, selector: PU_CONTRAST_CONTROL, width: 2, name: "Contrast", override_val: tune.contrast });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 2, selector: PU_HUE_CONTROL, width: 2, name: "Hue", override_val: tune.hue });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 3, selector: PU_SATURATION_CONTROL, width: 2, name: "Saturation", override_val: tune.saturation });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 4, selector: PU_SHARPNESS_CONTROL, width: 2, name: "Sharpness", override_val: tune.sharpness });
+-        // PU_GAMMA selector = 0x09
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 5, selector: 0x09, width: 2, name: "Gamma", override_val: tune.gamma });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 8, selector: PU_BACKLIGHT_COMPENSATION, width: 2, name: "Backlight", override_val: tune.backlight });
+-        pu_apply_one(dev, ep0_mps, vc_if, pu, bm, PuCtrl { bit: 9, selector: PU_GAIN_CONTROL, width: 2, name: "Gain", override_val: tune.gain });
+-
+-        // ② 白平衡
+-        match tune.white_balance_temp_k {
+-            // 用户指定手动色温 → 关 Auto，写手动 K
+-            Some(k) if (bm & (1 << 6)) != 0 => {
+-                if (bm & (1 << 12)) != 0 {
+-                    let _ = try_set_cur_u8(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 0);
+-                }
+-                let _ = try_set_cur_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, k);
+-                log::info!("UVC: PU.WB = {k}K (manual)");
+-            }
+-            // 默认走 Auto WB（若支持 D12）
+-            _ => {
+-                if (bm & (1 << 12)) != 0 {
+-                    let _ = try_set_cur_u8(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 0);
+-                    if (bm & (1 << 6)) != 0
+-                        && let Some(d) = try_get_def_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL) {
+-                            let _ = try_set_cur_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, d);
+-                        }
+-                    let _ = try_set_cur_u8(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_AUTO_CONTROL, 1);
+-                    let cur_t = try_get_cur_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL).unwrap_or(0);
+-                    log::info!("UVC: PU.WB = Auto (cur {cur_t}K)");
+-                } else if (bm & (1 << 6)) != 0 {
+-                    let val = try_get_def_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL).unwrap_or(4500);
+-                    let _ = try_set_cur_u16(dev, ep0_mps, vc_if, pu, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, val);
+-                    log::info!("UVC: PU.WB = {val}K (no-auto)");
+-                }
+-            }
+-        }
+-
+-        if (bm & (1 << 11)) != 0 {
+-            let _ = try_set_cur_u8(dev, ep0_mps, vc_if, pu, PU_HUE_AUTO_CONTROL, 1);
+-        }
+-
+-        if (bm & (1 << 10)) != 0 {
+-            let plf = tune.power_line_freq.unwrap_or(1);
+-            let _ = try_set_cur_u8(dev, ep0_mps, vc_if, pu, PU_POWER_LINE_FREQUENCY_CONTROL, plf);
++) -> UvcAppliedControls {
++    let port = |entity, controls| ControlPort { dev, ep0, interface: ent.vc_interface, entity, controls };
++    let mut applied = UvcAppliedControls::default();
++    if let Some(terminal) = ent.camera_terminal_id {
++        let camera = port(terminal, ent.ct_controls);
++        camera.exposure(tune, &mut applied);
++        if camera.supports(17) {
++            camera.set(CT_FOCUS_AUTO_CONTROL, [1]);
+         }
+     }
+-
+-    if let Some(ct) = ent.camera_terminal_id {
+-        // CT bmControls：D1=AE Mode, D2=AE Priority, D17=Focus Auto
+-        if (ent.ct_controls & (1 << 1)) != 0 {
+-            // AE Mode 是位掩码（UVC 1.5）：0x01=Manual, 0x02=Auto,
+-            // 0x04=Shutter Priority, 0x08=Aperture Priority。
+-            // 廉价 webcam 多数只接受 0x08（光圈优先=自动曝光），先试 0x02 失败则降级。
+-            let mut applied = 0u8;
+-            for &mode in &[0x02u8, 0x08, 0x04] {
+-                if try_set_cur_u8(dev, ep0_mps, ent.vc_interface, ct, CT_AE_MODE_CONTROL, mode) {
+-                    applied = mode;
+-                    break;
+-                }
+-            }
+-            log::info!("UVC: CT.AeMode = {applied:#04x}");
+-
+-            if (ent.ct_controls & (1 << 2)) != 0 {
+-                let _ = try_set_cur_u8(
+-                    dev,
+-                    ep0_mps,
+-                    ent.vc_interface,
+-                    ct,
+-                    CT_AE_PRIORITY_CONTROL,
+-                    1,
+-                );
+-            }
++    if let Some(unit) = ent.processing_unit_id {
++        let processing = port(unit, ent.pu_controls);
++        processing.white_balance(tune.white_balance_temp_k, &mut applied);
++        for (bit, selector, value) in [
++            (0, PU_BRIGHTNESS_CONTROL, tune.brightness),
++            (1, PU_CONTRAST_CONTROL, tune.contrast),
++            (2, PU_HUE_CONTROL, tune.hue),
++            (3, PU_SATURATION_CONTROL, tune.saturation),
++            (4, PU_SHARPNESS_CONTROL, tune.sharpness),
++            (5, 0x09, tune.gamma),
++            (8, PU_BACKLIGHT_COMPENSATION, tune.backlight),
++            (9, PU_GAIN_CONTROL, tune.gain),
++        ] {
++            processing.pu_value(bit, selector, value);
+         }
+-
+-        if (ent.ct_controls & (1 << 17)) != 0 {
+-            let _ = try_set_cur_u8(
+-                dev,
+-                ep0_mps,
+-                ent.vc_interface,
+-                ct,
+-                CT_FOCUS_AUTO_CONTROL,
+-                1,
+-            );
++        if processing.supports(11) {
++            processing.set(PU_HUE_AUTO_CONTROL, [1]);
++        }
++        if processing.supports(10) {
++            processing.set(PU_POWER_LINE_FREQUENCY_CONTROL, [tune.power_line_freq.unwrap_or(1)]);
+         }
+     }
+-
+-    Ok(())
++    applied
+ }
+ 
+ fn build_probe_commit_payload(sel: &UvcStreamSelection) -> [u8; UVC_PROBE_COMMIT_LEN] {
+@@ -1179,11 +1098,17 @@ enum FrameState {
+ /// 0xFF = 还没抓过；其它值 = 0/1。后续 capture 直接以 `WaitFirstSwitch { last_fid: Some(..) }`
+ /// 开始，免去等到下一次完整翻转的 ~半~一个帧周期。
+ pub static LAST_EOF_FID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
++pub static LAST_WAIT_UFRAMES: AtomicU32 = AtomicU32::new(0);
++
++fn uframe_delta(now: u32, before: u32) -> u32 {
++    now.wrapping_sub(before) & 0x3fff
++}
+ 
+ /// 重置跨 capture 的连续抓帧状态（停止 streaming/重新协商时调用）。
+ #[inline]
+ pub fn reset_frame_continuity() {
+     LAST_EOF_FID.store(0xFF, core::sync::atomic::Ordering::Relaxed);
++    LAST_WAIT_UFRAMES.store(0, Ordering::Relaxed);
+ }
+ 
+ /// UVC 抓帧过程中单包解析上下文（`Capturing` 状态）。
+@@ -1195,6 +1120,7 @@ struct CapturingPacket<'a> {
+     info: u8,
+     jpeg_len: &'a mut usize,
+     jpeg_cap: usize,
++    started_soi: &'a mut bool,
+ }
+ 
+ fn process_packet(
+@@ -1203,6 +1129,7 @@ fn process_packet(
+     jpeg_len: &mut usize,
+     jpeg_cap: usize,
+     debug_remaining: &mut u32,
++    started_soi: &mut bool,
+ ) -> UsbResult<bool> {
+     let (eof, payload_len, fid_opt, info) = parse_uvc_packet(pkt);
+     if *debug_remaining > 0 {
+@@ -1222,7 +1149,7 @@ fn process_packet(
+                 None => *last_fid = Some(cur_fid),
+                 Some(prev) if prev != cur_fid => {
+                     *state = FrameState::Capturing { frame_fid: cur_fid, saw_data: false };
+-                    let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap };
++                    let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap, started_soi };
+                     return process_packet_capturing(state, p);
+                 }
+                 _ => {}
+@@ -1230,7 +1157,7 @@ fn process_packet(
+             Ok(false)
+         }
+         FrameState::Capturing { .. } => {
+-            let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap };
++            let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap, started_soi };
+             process_packet_capturing(state, p)
+         }
+     }
+@@ -1268,8 +1195,11 @@ fn process_packet_capturing(state: &mut FrameState, p: CapturingPacket<'_>) -> U
+         // 第一次累积时校验 payload 必须以 SOI(`ff d8`) 开头：摄像头在帧间会插入 padding
+         // packet（同一 FID 但 payload 不带 SOI），如果就这样累积下去会得到"首字节非 ff d8"
+         // 的截断帧。这里跳过该 packet，等同 FID 内下一个真 SOI 开头的 packet 再开始累积。
+-        if !*saw_data && (payload.len() < 2 || payload[0] != 0xff || payload[1] != 0xd8) {
+-            return Ok(false);
++        if !*saw_data {
++            if payload.len() < 2 || payload[0] != 0xff || payload[1] != 0xd8 {
++                return Ok(false);
++            }
++            *p.started_soi = true;
+         }
+         if p.jpeg_len.checked_add(payload.len()).unwrap_or(usize::MAX) > p.jpeg_cap {
+             return Err(UsbError::Hardware("video assemble overflow"));
+@@ -1372,8 +1302,7 @@ pub fn uvc_capture_one_frame(dev: u32, ep0_mps: u32, sel: &UvcStreamSelection) -
+     };
+     let mut debug_remaining: u32 = 0;
+     let frame_dbg = FRAME_DEBUG.load(core::sync::atomic::Ordering::Relaxed);
+-    // 只有 FRAME_DEBUG=true 时才采集 uframe 时间戳，避免每帧多余的 mmio 读。
+-    let uf_start = if frame_dbg { dwc2_ep0::current_uframe() } else { 0 };
++    let uf_start = dwc2_ep0::current_uframe();
+     let mut uf_first_switch: u32 = uf_start;
+     let mut uframes_at_switch: u32 = 0;
+ 
+@@ -1397,7 +1326,11 @@ pub fn uvc_capture_one_frame(dev: u32, ep0_mps: u32, sel: &UvcStreamSelection) -
+                     dwc2_ep0::PID_DATA0
+                 };
+                 let slice = dwc2_ep0::dma_rx_slice(work_off, actual).ok_or(UsbError::Hardware("dma view"))?;
+-                let eof = process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining)?;
++                let mut started_soi = false;
++                let eof = process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining, &mut started_soi)?;
++                if started_soi {
++                    LAST_WAIT_UFRAMES.store(uframe_delta(dwc2_ep0::current_uframe(), uf_start), Ordering::Relaxed);
++                }
+                 if eof {
+                     if frame_dbg {
+                         log::info!("UVC: frame {} bytes ({} bulk transfers)", jpeg_len, transfers);
+@@ -1421,9 +1354,9 @@ pub fn uvc_capture_one_frame(dev: u32, ep0_mps: u32, sel: &UvcStreamSelection) -
+                 data_transfers = data_transfers.wrapping_add(1);
+                 let slice = dwc2_ep0::dma_rx_slice(work_off, actual).ok_or(UsbError::Hardware("dma view"))?;
+ 
+-                let was_waiting = matches!(state, FrameState::WaitFirstSwitch { .. });
++                let mut started_soi = false;
+                 let eof = if mult == 1 {
+-                    process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining)?
++                    process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining, &mut started_soi)?
+                 } else {
+                     let mut hit_eof = false;
+                     let mut off = 0usize;
+@@ -1431,15 +1364,16 @@ pub fn uvc_capture_one_frame(dev: u32, ep0_mps: u32, sel: &UvcStreamSelection) -
+                         let end = if slice.len() - off >= mps_low { off + mps_low } else { slice.len() };
+                         let pkt = &slice[off..end];
+                         off = end;
+-                        if process_packet(pkt, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining)? {
++                        if process_packet(pkt, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining, &mut started_soi)? {
+                             hit_eof = true;
+                             break;
+                         }
+                     }
+                     hit_eof
+                 };
+-                if frame_dbg && was_waiting && matches!(state, FrameState::Capturing { .. }) {
++                if started_soi {
+                     uf_first_switch = dwc2_ep0::current_uframe();
++                    LAST_WAIT_UFRAMES.store(uframe_delta(uf_first_switch, uf_start), Ordering::Relaxed);
+                     uframes_at_switch = transfers;
+                 }
+                 if eof {
+@@ -1448,8 +1382,8 @@ pub fn uvc_capture_one_frame(dev: u32, ep0_mps: u32, sel: &UvcStreamSelection) -
+                     }
+                     if frame_dbg {
+                         let uf_end = dwc2_ep0::current_uframe();
+-                        let dwait = uf_first_switch.wrapping_sub(uf_start) & 0xffff;
+-                        let dcap = uf_end.wrapping_sub(uf_first_switch) & 0xffff;
++                        let dwait = uframe_delta(uf_first_switch, uf_start);
++                        let dcap = uframe_delta(uf_end, uf_first_switch);
+                         log::info!("UVC: frame {} bytes ({} loops, {} data; HFNUM dwait={} uf ({}.{} ms / {} loops), dcap={} uf ({}.{} ms / {} loops), mult={})",
+                             jpeg_len, transfers, data_transfers,
+                             dwait, dwait / 8, (dwait % 8) * 125 / 10, uframes_at_switch,
+diff --git a/src/usb/class/uvc_session.rs b/src/usb/class/uvc_session.rs
+index d3d4994..e3a2ed6 100644
+--- a/src/usb/class/uvc_session.rs
++++ b/src/usb/class/uvc_session.rs
+@@ -56,8 +56,11 @@ pub struct UvcSession {
+     dev: u32,
+     ep0: u32,
+     sel: uvc::UvcStreamSelection,
++    entities: Option<uvc::UvcControlEntities>,
++    applied_ctrl: uvc::UvcAppliedControls,
+     state: SessionState,
+     last_connected: bool,
++    rearms: u32,
+ }
+ 
+ impl UvcSession {
+@@ -94,9 +97,9 @@ impl UvcSession {
+ 
+         let mut sel = uvc::parse_uvc_video_stream(cfg_slice, cfg_total)?;
+         let entities = uvc::parse_uvc_control_entities(cfg_slice, cfg_total);
+-        if let Some(ent) = &entities {
+-            let _ = uvc::uvc_init_camera_controls(dev, ep0, ent, tune);
+-        }
++        let applied_ctrl = entities.as_ref()
++            .map(|ent| uvc::uvc_init_camera_controls(dev, ep0, ent, tune))
++            .unwrap_or_default();
+         uvc::uvc_start_video_stream(dev, ep0, &mut sel)?;
+         log::info!(
+             "UVC-session: stream armed {}x{} payload={} frame_size={}",
+@@ -113,8 +116,11 @@ impl UvcSession {
+             dev,
+             ep0,
+             sel,
++            entities,
++            applied_ctrl,
+             state: SessionState::Streaming,
+             last_connected: true,
++            rearms: 0,
+         })
+     }
+ 
+@@ -129,6 +135,21 @@ impl UvcSession {
+         &self.sel
+     }
+ 
++    pub fn take_rearms(&mut self) -> u32 {
++        core::mem::take(&mut self.rearms)
++    }
++
++    pub fn applied_controls(&self) -> uvc::UvcAppliedControls {
++        self.applied_ctrl
++    }
++
++    pub fn apply_tuning(&mut self, tune: &UvcImageTuning) -> uvc::UvcAppliedControls {
++        if let Some(ent) = &self.entities {
++            self.applied_ctrl = uvc::uvc_init_camera_controls(self.dev, self.ep0, ent, tune);
++        }
++        self.applied_ctrl
++    }
++
+     /// 根口是否仍连着（`HPRT0.CONNSTS`）。
+     #[inline]
+     pub fn connected(&self) -> bool {
+@@ -173,6 +194,7 @@ impl UvcSession {
+                     }
+                     // Transient：中止通道 + 重协商后重试。
+                     dwc2::abort_bulk_channel();
++                    self.rearms = self.rearms.saturating_add(1);
+                     if uvc::uvc_restart_stream(self.dev, self.ep0, &mut self.sel).is_err() {
+                         log::warn!("UVC-session: restart_stream failed -> NeedsReenum");
+                         return Err(SessionError::NeedsReenum);

@@ -9,6 +9,13 @@
 #   - 搭配 /root/tennis384-raw.cvimodel (远端 1.6m+ 召回与速度最佳均衡) 或 /root/tennis320-raw.cvimodel
 
 [chassis]
+vel_pi_kp = 0.045
+vel_pi_ki = 0.025
+target_v_far_mm_s = 650.0
+target_v_near_mm_s = 180.0
+reverse_brake_ms = 45
+reverse_brake_speed = 30
+reverse_brake_min_v_mm_s = 280.0
 latest_frame = true
 async_tpu = true
 lock_exposure = true
@@ -76,6 +83,17 @@ grab_release_ms = 80
 grab_home_ms = 80
 
 [bucket]
+vision_mode = "hybrid"
+yolo_conf = 0.50
+yolo_handoff_area = 0.55
+yolo_color_verify = true
+yolo_min_color_ratio = 0.12
+instant_stop_release = true
+min_brake_ms = 60
+prior_turn_deg = 0.0
+prior_turn_speed = 55
+prior_decel_deg = 30.0
+transport_verify_ms = 450
 bucket_color = "red"
 chase_bucket = true
 initial_search_dir = "right"
@@ -106,6 +124,10 @@ home_ms = 80
 deposit_backoff_ms = 450
 
 [arm]
+brake_lower_finish_area = 0.34
+clamp_early_poll_ms = 140
+clamp_early_interval_ms = 25
+clamp_stall_delta_pulse = 12
 grab_verify = true
 grab_close_tolerance_deg = 15.0
 id2_angle_open = 140.0

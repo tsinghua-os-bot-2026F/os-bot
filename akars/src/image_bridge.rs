@@ -113,8 +113,10 @@ pub struct ImagePreprocessor {
     y_cache: InterpolationCache,
     cx_cache: InterpolationCache,
     cy_cache: InterpolationCache,
-    padded_key: Option<((i32, i32), (i32, i32), crate::tpu::ModelInputFormat, bool)>,
+    padded_key: Option<PaddingCacheKey>,
 }
+
+type PaddingCacheKey = ((i32, i32), (i32, i32), crate::tpu::ModelInputFormat, bool);
 
 impl ImagePreprocessor {
     pub fn new() -> Self {
@@ -216,10 +218,10 @@ impl ImagePreprocessor {
         self.decode_buffer.resize(count * 2, 0);
         let (luma, chroma) = self.decode_buffer.split_at_mut(count);
         let (blue, red) = chroma.split_at_mut(count / 2);
-        for (index, pair) in pixels.chunks_exact(6).enumerate() {
+        for (index, pair) in pixels.as_chunks::<6>().0.iter().enumerate() {
             let mut cb = 0;
             let mut cr = 0;
-            for (offset, pixel) in pair.chunks_exact(3).enumerate() {
+            for (offset, pixel) in pair.as_chunks::<3>().0.iter().enumerate() {
                 let (r, g, b) = (
                     i32::from(pixel[0]),
                     i32::from(pixel[1]),
@@ -431,7 +433,7 @@ fn prepare_i422_inner(
         tmp_u.clear();
         tmp_u.extend_from_slice(&dst[dw * dh..dw * dh + count * 2]);
         let (blue, red) = tmp_u.split_at(count);
-        for (index, pair) in dst[dw * dh..].chunks_exact_mut(2).take(count).enumerate() {
+        for (index, pair) in dst[dw * dh..].as_chunks_mut::<2>().0.iter_mut().take(count).enumerate() {
             pair.copy_from_slice(&if format == YuvNv12 {
                 [blue[index], red[index]]
             } else {
@@ -561,7 +563,6 @@ pub(crate) fn window(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usiz
 /// [`yuv422p_to_yuv420p`] repack, so a camera negotiated at exactly the model
 /// input size (e.g. 640x480, camera A) keeps byte-for-byte identical behavior and
 /// cost.
-
 pub fn yuv422p_to_yuv420p_scaled(
     yuv422: &[u8],
     dst: &mut [u8],
@@ -832,9 +833,9 @@ fn scale_i422_chroma_2_to_1_i420_strided(
             (&heap_strip[..chroma_w], &heap_strip[chroma_w..2 * chroma_w])
         };
         let out = &mut dst[(pad_top + dy) * dst_stride..(pad_top + dy) * dst_stride + dst_w];
-        for dx in 0..dst_w {
+        for (dx, pixel) in out.iter_mut().enumerate() {
             let sx = dx * 2;
-            out[dx] = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2) >> 2) as u8;
+            *pixel = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2) >> 2) as u8;
         }
     }
 }
@@ -960,7 +961,7 @@ fn collapse_pair_swar(top_row: &[u8], bot_row: &[u8], out: &mut [u8]) {
         out[offset..offset + 8].copy_from_slice(&avg.to_ne_bytes());
     }
     for col in packed..w {
-        out[col] = ((top_row[col] as u16 + bot_row[col] as u16 + 1) / 2) as u8;
+        out[col] = (top_row[col] as u16 + bot_row[col] as u16).div_ceil(2) as u8;
     }
 }
 
@@ -1046,7 +1047,7 @@ fn scale_i422_chroma_5_to_4_i420(src: &[u8], dst: &mut [u8], chroma_w: usize, sr
                 target_row[offset..offset + 8].copy_from_slice(&avg.to_ne_bytes());
             }
             for col in packed..chroma_w {
-                target_row[col] = ((src[s0 + col] as u16 + src[s1 + col] as u16 + 1) / 2) as u8;
+                target_row[col] = (src[s0 + col] as u16 + src[s1 + col] as u16).div_ceil(2) as u8;
             }
         }
         let dy_base = by * 4;
@@ -1212,8 +1213,8 @@ fn yuv422p_to_yuv420sp(
         let src_row1 = src_row0 + chroma_w;
         let dst_row = row_pair * w;
         for col in 0..chroma_w {
-            let u = ((src_u[src_row0 + col] as u16 + src_u[src_row1 + col] as u16 + 1) / 2) as u8;
-            let v = ((src_v[src_row0 + col] as u16 + src_v[src_row1 + col] as u16 + 1) / 2) as u8;
+            let u = (src_u[src_row0 + col] as u16 + src_u[src_row1 + col] as u16).div_ceil(2) as u8;
+            let v = (src_v[src_row0 + col] as u16 + src_v[src_row1 + col] as u16).div_ceil(2) as u8;
             let dst_idx = dst_row + col * 2;
             if vu_order {
                 dst_uv[dst_idx] = v;
@@ -1241,11 +1242,12 @@ fn downsample_i422_chroma_to_i420(src: &[u8], dst: &mut [u8], chroma_w: usize, h
             dst[dst_row + offset..dst_row + offset + 8].copy_from_slice(&average.to_ne_bytes());
         }
         for col in packed..chroma_w {
-            dst[dst_row + col] = ((src[row0 + col] as u16 + src[row1 + col] as u16 + 1) / 2) as u8;
+            dst[dst_row + col] = (src[row0 + col] as u16 + src[row1 + col] as u16).div_ceil(2) as u8;
         }
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn yuv422p_to_rgb_planar_scalar(
     y_plane: &[u8],
     u_plane: &[u8],
@@ -1373,6 +1375,7 @@ fn decode_jpeg_rgb_into(jpeg: &[u8], out: &mut Vec<u8>) -> Result<(u32, u32), Im
     Ok((info.width as u32, info.height as u32))
 }
 
+#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn resize_pack_rgb_planar(
     src: &[u8],
     src_w: u32,
@@ -1427,6 +1430,7 @@ fn resize_pack_rgb_planar(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn pack_rgb_planar_copy(
     src: &[u8],
     src_w: u32,
@@ -1458,6 +1462,7 @@ fn pack_rgb_planar_copy(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn clear_letterbox_padding(
     dst: &mut [u8],
     dst_w: u32,
@@ -1542,6 +1547,7 @@ struct Interpolation {
     weight: u32,
 }
 
+#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn interpolate_channel(
     src: &[u8],
     src00: usize,
@@ -1571,8 +1577,8 @@ fn draw_detection(image: &mut RgbImage, detection: &crate::detector::Detection) 
     let x2 = (cx + w / 2.0) as i32;
     let y2 = (cy + h / 2.0) as i32;
 
-    let green = Rgb([0, 255, 0]);
-    draw_hollow_rect(image, x1, y1, x2, y2, green, 2);
+    let color = if detection.cls == 1 { Rgb([255, 156, 0]) } else { Rgb([0, 255, 0]) };
+    draw_hollow_rect(image, x1, y1, x2, y2, color, 2);
 
     let label = format!("{} {:.2}", detection.cls, detection.score);
     let (text_w, text_h) = text_size(&label, 2);
@@ -1583,7 +1589,7 @@ fn draw_detection(image: &mut RgbImage, detection: &crate::detector::Detection) 
         label_top,
         x1 + text_w as i32 + 2,
         label_top + text_h as i32 + 2,
-        green,
+        color,
     );
     draw_text(image, x1 + 1, label_top + 1, &label, Rgb([0, 0, 0]), 2);
 }
