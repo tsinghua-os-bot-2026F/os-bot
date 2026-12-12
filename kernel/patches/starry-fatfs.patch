@@ -1,0 +1,17 @@
+diff --git a/src/fs.rs b/src/fs.rs
+--- a/src/fs.rs
++++ b/src/fs.rs
+@@ -576,6 +576,13 @@
+     /// `Error::Io` will be returned if the underlying storage object returned an I/O error.
+     pub fn unmount(self) -> Result<(), Error<IO::Error>> {
+         self.unmount_internal()
++    }
++
++    /// Flushes pending FAT32 allocation metadata and marks the flushed volume clean.
++    pub fn sync(&self) -> Result<(), Error<IO::Error>> {
++        self.unmount_internal()?;
++        self.disk.borrow_mut().flush()?;
++        Ok(())
+     }
+ 
+     fn unmount_internal(&self) -> Result<(), Error<IO::Error>> {

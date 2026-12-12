@@ -1,0 +1,9 @@
+﻿run,phase,window,attempt,match,pass,status,polls,elapsed_us,jpeg_len,mod_256,empty,reset_pending,log_seconds,request_ms,final_errno
+baseline-v2-RUN0001,measured,3,657,inferred_by_window_order,,0x4,500000,,,,,,68.067549,2055.433200,5
+baseline-v2-RUN0001,measured,3,736,inferred_by_window_order,,0x4,500000,,,,,,74.830577,2055.228080,5
+dma-reuse-v2-RUN0001,measured,1,127,inferred_by_window_order,,0x4,500000,,,,,,36.090150,2055.567640,5
+dma-reuse-v2-RUN0001,measured,2,305,inferred_by_window_order,,0x4,500000,,,,,,48.831171,2055.328720,5
+dma-reuse-v2-RUN0001,measured,2,470,inferred_by_window_order,,0x4,500000,,,,,,60.787530,2055.463840,5
+dma-reuse-v2-RUN0001,measured,3,766,inferred_by_window_order,,0x4,500000,,,,,,80.654543,2055.584760,5
+dma-reuse-v2-RUN0001,measured,4,875,inferred_by_window_order,,0x4,500000,,,,,,89.229324,2055.740760,5
+uvc-eoi-v2-RUN0001,measured,3,621,inferred_by_window_order,,0x4,500000,,,,,,65.924092,2055.298480,5

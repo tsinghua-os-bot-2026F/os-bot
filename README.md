@@ -10,6 +10,7 @@
   - `akars/scripts/` — 模型编译、模拟器验证、交叉编译、ext4 rootfs 打包、SD 卡装配与板端一键切换脚本（`switch-mode.sh`、`round4-chenlongos-akars.init`）
   - `akars/examples/` — 零堆分配热路径微基准（`round2_bench.rs` / `round3_bench.rs` / `round4_bench.rs`）
 - `docs/iterations/` — 各轮次深度审计与优化方案文档
+- [kernel/](kernel/README.md) — SG2002 相机内核实验，含固定版本源码补丁、无人值守 TF 卡测试、实车原始记录与复现命令
 - 根目录引导与系统文件 — `starryos.uimg`、`fip.bin`、`aka-00-sg2002.dtb`、`boot_cmd.txt`、`aka-00-sg2002.zip`
 
 > 注：`aka00-rootfs.img`（100 MiB）与 `aka00-round4-test-card.img`（164 MB）超过 GitHub 单文件 100 MB 限制，已由 `.gitignore` 排除，可通过 `akars/scripts/round4-rootfs.sh` 与 `akars/scripts/round4-card.py` 一键复现。
@@ -23,6 +24,17 @@
 | Round 2（底层提速与 512 混合模型） | — | [akars/RACE-ROUND2.md](akars/RACE-ROUND2.md) |
 | Round 3（原生 6 头 DFL + 异步 TPU + 里程计框架） | [docs/iterations/round2_audit_and_round3_plan.md](docs/iterations/round2_audit_and_round3_plan.md) | [akars/RACE-ROUND3.md](akars/RACE-ROUND3.md) |
 | Round 4（硬件安全修复 + 384/320 极速模型 + 二次对抗审查加固） | [docs/iterations/round3_audit_and_round4_plan.md](docs/iterations/round3_audit_and_round4_plan.md) | [akars/RACE-ROUND4.md](akars/RACE-ROUND4.md) |
+| 相机内核 v1–v3（独立于应用轮次） | [构建和上车指南](kernel/README.md) | [实验报告](kernel/camera-board-test/README.md) · [实车对照表](kernel/camera-board-test/results/comparison.csv) |
+
+## 相机内核实验
+
+三轮 v2 实车测试共完成 3072 次正式取帧，8 次失败各耗时约 2.055 秒。v3 针对 JPU 持续缺输入加入限时等待、复位确认和一次重取，尚待实车验证。默认启动文件与 `akars` 比赛程序保持原样。请用备用卡运行 [无人值守测试](kernel/README.md#生成无人值守测试卡)。
+
+从仓库根目录运行以下命令即可复算三轮数据，无需板卡或交叉工具链。
+
+```bash
+python3 kernel/camera-board-test/compare-runs.py
+```
 
 ## 快速克隆与测试
 

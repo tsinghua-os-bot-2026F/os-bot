@@ -1,0 +1,5 @@
+result=COMPLETE_WITH_ERRORS
+bench_exit=0
+boot_log_exit=0
+kernel_log_exit=0
+export_exit=0

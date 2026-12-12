@@ -1,0 +1,393 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7293,7 +7293,6 @@
+ [[package]]
+ name = "sg200x-bsp"
+ version = "0.7.1"
+-source = "git+https://github.com/yfblock/sg200x-bsp?branch=oscomp#222ae7d8ec7da98bd3b393b8528ac7310b1508ae"
+ dependencies = [
+  "bit-struct",
+  "log",
+@@ -7626,8 +7625,6 @@
+ [[package]]
+ name = "starry-fatfs"
+ version = "0.4.1-preview.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3d994a3a25a5cc4a895b200bd00d8e757515f21f9c21647bd4e9a8e572a326f1"
+ dependencies = [
+  "bitflags 2.13.0",
+  "log",
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -327,9 +327,9 @@
+ kmod-tools = "0.3"
+ kprobe = "0.6"
+ 
+-# 开发期本地 override：把 sg200x-bsp 解析到 sibling 本地源码，使其新增的
+-# UVC 会话层（usb::class::uvc_session：错误恢复 + 热拔插）等改动对 StarryOS 可见。
+-# 发布新版 sg200x-bsp 后应改为 bump workspace.dependencies 里的 version 并移除此 patch。
+-# 详见 docs/docs/development/components.md §5.4。
++# SG2002 experiments use sg200x-bsp at 222ae7d8ec7da98bd3b393b8528ac7310b1508ae
++# with opt-in camera features for the board comparisons.
+ [patch.crates-io]
+-sg200x-bsp = { git = "https://github.com/yfblock/sg200x-bsp", branch = "oscomp" }
++sg200x-bsp = { path = "../vendor/sg200x-bsp" }
++# Allows axfs-ng to flush FAT metadata while VFS handles still own the filesystem.
++starry-fatfs = { path = "../vendor/starry-fatfs" }
+diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -40,6 +40,12 @@
+     "dep:sg200x-bsp",
+     "dep:tock-registers",
+ ]
++sg2002-camera-profile = ["sg2002"]
++boot-log-export = ["ax-log/kernel-log-buffer", "ax-runtime/fatfs"]
++sg2002-camera-sd-export = ["sg2002-camera-profile", "boot-log-export"]
++sg2002-camera-dma-reuse = ["sg2002-camera-profile", "sg200x-bsp/jpu-frame-buffer-reuse"]
++sg2002-camera-uvc-eoi = ["sg2002-camera-profile", "sg200x-bsp/uvc-eoi-on-boundary"]
++sg2002-camera-jpu-v3 = ["sg2002-camera-profile", "sg200x-bsp/jpu-bounded-wait"]
+ stack-guard-page = ["ax-runtime/stack-guard-page"]
+ stack-protector = ["ax-runtime/stack-protector"]
+ axtest = []
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
+--- a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
+@@ -27,6 +27,13 @@
+ 
+ use crate::pseudofs::DeviceOps;
+ 
++#[cfg(feature = "sg2002-camera-profile")]
++mod profile;
++#[cfg(feature = "sg2002-camera-jpu-v3")]
++mod recovery;
++#[cfg(feature = "sg2002-camera-profile")]
++use self::profile::{FrameProfile, FrameSample, Stage};
++
+ const IOBLK_G1_USB_VBUS_DET_OFF: usize = 0x020;
+ 
+ const VBUS_GPIO_PIN: u8 = 6;
+@@ -77,6 +84,8 @@
+     /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
+     session: Option<UvcSession>,
+     jpu: Option<JpuDecoder>,
++    #[cfg(feature = "sg2002-camera-jpu-v3")]
++    yuv_requests: u64,
+     /// 板级平台初始化（时钟/PHY/VBUS/MMIO 基址/DWC2 probe）只做一次；热拔插重 open
+     /// 时不重复——控制器由 `UvcSession::open` 内部 `dwc2_host_init` 重新 bring-up。
+     platform_inited: bool,
+@@ -88,6 +97,8 @@
+ 
+ pub struct CviCamera {
+     state: Mutex<UsbCameraState>,
++    #[cfg(feature = "sg2002-camera-profile")]
++    profile: Mutex<FrameProfile>,
+ }
+ 
+ fn ep0_dma_virt_to_phys(p: *const u8) -> u32 {
+@@ -300,10 +311,22 @@
+         Ok(self.jpu.as_mut().unwrap())
+     }
+ 
+-    fn yuv_frame(&mut self) -> VfsResult<&'static [u8]> {
+-        let jpeg = self.frame()?;
+-        let jpu = self.ensure_jpu()?;
+-        let result = match jpu.decode(jpeg) {
++    #[cfg(not(feature = "sg2002-camera-jpu-v3"))]
++    fn yuv_frame(
++        &mut self,
++        #[cfg(feature = "sg2002-camera-profile")] sample: &mut FrameSample,
++    ) -> VfsResult<&'static [u8]> {
++        let jpeg = self.frame();
++        #[cfg(feature = "sg2002-camera-profile")]
++        sample.finish(Stage::Uvc);
++        let jpeg = jpeg?;
++        let jpu = self.ensure_jpu();
++        #[cfg(feature = "sg2002-camera-profile")]
++        sample.finish(Stage::JpuInit);
++        let decoded = jpu?.decode(jpeg);
++        #[cfg(feature = "sg2002-camera-profile")]
++        sample.finish(Stage::JpuDecode);
++        let result = match decoded {
+             Ok(r) => r,
+             Err(e) => {
+                 // 解卡：sg200x-bsp 的 `start_decode` 在 `START_PIC` 前不做 `START_INIT` 软
+@@ -315,7 +338,7 @@
+                 return Err(AxError::Io);
+             }
+         };
+-        info!(
++        debug!(
+             "cvi-camera: JPU decode OK {}x{} yuv={} bytes",
+             result.width,
+             result.height,
+@@ -329,6 +352,8 @@
+     pub fn new() -> Self {
+         Self {
+             state: Mutex::new(UsbCameraState::default()),
++            #[cfg(feature = "sg2002-camera-profile")]
++            profile: Mutex::new(FrameProfile::default()),
+         }
+     }
+ }
+@@ -362,14 +387,40 @@
+                 Ok(0)
+             }
+             CVI_CAMERA_IOCTL_GET_FRAME => {
+-                let frame = self.state.lock().frame()?;
++                let mut state = self.state.lock();
++                let frame = state.frame()?;
+                 vm_write_slice(arg as *mut u8, frame)?;
+                 Ok(frame.len())
+             }
+             CVI_CAMERA_IOCTL_GET_YUV_FRAME => {
+-                let yuv = self.state.lock().yuv_frame()?;
+-                vm_write_slice(arg as *mut u8, yuv)?;
+-                Ok(yuv.len())
++                #[cfg(feature = "sg2002-camera-profile")]
++                let mut sample = FrameSample::new();
++                let mut state = self.state.lock();
++                #[cfg(feature = "sg2002-camera-profile")]
++                sample.finish(Stage::Lock);
++                let yuv = state.yuv_frame(
++                    #[cfg(feature = "sg2002-camera-profile")]
++                    &mut sample,
++                );
++                // Another ioctl may capture, reconfigure or free DMA buffers.
++                // Keep the camera state locked until the user copy finishes.
++                let result = yuv.and_then(|yuv| {
++                    let written = vm_write_slice(arg as *mut u8, yuv);
++                    #[cfg(feature = "sg2002-camera-profile")]
++                    sample.finish(Stage::CopyOut);
++                    written?;
++                    Ok(yuv.len())
++                });
++                drop(state);
++                #[cfg(feature = "sg2002-camera-profile")]
++                {
++                    sample.finish(Stage::Total);
++                    let report = self.profile.lock().record(sample, result.is_ok());
++                    if let Some(report) = report {
++                        report.log();
++                    }
++                }
++                result
+             }
+             _ => Err(AxError::InvalidInput),
+         }
+diff --git a/os/StarryOS/kernel/src/syscall/sys.rs b/os/StarryOS/kernel/src/syscall/sys.rs
+--- a/os/StarryOS/kernel/src/syscall/sys.rs
++++ b/os/StarryOS/kernel/src/syscall/sys.rs
+@@ -9,6 +9,7 @@
+     general::{GRND_INSECURE, GRND_NONBLOCK, GRND_RANDOM},
+     system::{new_utsname, sysinfo},
+ };
++#[cfg(not(feature = "boot-log-export"))]
+ use ringbuf::{
+     HeapRb,
+     traits::{Consumer, Observer, Producer},
+@@ -37,7 +38,9 @@
+ const SYSLOG_ACTION_CONSOLE_LEVEL: i32 = 8;
+ const SYSLOG_ACTION_SIZE_UNREAD: i32 = 9;
+ const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
++#[cfg(not(feature = "boot-log-export"))]
+ const SYSLOG_BUFFER_CAPACITY: usize = 4096;
++#[cfg(not(feature = "boot-log-export"))]
+ const SYSLOG_SEED_MESSAGE: &[u8] = b"StarryOS kernel log buffer initialized\n";
+ const SECCOMP_SET_MODE_STRICT: u32 = 0;
+ const SECCOMP_SET_MODE_FILTER: u32 = 1;
+@@ -68,6 +71,7 @@
+ const LINUX_REBOOT_CMD_POWER_OFF: u32 = 0x4321_fedc;
+ 
+ struct SyslogState {
++    #[cfg(not(feature = "boot-log-export"))]
+     buffer: HeapRb<u8>,
+     console_enabled: bool,
+     console_level: usize,
+@@ -75,24 +79,50 @@
+ 
+ impl SyslogState {
+     fn new() -> Self {
+-        let mut buffer = HeapRb::new(SYSLOG_BUFFER_CAPACITY);
+-        buffer.push_slice(SYSLOG_SEED_MESSAGE);
+         Self {
+-            buffer,
++            #[cfg(not(feature = "boot-log-export"))]
++            buffer: {
++                let mut buffer = HeapRb::new(SYSLOG_BUFFER_CAPACITY);
++                buffer.push_slice(SYSLOG_SEED_MESSAGE);
++                buffer
++            },
+             console_enabled: true,
+             console_level: 7,
+         }
+     }
+ 
+     fn unread_len(&self) -> usize {
+-        self.buffer.occupied_len()
++        #[cfg(feature = "boot-log-export")]
++        {
++            ax_log::kernel_log::len()
++        }
++        #[cfg(not(feature = "boot-log-export"))]
++        {
++            self.buffer.occupied_len()
++        }
+     }
+ 
+     fn buffer_len(&self) -> usize {
+-        self.buffer.capacity().get()
+-    }
+-
+-    fn read(&mut self, len: usize) -> Vec<u8> {
++        #[cfg(feature = "boot-log-export")]
++        {
++            ax_log::kernel_log::CAPACITY
++        }
++        #[cfg(not(feature = "boot-log-export"))]
++        {
++            self.buffer.capacity().get()
++        }
++    }
++
++    #[cfg(feature = "boot-log-export")]
++    fn read(&mut self, len: usize, consume: bool, clear: bool) -> Vec<u8> {
++        let mut data = vec![0; len.min(ax_log::kernel_log::CAPACITY)];
++        let count = ax_log::kernel_log::read(&mut data, consume, clear);
++        data.truncate(count);
++        data
++    }
++
++    #[cfg(not(feature = "boot-log-export"))]
++    fn read(&mut self, len: usize, consume: bool, clear: bool) -> Vec<u8> {
+         let available = len.min(self.buffer.occupied_len());
+         let (left, right) = self.buffer.as_slices();
+         let mut out = Vec::with_capacity(available);
+@@ -101,25 +131,22 @@
+         if first < available {
+             out.extend_from_slice(&right[..available - first]);
+         }
+-        unsafe { self.buffer.advance_read_index(available) };
++        if clear {
++            self.clear();
++        } else if consume {
++            unsafe { self.buffer.advance_read_index(available) };
++        }
+         out
+     }
+ 
+-    fn read_all(&self, len: usize) -> Vec<u8> {
+-        let available = len.min(self.buffer.occupied_len());
+-        let (left, right) = self.buffer.as_slices();
+-        let mut out = Vec::with_capacity(available);
+-        let first = left.len().min(available);
+-        out.extend_from_slice(&left[..first]);
+-        if first < available {
+-            out.extend_from_slice(&right[..available - first]);
+-        }
+-        out
+-    }
+-
+     fn clear(&mut self) {
+-        let len = self.buffer.occupied_len();
+-        unsafe { self.buffer.advance_read_index(len) };
++        #[cfg(feature = "boot-log-export")]
++        ax_log::kernel_log::clear();
++        #[cfg(not(feature = "boot-log-export"))]
++        {
++            let len = self.buffer.occupied_len();
++            unsafe { self.buffer.advance_read_index(len) };
++        }
+     }
+ }
+ 
+@@ -752,36 +779,13 @@
+ pub fn sys_syslog(ty: i32, buf: *mut c_char, len: usize) -> AxResult<isize> {
+     match ty {
+         SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => Ok(0),
+-        SYSLOG_ACTION_READ => {
++        SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
+             require_syslog_privilege()?;
+-            let data = {
+-                let mut state = SYSLOG_STATE.lock();
+-                state.read(len)
+-            };
+-            if !data.is_empty() {
+-                vm_write_slice(buf.cast::<u8>(), &data)?;
+-            }
+-            Ok(data.len() as isize)
+-        }
+-        SYSLOG_ACTION_READ_ALL => {
+-            require_syslog_privilege()?;
+-            let data = {
+-                let state = SYSLOG_STATE.lock();
+-                state.read_all(len)
+-            };
+-            if !data.is_empty() {
+-                vm_write_slice(buf.cast::<u8>(), &data)?;
+-            }
+-            Ok(data.len() as isize)
+-        }
+-        SYSLOG_ACTION_READ_CLEAR => {
+-            require_syslog_privilege()?;
+-            let data = {
+-                let mut state = SYSLOG_STATE.lock();
+-                let data = state.read_all(len);
+-                state.clear();
+-                data
+-            };
++            let data = SYSLOG_STATE.lock().read(
++                len,
++                ty == SYSLOG_ACTION_READ,
++                ty == SYSLOG_ACTION_READ_CLEAR,
++            );
+             if !data.is_empty() {
+                 vm_write_slice(buf.cast::<u8>(), &data)?;
+             }
+diff --git a/os/arceos/modules/axfs-ng/src/fs/fat/fs.rs b/os/arceos/modules/axfs-ng/src/fs/fat/fs.rs
+--- a/os/arceos/modules/axfs-ng/src/fs/fat/fs.rs
++++ b/os/arceos/modules/axfs-ng/src/fs/fat/fs.rs
+@@ -86,6 +86,10 @@
+         self.root_dir.lock().clone().unwrap()
+     }
+ 
++    fn flush(&self) -> VfsResult<()> {
++        self.inner.lock().inner.sync().map_err(into_vfs_err)
++    }
++
+     fn stat(&self) -> VfsResult<StatFs> {
+         let fs = self.inner.lock();
+         let stats = fs.inner.stats().map_err(into_vfs_err)?;
+diff --git a/os/arceos/modules/axlog/Cargo.toml b/os/arceos/modules/axlog/Cargo.toml
+--- a/os/arceos/modules/axlog/Cargo.toml
++++ b/os/arceos/modules/axlog/Cargo.toml
+@@ -9,6 +9,7 @@
+ 
+ [features]
+ std = ["dep:chrono"]
++kernel-log-buffer = []
+ default = []
+ 
+ [dependencies]
+diff --git a/os/arceos/modules/axlog/src/lib.rs b/os/arceos/modules/axlog/src/lib.rs
+--- a/os/arceos/modules/axlog/src/lib.rs
++++ b/os/arceos/modules/axlog/src/lib.rs
+@@ -45,6 +45,9 @@
+ #![cfg_attr(not(feature = "std"), no_std)]
+ 
+ extern crate log;
++
++#[cfg(feature = "kernel-log-buffer")]
++pub mod kernel_log;
+ 
+ use core::{
+     fmt::{self, Write},
+@@ -323,4 +326,6 @@
+     buf.write_fmt(args).unwrap();
+     buf.append_truncation_marker();
++    #[cfg(feature = "kernel-log-buffer")]
++    kernel_log::append(buf.as_str().as_bytes());
+     write_fmt_locked(format_args!("{}", buf.as_str())).unwrap();
+ }

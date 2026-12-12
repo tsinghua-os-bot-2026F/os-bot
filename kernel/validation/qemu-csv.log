@@ -1,0 +1,23 @@
+debugfs 1.47.2 (1-Jan-2025)
+
+debugfs 1.47.2 (1-Jan-2025)
+Allocated inode: 371
+debugfs 1.47.2 (1-Jan-2025)
+camera=/dev/cvi-usb-camera0 size=4x4 expected_i422=32 warmup=256 attempts=1024
+success=409/1024 warmup_errors=153/256
+variant=jpu-v3
+result=COMPLETE_WITH_ERRORS
+bench_exit=0
+csv_rows=1024
+csv_check_exit=0
+boot_log_exit=0
+kernel_log_exit=0
+export_exit=0
+variant=jpu-v3
+variant=jpu-v3
+ 1025 15110 .build-tools/camera-csv-qemu.csv
+.build-tools/camera-csv-qemu.csv  success=409/1024  longest_failure_burst=3  errno={5: 410, 90: 205}
+  all     p50=0.020  p95=0.025  p99=0.045  p100=0.289  ms
+  success p50=0.020  p95=0.023  p99=0.036  p100=0.139  ms
+fsck.fat 4.2 (2021-01-31)
+.build-tools/check-camera-csv.TMP/boot.fat: 15 files, 26982/120958 clusters

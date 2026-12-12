@@ -1,0 +1,428 @@
+[  4.959071 ax_runtime:211] Logging is enabled.
+[  4.966205 ax_runtime:212] Primary CPU 0 started, arg = 0x81200000.
+[  4.974000 ax_runtime:214] Found physcial memory regions:
+[  4.981005 ax_runtime:216]   [PA:0x80000000, PA:0x80080000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  4.992010 ax_runtime:216]   [PA:0x80080000, PA:0x80200000) free memory (READ | WRITE | FREE)
+[  5.002134 ax_runtime:216]   [PA:0x80200000, PA:0x81200000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.013244 ax_runtime:216]   [PA:0x81200000, PA:0x81206000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.024355 ax_runtime:216]   [PA:0x81206000, PA:0x81247000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.035465 ax_runtime:216]   [PA:0x81247000, PA:0x81353000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.046576 ax_runtime:216]   [PA:0x81353000, PA:0x87e81000) free memory (READ | WRITE | FREE)
+[  5.056701 ax_runtime:216]   [PA:0x87e81000, PA:0x880eb000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.067811 ax_runtime:216]   [PA:0x880eb000, PA:0x8fe00000) free memory (READ | WRITE | FREE)
+[  5.077936 ax_runtime:354] Initialize global memory allocator...
+[  5.085462 ax_runtime:355]   use buddy-slab-allocator allocator.
+[  5.092991 ax_alloc::buddy_slab:150] Initialize global memory allocator, start_vaddr: 0xffffffc0880eb000, size: 0x7d15000
+[  5.105820 ax_alloc::buddy_slab:399] global allocator initialized
+[  5.113284 ax_alloc::buddy_slab:160] Add memory region, start_vaddr: 0xffffffc080080000, size: 0x180000
+[  5.124305 buddy_slab_allocator::global:143] GlobalAllocator: skip region 0xffffffc080080000+0x180000, no allocator-visible memory after 2097152 alignment
+[  5.139895 ax_alloc::buddy_slab:160] Add memory region, start_vaddr: 0xffffffc081353000, size: 0x6b2e000
+[  5.151176 ax_runtime:251] kernel aspace: [VA:0xffffffc000000000, VA:0xffffffffffffffff)
+[  5.160703 ax_mm:96] Initialize virtual memory management...
+[  5.194434 ax_runtime:263] Initialize platform devices...
+[  5.209972 somehal::driver:5] Initializing rdrive with FDT at 0xffffffc081200000
+[  5.250476 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04140000
+[  5.260174 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004140000 registered successfully
+[  5.270764 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04150000
+[  5.280500 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004150000 registered successfully
+[  5.291101 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04160000
+[  5.300819 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004160000 registered successfully
+[  5.311440 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04170000
+[  5.321159 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004170000 registered successfully
+[  5.334063 ax_task::api:146] Initialize scheduling...
+[  5.340582 ax_task::api:151]   use Round-robin scheduler.
+[  5.347363 ax_runtime:285] Initialize interrupt handlers...
+[  5.354489 ax_runtime::devices:2] Probe platform devices...
+[  5.372801 ax_driver::block::cvsd:82] cvsd probe: node=cv-sd@4310000, src=375000000Hz min=400000Hz max=25000000Hz bus_width=Bit4 no_1v8=true no_mmc=true no_sdio=true cd_gpio=true
+[  5.390448 sdmmc_protocol::sdio::init:487] sdio: submit bus op ResetAll
+[  5.398605 sdmmc_protocol::sdio::init:487] sdio: submit bus op PowerOn
+[  5.416659 sdmmc_protocol::sdio::init:487] sdio: submit bus op SwitchVoltage(V330)
+[  5.425688 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetBusWidth(Bit1)
+[  5.434628 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetClock(Identification)
+[  5.465657 sdmmc_protocol::sdio::init:695] sdio: detected Sd ocr=0xc0ff8000
+[  5.475403 sdmmc_protocol::sdio::init:849] sdio: CSD capacity_blocks=Some(7864320)
+[  5.484718 sdmmc_protocol::sdio::init:863] sdio: switch SD bus width to 4-bit
+[  5.493867 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetBusWidth(Bit4)
+[  5.502697 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetClock(Default)
+[  5.511782 sdmmc_protocol::sdio::init:1442] sdio: SD speed selected HighSpeed
+[  5.520362 sdmmc_protocol::sdio::init:1463] sdio: init done kind=Sd sd_v2=true high_capacity=true rca=0x1 ocr=0xc0ff8000 host_bus_width=Bit4 ext_csd_bus_width=None ext_csd_timing=None
+[  5.538541 ax_driver::block::cvsd:110] cvsd card: kind=Sd high_capacity=true rca=1 ocr=0xc0ff8000 capacity_blocks=Some(7864320) cid=true ext_csd=false
+[  5.553818 ax_driver::block::cvsd:127] cvsd block device registered irq=None
+[  5.570157 ax_runtime::irq:120] registered cvsd/0 irq IrqId { domain: IrqDomainId(7), hwirq: HwIrq(36) }
+[  5.581167 ax_fs_ng::block::runtime::device:1374] rdif filesystem block device cvsd registered with IRQ-driven completion
+[  5.593777 ax_fs_ng::block::runtime::device:1376] registered rdif filesystem block device cvsd
+[  5.606202 ax_fs_ng::root:256]     partition 1 name=None fs=Some(Fat) lba 2048..124928
+[  5.616221 ax_fs_ng::root:256]     partition 2 name=None fs=Some(Ext4) lba 124928..329728
+[  5.625965 ax_fs_ng::root:272]   block device 0 (cvsd) has Mbr partition table with 2 partitions
+[  5.636286 ax_fs_ng::root:382]   matched root by device path on disk0 partition 2 (<unnamed>, fs=ext4, lba 124928..329728)
+[  5.648987 ax_fs_ng:75] Initialize filesystem subsystem...
+[  5.655963 ax_fs_ng:76]   selected root device: disk0 partition 2 (<unnamed>, fs=ext4, lba 124928..329728)
+[  5.679399 rsext4::ext4::mount:340] /lost+found exists (path resolution, repaired hint inode=11)
+[  5.694184 rsext4::ext4::mount:462] Ext4 filesystem mounted
+[  5.701139 rsext4::ext4::mount:463]   - block size: 4096 bytes
+[  5.708478 rsext4::ext4::mount:464]   - total blocks: 25600
+[  5.715556 rsext4::ext4::mount:465]   - free blocks: 9645
+[  5.722448 rsext4::ext4::mount:466]   - total inodes: 25600
+[  5.729625 rsext4::ext4::mount:467]   - free inodes: 25228
+[  5.736526 rsext4::ext4::sync:13] Syncing filesystem...
+[  5.769029 rsext4::ext4::mount:546] Ext4 filesystem mounted
+[  5.776120 ax_fs_ng:88]   filesystem type: "ext4"
+[  5.871653 ax_fs_ng::root:518]   mounting partition disk0 partition 1 (<unnamed>, fs=fat, lba 2048..124928) at /partition
+[  5.958925 ax_net:189] Initialize network subsystem...
+[  5.966163 ax_net:201]   No network device found!
+[  5.972199 ax_net:292] Device: lo
+[  5.977131 ax_runtime:330] Primary CPU 0 init OK.
+[  5.983316 0:2 ktracepoint:282] tracepoint_data_start: 0xffffffff80463dc8, tracepoint_data_end: 0xffffffff80463e28
+[  5.995210 0:2 ktracepoint:297] tracepoint_data_len: 6
+[  6.001810 0:2 ktracepoint:314] tracepoint registered: sched:sched_process_exit
+[  6.010690 0:2 ktracepoint:314] tracepoint registered: sched:sched_process_fork
+[  6.019557 0:2 ktracepoint:314] tracepoint registered: sched:sched_switch
+[  6.027894 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_clone
+[  6.036273 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_enter_openat
+[  6.045187 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_mkdirat
+[  6.058792 0:2 starry_kernel::pseudofs:84] Initialize pseudofs...
+[  6.066815 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS0 registered: path=/serial@04140000, alias=Some(0), paddr=0x4140000, mapped=0xffffffc004140000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(44) }, mode=interrupt
+[  6.089519 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS1 registered: path=/serial@04150000, alias=Some(1), paddr=0x4150000, mapped=0xffffffc004150000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(45) }, mode=interrupt
+[  6.112315 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS2 registered: path=/serial@04160000, alias=Some(2), paddr=0x4160000, mapped=0xffffffc004160000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(46) }, mode=interrupt
+[  6.135024 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS3 registered: path=/serial@04170000, alias=Some(3), paddr=0x4170000, mapped=0xffffffc004170000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(47) }, mode=interrupt
+[  6.157551 0:2 starry_kernel::pseudofs::dev::tty::serial:264] /dev/console bound to ttyS0
+[  6.168461 0:2 sg2002_tpu::tpu::device:181] TPU device initialized
+[  6.176084 0:2 starry_kernel::pseudofs::dev::tpu::device:235] [TPU] TDMA IRQ IrqId { domain: IrqDomainId(7), hwirq: HwIrq(76) } registered and enabled
+[  6.191433 0:2 starry_kernel::pseudofs::dev::tpu::device:315] [TPU] resource tdma=[0xc100000, +0x1000) tiu=[0xc101000, +0x1000) irq=Some(IrqId { domain: IrqDomainId(7), hwirq: HwIrq(76) }) irq_wait=true source=fdt
+[  6.214680 0:2 starry_kernel::pseudofs:78] Mounted devfs at /dev
+[  6.222069 0:2 starry_kernel::pseudofs::usbfs:51] usbfs: initializing manager
+[  6.230779 0:2 starry_kernel::pseudofs::usbfs::manager:1389] usbfs: discovered 0 USB host(s)
+[  6.240803 0:2 starry_kernel::pseudofs::usbfs:54] usbfs: no USB host found, skip mounting usbfs
+[  6.251185 0:15 starry_kernel::pseudofs::dev::tpu::device:261] [TPU] worker thread started
+[  6.261075 0:2 starry_kernel::pseudofs:78] Mounted tmpfs at /dev/shm
+[  6.271266 0:2 starry_kernel::pseudofs:78] Mounted tmpfs at /tmp
+[  6.278927 0:2 starry_kernel::dyn_debug:61] debug_init: initializing dynamic debug sites
+[  6.289995 0:2 starry_kernel::dyn_debug:64] debug_init: found 218 dynamic debug sites
+[  6.299322 0:2 starry_kernel::pseudofs::proc:73] Read kallsyms, size: 1322KB
+[  6.366926 0:2 starry_kernel::pseudofs:78] Mounted proc at /proc
+[  6.374589 0:2 starry_kernel::pseudofs:78] Mounted sysfs at /sys
+[  6.382387 0:2 starry_kernel::pseudofs:78] Mounted debug at /sys/kernel/debug
+[  6.391091 0:2 starry_kernel::task::timer:329] Initialize alarm...
+[  6.407641 0:18 starry_kernel::task::user:25] Enter user space: ip=0x10138, sp=0x3fffff630
+[  6.517254 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.517515 0:19 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3ffffee90
+[  6.535857 0:19 starry_kernel::task::ops:534] Task(19, "busybox") exit with code: 0
+[  6.536252 0:19 starry_kernel::task::signal:571] Send signal SIGCHLD to process 1
+[  6.537775 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.538493 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.563319 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.563692 0:20 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3ffffedd0
+[  6.655526 0:21 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff400
+[  6.659381 0:21 starry_kernel::task::ops:534] Task(21, "busybox") exit with code: 0
+[  6.659579 0:21 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.661142 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.661319 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.754538 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.754875 0:22 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff500
+[  6.966679 0:22 starry_kernel::task::ops:534] Task(22, "busybox") exit with code: 0
+[  6.967077 0:22 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.968379 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.968878 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.972832 0:23 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff560
+[  6.986694 0:23 starry_kernel::task::ops:534] Task(23, "busybox") exit with code: 0
+[  6.987170 0:23 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.988508 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.988687 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.994091 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.994323 0:24 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff390
+[  7.104697 0:24 starry_kernel::task::ops:534] Task(24, "camera-export") exit with code: 0
+[  7.105055 0:24 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  7.106231 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.106489 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  7.110502 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.110740 0:25 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff780
+[  7.119994 0:25 starry_kernel::task::ops:534] Task(25, "camera-export") exit with code: 0
+[  7.120304 0:25 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  7.121462 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.122164 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  7.125300 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.125531 0:26 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff3f0
+[  7.538268 0:26 starry_kernel::task::ops:534] Task(26, "camera-export") exit with code: 0
+[  7.538643 0:26 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  7.539828 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.540092 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  7.544066 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.544301 0:27 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff780
+[  7.551218 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  7.551428 0:28 starry_kernel::task::user:25] Enter user space: ip=0x66e4, sp=0x3fffffb40
+[  7.801460 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  8.051698 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  8.301928 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  8.552155 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  8.802383 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  9.052611 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  9.302838 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  9.553092 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[  9.704628 0:28 sg200x_bsp::usb::host::topology:542] [USB] topology: recursive hub scan (QEMU may insert virtual usb-hub on single root port)
+[  9.824603 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 10.091799 0:28 sg200x_bsp::usb::topology:323] [USB] root dev@0 VID=b349 PID=b182 dev_class=ef
+[ 10.124604 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 10.408867 0:28 sg200x_bsp::usb::topology:474] [USB]   -> function addr=1 ep0_mps=64 first_ifc_class=0e
+[ 10.408900 0:28 sg200x_bsp::usb::topology:512] [USB]   -> Video class device (UVC candidate) addr=1
+[ 10.408921 0:28 sg200x_bsp::usb::host::topology:546] [USB] topology: scan finished.
+[ 10.408941 0:28 sg200x_bsp::usb::class::uvc_session:80] UVC-session: open addr=1 VID=b349 PID=b182 ep0_mps=64
+[ 10.424615 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 10.511047 0:28 sg200x_bsp::usb::class::uvc:350] UVC: VS-fmt if=1 alt=0 ix=1 subtype=0x06 (MJPEG)
+[ 10.511082 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=1 1920x1080 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.511111 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=2 1280x960 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.511135 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=3 320x240 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.511160 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=4 1280x720 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.511184 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=5 640x360 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.511208 0:28 sg200x_bsp::usb::class::uvc:350] UVC: VS-fmt if=1 alt=0 ix=2 subtype=0x04 (Uncompressed)
+[ 10.511229 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=1 1920x1080 iv_dflt=2000000 (0.50 fps) iv_min=2000000 (0.50 fps) ival_type=1
+[ 10.511252 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=2 1280x960 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=5
+[ 10.511276 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=3 320x240 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=5
+[ 10.511299 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=4 1280x720 iv_dflt=1000000 (1.00 fps) iv_min=1000000 (1.00 fps) ival_type=1
+[ 10.511322 0:28 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=5 640x360 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.511346 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=1 ep=1 kind=Isoch mps=192 mult=1 total=192/uframe mps_raw=0x00c0
+[ 10.511367 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=2 ep=1 kind=Isoch mps=384 mult=1 total=384/uframe mps_raw=0x0180
+[ 10.511388 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=3 ep=1 kind=Isoch mps=512 mult=1 total=512/uframe mps_raw=0x0200
+[ 10.511409 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=4 ep=1 kind=Isoch mps=640 mult=1 total=640/uframe mps_raw=0x0280
+[ 10.511430 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=5 ep=1 kind=Isoch mps=800 mult=1 total=800/uframe mps_raw=0x0320
+[ 10.511451 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=6 ep=1 kind=Isoch mps=944 mult=1 total=944/uframe mps_raw=0x03b0
+[ 10.511471 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=7 ep=1 kind=Isoch mps=640 mult=2 total=1280/uframe mps_raw=0x0a80
+[ 10.511492 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=8 ep=1 kind=Isoch mps=800 mult=2 total=1600/uframe mps_raw=0x0b20
+[ 10.511513 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=9 ep=1 kind=Isoch mps=992 mult=2 total=1984/uframe mps_raw=0x0be0
+[ 10.511534 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=10 ep=1 kind=Isoch mps=960 mult=3 total=2880/uframe mps_raw=0x13c0
+[ 10.511555 0:28 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=11 ep=1 kind=Isoch mps=1020 mult=3 total=3060/uframe mps_raw=0x13fc
+[ 10.511576 0:28 sg200x_bsp::usb::class::uvc:514] UVC: SEL if=1 alt=6 ep=1 Isoch mps_raw=0x03b0 fmt_ix=1 frame_ix=5 640x360 iv=333333 mjpeg=true
+[ 10.511603 0:28 sg200x_bsp::usb::class::uvc:871] UVC: VC if=0 CT=Some(1) (bm=0x0002002a) PU=Some(2) (bm=0x0000157f)
+[ 10.514417 0:28 sg200x_bsp::usb::class::uvc:824] UVC: PU.Brightness 0 -> 96 (override, set 失败)
+[ 10.516766 0:28 sg200x_bsp::usb::class::uvc:830] UVC: PU.Contrast GET_CUR 失败
+[ 10.541084 0:28 sg200x_bsp::usb::class::uvc:919] UVC: PU.WB = Auto (cur 4600K)
+[ 10.545596 0:28 sg200x_bsp::usb::class::uvc:951] UVC: CT.AeMode = 0x08
+[ 10.547201 0:28 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.SET bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=0 compW=0 delay=0 dwMaxVideoFrameSize=307200 dwMaxPayloadTransferSize=944
+[ 10.584843 0:28 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.MAX bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=61 compW=0 delay=0 dwMaxVideoFrameSize=460800 dwMaxPayloadTransferSize=3060
+[ 10.591553 0:28 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.CUR bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=0 compW=0 delay=0 dwMaxVideoFrameSize=460800 dwMaxPayloadTransferSize=3060
+[ 10.591586 0:28 sg200x_bsp::usb::class::uvc:1069] UVC: clamping COMMIT dwMaxPayloadTransferSize 3060 -> 944 to match alt bandwidth
+[ 10.597535 0:28 sg200x_bsp::usb::class::uvc:1088] UVC: streaming armed if=1 alt=6 negotiated_payload=944 frame_size=460800
+[ 10.597564 0:28 sg200x_bsp::usb::class::uvc_session:101] UVC-session: stream armed 640x360 payload=944 frame_size=460800
+[ 10.724615 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 10.949917 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:221] cvi-camera: UVC session ready addr=1 640x360 fmt=MJPG iv=333333 alt=6
+[ 11.024616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 11.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 11.624618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 11.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 12.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 12.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 12.824616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 13.124616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 13.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 13.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 14.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 14.324616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 14.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 14.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 15.224615 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 15.524616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 15.824616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 16.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 16.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 16.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 17.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 17.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 17.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 17.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 18.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 18.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 18.824616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 19.124597 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 19.424582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 19.724583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 20.024582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 20.324583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 20.624582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 20.924582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 21.030435 0:28 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 21.030467 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 21.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 21.524618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 21.601985 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 1, 0, 0, 245, 7, 3, 0, 0, 0, 0, 0], [254, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 1, 0, 1, 250, 3, 0, 0, 0, 0, 1]]
+[ 21.824617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 22.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 22.424636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 22.724636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 23.024636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 23.324635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 23.624636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 23.924636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 24.224635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 24.524635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 24.824636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 25.124637 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 25.424635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 25.724634 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 26.024634 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 26.324633 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 26.624636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 26.924636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 27.224636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 27.524635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 27.824635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 28.124616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 28.424616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 28.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 29.024618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 29.324625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 29.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 29.924637 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 30.224618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 30.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 30.692586 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=0 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 177, 79, 0, 0, 0, 0, 0, 0], [256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0]]
+[ 30.824617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 31.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 31.424625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 31.724626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 32.024616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 32.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 32.624581 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 32.924582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 33.224582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 33.524582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 33.824582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 34.124581 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 34.315182 0:28 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 34.315215 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 34.424626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 34.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 35.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 35.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 35.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 35.924625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 36.224618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 36.524625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 36.824618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 37.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 37.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 37.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 38.024625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 38.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 38.624626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 38.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 39.224616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 39.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 39.824617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 40.124624 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 40.424616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 40.724626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 41.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 41.324618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 41.624618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 41.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 42.224625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 42.524616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 42.824626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 42.981823 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 5, 251, 0, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 254, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 1, 254, 0, 0, 0, 0, 0, 1]]
+[ 43.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 43.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 43.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 44.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 44.324625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 44.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 44.924626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 45.224616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 45.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 45.824618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 46.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 46.424625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 46.724618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 47.024626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 47.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 47.624616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 47.924618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 48.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 48.524618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 48.824617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 49.124618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 49.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 49.724618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 50.024618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 50.324629 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 50.624619 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 50.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 51.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 51.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 51.824626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 52.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 52.424630 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 52.724618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 53.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 53.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 53.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 53.924597 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 54.224583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 54.524584 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 54.824583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 55.124583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 55.424582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 55.724583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 55.793171 0:28 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 55.793203 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 56.019370 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 1, 219, 36, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 252, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 1, 218, 36, 0, 0, 0, 0, 1]]
+[ 56.024625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 56.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 56.624636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 56.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 57.224598 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 57.524582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 57.824583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 58.124583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 58.424582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 58.724583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 59.024582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 59.104766 0:28 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 59.104797 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 59.324616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 59.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 59.924618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 60.224625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 60.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 60.824634 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 61.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 61.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 61.724616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 62.024617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 62.324626 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 62.624617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 62.924636 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 63.224617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 63.524617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 63.824618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 64.124617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 64.424601 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 64.724582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 65.024581 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 65.324582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 65.624581 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 65.924583 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 66.224582 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 66.374026 0:28 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 66.374058 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 66.524625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 66.824617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 67.124635 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 67.424617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 67.724617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 68.024618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 68.324617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 68.624625 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 68.924617 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 69.224637 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 69.524616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 69.824616 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 70.124618 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 70.315842 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=2 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 2, 254, 0, 0, 0, 0, 0, 0], [254, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [0, 0, 252, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 2, 252, 0, 0, 0, 0, 0, 2]]
+[ 70.328652 0:28 starry_kernel::task::ops:534] Task(28, "capture-bench") exit with code: 0
+[ 70.328944 0:28 starry_kernel::task::signal:571] Send signal SIGCHLD to process 27
+[ 70.374873 0:27 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: 28, options: WaitPidOptions(WNOHANG)
+[ 70.375071 0:27 starry_kernel::task::ops:534] Task(27, "camera-export") exit with code: 0
+[ 70.375346 0:27 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[ 70.376473 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[ 70.377187 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[ 70.382508 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[ 70.382751 0:29 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff780

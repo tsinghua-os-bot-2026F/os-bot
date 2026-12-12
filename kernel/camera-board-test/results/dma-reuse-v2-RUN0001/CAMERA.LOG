@@ -1,0 +1,57 @@
+[  9.720597 0:29 sg200x_bsp::usb::host::topology:542] [USB] topology: recursive hub scan (QEMU may insert virtual usb-hub on single root port)
+[ 10.107792 0:29 sg200x_bsp::usb::topology:323] [USB] root dev@0 VID=b349 PID=b182 dev_class=ef
+[ 10.424767 0:29 sg200x_bsp::usb::topology:474] [USB]   -> function addr=1 ep0_mps=64 first_ifc_class=0e
+[ 10.424800 0:29 sg200x_bsp::usb::topology:512] [USB]   -> Video class device (UVC candidate) addr=1
+[ 10.424821 0:29 sg200x_bsp::usb::host::topology:546] [USB] topology: scan finished.
+[ 10.424842 0:29 sg200x_bsp::usb::class::uvc_session:80] UVC-session: open addr=1 VID=b349 PID=b182 ep0_mps=64
+[ 10.526946 0:29 sg200x_bsp::usb::class::uvc:350] UVC: VS-fmt if=1 alt=0 ix=1 subtype=0x06 (MJPEG)
+[ 10.526982 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=1 1920x1080 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.527009 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=2 1280x960 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.527033 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=3 320x240 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.527058 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=4 1280x720 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.527081 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=1 frame_ix=5 640x360 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=7
+[ 10.527106 0:29 sg200x_bsp::usb::class::uvc:350] UVC: VS-fmt if=1 alt=0 ix=2 subtype=0x04 (Uncompressed)
+[ 10.527126 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=1 1920x1080 iv_dflt=2000000 (0.50 fps) iv_min=2000000 (0.50 fps) ival_type=1
+[ 10.527150 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=2 1280x960 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=5
+[ 10.527173 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=3 320x240 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=5
+[ 10.527196 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=4 1280x720 iv_dflt=1000000 (1.00 fps) iv_min=1000000 (1.00 fps) ival_type=1
+[ 10.527219 0:29 sg200x_bsp::usb::class::uvc:376] UVC: VS-frame fmt_ix=2 frame_ix=5 640x360 iv_dflt=333333 (3.00 fps) iv_min=333333 (3.00 fps) ival_type=1
+[ 10.527243 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=1 ep=1 kind=Isoch mps=192 mult=1 total=192/uframe mps_raw=0x00c0
+[ 10.527265 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=2 ep=1 kind=Isoch mps=384 mult=1 total=384/uframe mps_raw=0x0180
+[ 10.527286 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=3 ep=1 kind=Isoch mps=512 mult=1 total=512/uframe mps_raw=0x0200
+[ 10.527307 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=4 ep=1 kind=Isoch mps=640 mult=1 total=640/uframe mps_raw=0x0280
+[ 10.527328 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=5 ep=1 kind=Isoch mps=800 mult=1 total=800/uframe mps_raw=0x0320
+[ 10.527349 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=6 ep=1 kind=Isoch mps=944 mult=1 total=944/uframe mps_raw=0x03b0
+[ 10.527369 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=7 ep=1 kind=Isoch mps=640 mult=2 total=1280/uframe mps_raw=0x0a80
+[ 10.527390 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=8 ep=1 kind=Isoch mps=800 mult=2 total=1600/uframe mps_raw=0x0b20
+[ 10.527411 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=9 ep=1 kind=Isoch mps=992 mult=2 total=1984/uframe mps_raw=0x0be0
+[ 10.527431 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=10 ep=1 kind=Isoch mps=960 mult=3 total=2880/uframe mps_raw=0x13c0
+[ 10.527452 0:29 sg200x_bsp::usb::class::uvc:457] UVC: VS-cand if=1 alt=11 ep=1 kind=Isoch mps=1020 mult=3 total=3060/uframe mps_raw=0x13fc
+[ 10.527473 0:29 sg200x_bsp::usb::class::uvc:514] UVC: SEL if=1 alt=6 ep=1 Isoch mps_raw=0x03b0 fmt_ix=1 frame_ix=5 640x360 iv=333333 mjpeg=true
+[ 10.527500 0:29 sg200x_bsp::usb::class::uvc:871] UVC: VC if=0 CT=Some(1) (bm=0x0002002a) PU=Some(2) (bm=0x0000157f)
+[ 10.530299 0:29 sg200x_bsp::usb::class::uvc:824] UVC: PU.Brightness 0 -> 96 (override, set 失败)
+[ 10.532647 0:29 sg200x_bsp::usb::class::uvc:830] UVC: PU.Contrast GET_CUR 失败
+[ 10.556966 0:29 sg200x_bsp::usb::class::uvc:919] UVC: PU.WB = Auto (cur 4600K)
+[ 10.561479 0:29 sg200x_bsp::usb::class::uvc:951] UVC: CT.AeMode = 0x08
+[ 10.563083 0:29 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.SET bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=0 compW=0 delay=0 dwMaxVideoFrameSize=307200 dwMaxPayloadTransferSize=944
+[ 10.600733 0:29 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.MAX bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=61 compW=0 delay=0 dwMaxVideoFrameSize=460800 dwMaxPayloadTransferSize=3060
+[ 10.607443 0:29 sg200x_bsp::usb::class::uvc:1013] UVC: PROBE.CUR bmHint=0x0001 fmt=1 frame=5 iv=333333 keyFrm=0 pFrm=0 compQ=0 compW=0 delay=0 dwMaxVideoFrameSize=460800 dwMaxPayloadTransferSize=3060
+[ 10.607477 0:29 sg200x_bsp::usb::class::uvc:1069] UVC: clamping COMMIT dwMaxPayloadTransferSize 3060 -> 944 to match alt bandwidth
+[ 10.613421 0:29 sg200x_bsp::usb::class::uvc:1088] UVC: streaming armed if=1 alt=6 negotiated_payload=944 frame_size=460800
+[ 10.613449 0:29 sg200x_bsp::usb::class::uvc_session:101] UVC-session: stream armed 640x360 payload=944 frame_size=460800
+[ 10.965773 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:221] cvi-camera: UVC session ready addr=1 640x360 fmt=MJPG iv=333333 alt=6
+[ 26.425983 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=0 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 254, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0, 0, 0, 0, 0]]
+[ 36.090150 0:29 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 36.090182 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 43.877366 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 250, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 1]]
+[ 48.831171 0:29 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 48.831203 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 60.787530 0:29 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 60.787562 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 63.321460 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=2 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0], [254, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 254, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2], [0, 0, 253, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 254, 0, 0, 0, 0, 2]]
+[ 80.654543 0:29 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 80.654575 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 80.772811 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 250, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 1]]
+[ 89.229324 0:29 sg200x_bsp::jpu::decoder:469] [JPU] Timeout! status=0x4, polls=500000
+[ 89.229356 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera:331] cvi-camera: JPU decode failed: JPU decode timeout; reset JPU
+[ 98.224248 0:29 starry_kernel::pseudofs::dev::cvi_usb_camera::profile:79] cvi-camera profile: requests=256 failed=1 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0], [255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], [0, 0, 252, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 1]]

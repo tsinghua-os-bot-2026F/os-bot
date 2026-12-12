@@ -1,0 +1,9 @@
+test_duplicate_attempt_never_published (__main__.CompareTests.test_duplicate_attempt_never_published) ... ok
+test_idempotence_and_distinct_runs_after_reflash (__main__.CompareTests.test_idempotence_and_distinct_runs_after_reflash) ... ok
+test_recovered_timeout_belongs_to_a_success (__main__.CompareTests.test_recovered_timeout_belongs_to_a_success) ... ok
+test_rejects_unmatched_logs (__main__.CompareTests.test_rejects_unmatched_logs) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.293s
+
+OK

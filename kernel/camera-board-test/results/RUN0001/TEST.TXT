@@ -1,0 +1,2 @@
+camera=/dev/cvi-usb-camera0 size=640x360 expected_i422=460800 warmup=256 attempts=1024
+success=1020/1024 warmup_errors=1/256

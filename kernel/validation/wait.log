@@ -1,0 +1,12 @@
+running 7 tests
+test compare_stuck_empty ... [JPU] Timeout! status=0x4, polls=500000
+virtual clock: legacy=2000000 us, v3=16000 us
+ok
+test wait::tests::done_at_deadline_wins ... ok
+test wait::tests::error_is_not_a_completed_frame ... ok
+test wait::tests::no_progress_has_a_separate_deadline ... ok
+test wait::tests::one_nonempty_poll_restarts_the_grace_period ... ok
+test wait::tests::stopped_clock_does_not_hang ... ok
+test wait::tests::stuck_empty_is_bounded ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s

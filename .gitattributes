@@ -9,3 +9,7 @@
 *.bin binary
 *.uimg binary
 *.zip binary
+kernel/**/*.c text eol=lf
+kernel/patches/*.patch text eol=lf whitespace=-blank-at-eol
+kernel/camera-board-test/results/** -text
+kernel/validation/* text eol=lf

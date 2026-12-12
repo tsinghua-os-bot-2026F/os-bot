@@ -1,0 +1,224 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -25,6 +25,9 @@
+ # 关闭后 `utils::cache` 全部退化为标准 RISC-V fence —— 仅保证内存序，不做 line 级 clean/invalidate；
+ # 非 T-Head C906 RISC-V 核（或其它 ISA）务必关掉本 feature，否则会执行未定义的自定义编码。
+ c906 = []
++jpu-frame-buffer-reuse = []
++jpu-bounded-wait = []
++uvc-eoi-on-boundary = []
+ # 启用 SG2002 板载 cvitek-eth (DWMAC + 内部 EPHY) **纯硬件**驱动。
+ # BSP 只暴露中性的 transmit/receive 接口，**不**直接 impl `axdriver_*` trait；
+ # 与 ArceOS 的 `axdriver_net::NetDriverOps` 适配请放到上层 crate
+diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
+--- a/src/jpu/decoder.rs
++++ b/src/jpu/decoder.rs
+@@ -53,6 +53,8 @@
+     stream_buf: PhysBuffer,
+     frame_buf: PhysBuffer,
+     initialized: bool,
++    #[cfg(feature = "jpu-bounded-wait")]
++    reset_pending: bool,
+ }
+ 
+ impl JpuDecoder {
+@@ -88,6 +90,8 @@
+             stream_buf: PhysBuffer { addr: 0, size: 0 },
+             frame_buf: PhysBuffer { addr: 0, size: 0 },
+             initialized: false,
++            #[cfg(feature = "jpu-bounded-wait")]
++            reset_pending: false,
+         };
+ 
+         decoder.init()?;
+@@ -104,11 +108,87 @@
+     }
+ 
+     pub fn decode(&mut self, jpeg_data: &[u8]) -> Result<DecodeResult, &'static str> {
++        self.decode_inner(jpeg_data, poll_decode_done)
++    }
++
++    /// Decode one complete JPEG. The caller provides a monotonic clock and decides
++    /// whether to capture another frame if the decoder ran out of input.
++    #[cfg(feature = "jpu-bounded-wait")]
++    pub fn decode_timed(
++        &mut self,
++        jpeg_data: &[u8],
++        now: impl FnMut() -> core::time::Duration,
++    ) -> Result<DecodeResult, super::DecodeError> {
++        use super::{DecodeError, wait};
++
++        if self.reset_pending {
++            let r = jpu_regs_at(self.mmio.jpu_base);
++            if r.pic_start.is_set(MJPEG_PIC_START::START_INIT) {
++                return Err(DecodeError::ResetPending);
++            }
++            self.reset_pending = false;
++        }
++        if jpeg_data.len() > self.stream_buf.size {
++            return Err(DecodeError::Setup("JPEG exceeds stream buffer"));
++        }
++        let result = self.decode_inner(jpeg_data, |base| {
++            let r = jpu_regs_at(base);
++            let status = wait::poll(
++                || {
++                    let s = r.pic_status.extract();
++                    wait::Status {
++                        raw: s.get(),
++                        done: s.is_set(MJPEG_PIC_STATUS::DONE),
++                        error: s.is_set(MJPEG_PIC_STATUS::ERROR),
++                        empty: s.is_set(MJPEG_PIC_STATUS::BIT_BUF_EMPTY),
++                    }
++                },
++                now,
++                || {
++                    for _ in 0..1000 {
++                        core::hint::spin_loop();
++                    }
++                },
++            )?;
++            clear_pic_status_at(base, status);
++            Ok(())
++        });
++        if matches!(
++            result,
++            Err(DecodeError::Timeout { .. } | DecodeError::Hardware(_))
++        ) {
++            self.reset_pending = !super::regs::try_sw_reset_at(self.mmio.jpu_base);
++        }
++        result
++    }
++
++    /// DMA is still owned by the device until it acknowledges the reset.
++    #[cfg(feature = "jpu-bounded-wait")]
++    pub fn reset_pending(&self) -> bool {
++        self.reset_pending
++    }
++
++    fn decode_inner<E: From<&'static str>>(
++        &mut self,
++        jpeg_data: &[u8],
++        wait: impl FnOnce(usize) -> Result<(), E>,
++    ) -> Result<DecodeResult, E> {
+         if !self.initialized {
+-            return Err("JPU not initialized");
++            return Err("JPU not initialized".into());
++        }
++        #[cfg(feature = "jpu-bounded-wait")]
++        if self.reset_pending {
++            return Err("JPU reset pending".into());
+         }
+ 
+         let header_info = parse_jpeg_header(jpeg_data)?;
++        // gram_setup preloads two full pages starting at the entropy data.
++        #[cfg(feature = "jpu-bounded-wait")]
++        if header_info.ecs_offset >= jpeg_data.len()
++            || header_info.ecs_offset / 256 + 2 > self.stream_buf.size / 256
++        {
++            return Err("JPEG scan outside stream buffer".into());
++        }
+ 
+         let copy_len = jpeg_data.len().min(self.stream_buf.size);
+         copy_to_phys(self.stream_buf, &jpeg_data[..copy_len]);
+@@ -116,11 +196,14 @@
+ 
+         let (frame_size, layout) = frame_layout(&header_info)?;
+ 
+-        if !self.frame_buf.is_empty() {
++        if !cfg!(feature = "jpu-frame-buffer-reuse")
++            || self.frame_buf.is_empty()
++            || self.frame_buf.size < frame_size
++        {
+             jpu_free(self.frame_buf);
+             self.frame_buf = PhysBuffer { addr: 0, size: 0 };
+-        }
+-        self.frame_buf = jpu_alloc(frame_size).ok_or("Failed to alloc frame buf")?;
++            self.frame_buf = jpu_alloc(frame_size).ok_or("Failed to alloc frame buf")?;
++        }
+         dcache_invalidate_range(self.frame_buf.addr, frame_size);
+ 
+         configure_stream_regs(
+@@ -141,7 +224,7 @@
+         let frame_dma = (self.dma_to_phys)(self.frame_buf.addr);
+         start_decode(self.mmio.jpu_base, frame_dma, &header_info, layout)?;
+ 
+-        poll_decode_done(self.mmio.jpu_base)?;
++        wait(self.mmio.jpu_base)?;
+ 
+         dcache_invalidate_range(self.frame_buf.addr, frame_size);
+ 
+@@ -156,6 +239,11 @@
+ 
+ impl Drop for JpuDecoder {
+     fn drop(&mut self) {
++        #[cfg(feature = "jpu-bounded-wait")]
++        if self.reset_pending {
++            // Quarantine the allocation if a caller drops an unacknowledged decoder.
++            return;
++        }
+         if !self.stream_buf.is_empty() {
+             jpu_free(self.stream_buf);
+         }
+diff --git a/src/jpu/mod.rs b/src/jpu/mod.rs
+--- a/src/jpu/mod.rs
++++ b/src/jpu/mod.rs
+@@ -7,5 +7,9 @@
+ mod header;
+ mod mem;
+ pub mod regs;
++#[cfg(feature = "jpu-bounded-wait")]
++mod wait;
+ 
+ pub use decoder::{DecodeResult, JpuDecoder, JpuDmaToPhysFn, JpuMmio};
++#[cfg(feature = "jpu-bounded-wait")]
++pub use wait::DecodeError;
+diff --git a/src/jpu/regs.rs b/src/jpu/regs.rs
+--- a/src/jpu/regs.rs
++++ b/src/jpu/regs.rs
+@@ -49,6 +49,8 @@
+     pub MJPEG_PIC_STATUS [
+         DONE OFFSET(0) NUMBITS(1) [],
+         ERROR OFFSET(1) NUMBITS(1) [],
++        // Decode interrupt 2 in Sophgo jpuapi.h. The encoder uses this bit for FULL.
++        BIT_BUF_EMPTY OFFSET(2) NUMBITS(1) [],
+     ],
+ 
+     pub MJPEG_PIC_CTRL [
+@@ -211,14 +213,20 @@
+ }
+ 
+ pub fn wait_sw_reset_done_at(jpu_base: usize) {
++    let _ = try_sw_reset_at(jpu_base);
++}
++
++/// Do not recycle in-flight DMA buffers until START_INIT has cleared.
++pub(super) fn try_sw_reset_at(jpu_base: usize) -> bool {
+     let regs = jpu_regs_at(jpu_base);
+     regs.pic_start.write(MJPEG_PIC_START::START_INIT::SET);
+     for _ in 0..100_000 {
+         if !regs.pic_start.is_set(MJPEG_PIC_START::START_INIT) {
+-            return;
++            return true;
+         }
+         core::hint::spin_loop();
+     }
++    false
+ }
+ 
+ pub fn wait_sw_reset_done() {
+diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
+--- a/src/usb/class/uvc.rs
++++ b/src/usb/class/uvc.rs
+@@ -1278,6 +1278,11 @@
+         *p.jpeg_len += payload.len();
+         *saw_data = true;
+     }
++    // A continuation packet cannot finish a frame. Keep the FID-change check
++    // above and defer the DMA tail read on same-FID packets until EOF.
++    if cfg!(feature = "uvc-eoi-on-boundary") && !p.eof {
++        return Ok(false);
++    }
+     // EOF 时同样校验 EOI(`ff d9`)：0c45:64ab 的 metadata 帧带合法 EOF 标记但 jpeg 仅
+     // 有 SOI，没有 EOI（典型 1008 字节）。仅看 EOF flag 会让这种残帧被上抛。
+     let has_eoi_now = *p.jpeg_len >= 2

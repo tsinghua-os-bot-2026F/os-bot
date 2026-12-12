@@ -12,3 +12,8 @@ akars/toolchains/xuantie-*/
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Local handoff files (patch, Git bundle, optional board binaries)
+/delivery/
+__pycache__/
+*.py[cod]

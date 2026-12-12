@@ -1,0 +1,4 @@
+variant=profile-baseline
+attempts=1024
+warmup=256
+timeout_seconds=180

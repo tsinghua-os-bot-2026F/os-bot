@@ -1,0 +1,48 @@
+running 13 tests
+test no_retry_if_reset_not_confirmed ... [JPU] Timeout! status=0x4, polls=4000 elapsed_us=16000 jpeg_len=4096 mod_256=0 request=1 pass=1 empty=true reset_pending=true
+ok
+test other_failures_do_not_retry ... [JPU] Timeout! status=0x0, polls=4000 elapsed_us=16000 jpeg_len=4096 mod_256=0 request=1 pass=1 empty=false reset_pending=false
+cvi-camera: JPU decode failed request=1 pass=1 error=Hardware(2) reset_pending=false
+cvi-camera: JPU decode failed request=1 pass=1 error=Setup("bad header") reset_pending=false
+ok
+test profile::tests::recovery_preserves_the_first_attempt_time ... ok
+test profile::tests::report_counts_failed_requests_and_only_the_stages_reached ... ok
+test returns_only_the_fresh_frame_and_counts_one_request ... [JPU] Timeout! status=0x4, polls=4000 elapsed_us=16000 jpeg_len=4096 mod_256=0 request=1 pass=1 empty=true reset_pending=false
+cvi-camera jpu-v3: jpeg=2 aligned_256=1 retries=1 recovered=1
+cvi-camera profile: requests=256 failed=0 upper_us=[100, 250, 500, 1000, 2000, 4000, 8000, 16000, 33000, 50000, 66000, 100000, 250000, 500000, 1000000] stages=[Lock, Uvc, JpuInit, JpuDecode, CopyOut, Total] counts=[[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]]
+ok
+test second_starvation_returns_io ... [JPU] Timeout! status=0x4, polls=4000 elapsed_us=16000 jpeg_len=4096 mod_256=0 request=1 pass=1 empty=true reset_pending=false
+[JPU] Timeout! status=0x4, polls=4000 elapsed_us=16000 jpeg_len=4123 mod_256=27 request=1 pass=2 empty=true reset_pending=false
+ok
+test unplug_during_retry_propagates_failure ... [JPU] Timeout! status=0x4, polls=4000 elapsed_us=16000 jpeg_len=4096 mod_256=0 request=1 pass=1 empty=true reset_pending=false
+ok
+test wait::tests::done_at_deadline_wins ... ok
+test wait::tests::error_is_not_a_completed_frame ... ok
+test wait::tests::no_progress_has_a_separate_deadline ... ok
+test wait::tests::one_nonempty_poll_restarts_the_grace_period ... ok
+test wait::tests::stopped_clock_does_not_hang ... ok
+test wait::tests::stuck_empty_is_bounded ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+test continuation_skips_tail_read_and_eof_checks_split_marker ... ok
+test decoder_reuses_capacity_or_reallocates_for_growth ... ok
+test fid_flip_can_finish_a_frame_without_eof_and_eof_can_reject_a_partial_frame ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+
+running 3 tests
+test continuation_skips_tail_read_and_eof_checks_split_marker ... ok
+test decoder_reuses_capacity_or_reallocates_for_growth ... ok
+test fid_flip_can_finish_a_frame_without_eof_and_eof_can_reject_a_partial_frame ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+camera=/dev/null size=4x4 expected_i422=32 warmup=0 attempts=10
+success=4/10 warmup_errors=0/0
+.build-tools/capture-bench-mock.csv  success=4/10  longest_failure_burst=3  errno={5: 4, 90: 2}
+  all     p50=0.000  p95=0.000  p99=0.000  p100=0.000  ms
+  success p50=0.000  p95=0.000  p99=0.000  p100=0.000  ms

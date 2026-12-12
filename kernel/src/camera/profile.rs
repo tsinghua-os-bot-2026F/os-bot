@@ -1,0 +1,163 @@
+use core::time::Duration;
+
+use ax_runtime::hal::time::monotonic_time;
+
+const REPORT_INTERVAL: u16 = 256;
+const UPPER_US: [u64; 15] = [
+    100, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 33_000, 50_000, 66_000, 100_000, 250_000,
+    500_000, 1_000_000,
+];
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Stage {
+    Lock,
+    Uvc,
+    JpuInit,
+    JpuDecode,
+    CopyOut,
+    Total,
+}
+
+const STAGES: [Stage; 6] = [
+    Stage::Lock,
+    Stage::Uvc,
+    Stage::JpuInit,
+    Stage::JpuDecode,
+    Stage::CopyOut,
+    Stage::Total,
+];
+
+pub(super) struct FrameSample {
+    start: Duration,
+    last: Duration,
+    elapsed: [Option<Duration>; STAGES.len()],
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    pub(super) retried: bool,
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    jpeg_counts: [u16; 2],
+}
+
+impl FrameSample {
+    pub(super) fn new() -> Self {
+        let now = monotonic_time();
+        Self {
+            start: now,
+            last: now,
+            elapsed: [None; STAGES.len()],
+            #[cfg(feature = "sg2002-camera-jpu-v3")]
+            retried: false,
+            #[cfg(feature = "sg2002-camera-jpu-v3")]
+            jpeg_counts: [0; 2],
+        }
+    }
+
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    pub(super) fn observe_jpeg(&mut self, len: usize) {
+        self.jpeg_counts[0] += 1;
+        self.jpeg_counts[1] += u16::from(len.is_multiple_of(256));
+    }
+
+    pub(super) fn finish(&mut self, stage: Stage) {
+        let now = monotonic_time();
+        let start = match stage {
+            Stage::Total => self.start,
+            _ => self.last,
+        };
+        // One ioctl can contain two capture/decode passes. Count both in the same sample.
+        let slot = &mut self.elapsed[stage as usize];
+        *slot = Some(
+            slot.unwrap_or_default()
+                .saturating_add(now.saturating_sub(start)),
+        );
+        self.last = now;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FrameProfile {
+    requests: u16,
+    failed: u16,
+    counts: [[u16; UPPER_US.len() + 1]; STAGES.len()],
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    jpeg_counts: [u16; 2],
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    retries: u16,
+    #[cfg(feature = "sg2002-camera-jpu-v3")]
+    recovered: u16,
+}
+
+impl FrameProfile {
+    pub(super) fn record(&mut self, sample: FrameSample, success: bool) -> Option<Self> {
+        self.requests += 1;
+        self.failed += u16::from(!success);
+        #[cfg(feature = "sg2002-camera-jpu-v3")]
+        {
+            self.jpeg_counts[0] += sample.jpeg_counts[0];
+            self.jpeg_counts[1] += sample.jpeg_counts[1];
+            self.retries += u16::from(sample.retried);
+            self.recovered += u16::from(sample.retried && success);
+        }
+        for (counts, elapsed) in self.counts.iter_mut().zip(sample.elapsed) {
+            if let Some(elapsed) = elapsed {
+                let bucket =
+                    UPPER_US.partition_point(|&upper| Duration::from_micros(upper) < elapsed);
+                counts[bucket] += 1;
+            }
+        }
+        (self.requests == REPORT_INTERVAL).then(|| core::mem::take(self))
+    }
+
+    pub(super) fn log(self) {
+        #[cfg(feature = "sg2002-camera-jpu-v3")]
+        info!(
+            "cvi-camera jpu-v3: jpeg={} aligned_256={} retries={} recovered={}",
+            self.jpeg_counts[0], self.jpeg_counts[1], self.retries, self.recovered,
+        );
+        info!(
+            "cvi-camera profile: requests={} failed={} upper_us={UPPER_US:?} stages={STAGES:?} \
+             counts={:?}",
+            self.requests, self.failed, self.counts,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_preserves_the_first_attempt_time() {
+        let mut sample = FrameSample::new();
+        sample.elapsed[Stage::Uvc as usize] = Some(Duration::from_millis(58));
+        sample.finish(Stage::Uvc);
+        assert!(sample.elapsed[Stage::Uvc as usize].unwrap() >= Duration::from_millis(58));
+    }
+
+    #[test]
+    fn report_counts_failed_requests_and_only_the_stages_reached() {
+        let mut profile = FrameProfile::default();
+        for _ in 1..REPORT_INTERVAL {
+            let mut sample = FrameSample::new();
+            sample.elapsed[Stage::Uvc as usize] = Some(Duration::from_micros(100));
+            sample.elapsed[Stage::CopyOut as usize] = Some(Duration::from_nanos(100_001));
+            assert!(profile.record(sample, true).is_none());
+        }
+
+        let mut sample = FrameSample::new();
+        sample.elapsed[Stage::Uvc as usize] = Some(Duration::from_secs(2));
+        let report = profile.record(sample, false).unwrap();
+        assert_eq!(report.requests, REPORT_INTERVAL);
+        assert_eq!(report.failed, 1);
+        assert_eq!(report.counts[Stage::Uvc as usize][0], REPORT_INTERVAL - 1);
+        assert_eq!(report.counts[Stage::Uvc as usize][UPPER_US.len()], 1);
+        assert_eq!(
+            report.counts[Stage::CopyOut as usize][1],
+            REPORT_INTERVAL - 1
+        );
+        assert_eq!(
+            report.counts[Stage::CopyOut as usize].iter().sum::<u16>(),
+            REPORT_INTERVAL - 1
+        );
+        assert_eq!(profile.requests, 0);
+    }
+}

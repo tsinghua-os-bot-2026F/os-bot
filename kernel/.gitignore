@@ -1,0 +1,13 @@
+# Extracted sources and build cache. Versioned changes live in patches/ and src/.
+/.build-tools/
+/.prepare-*/
+/tgoskits-*/
+/vendor/
+/*.tar.gz
+/aka-00-sg2002/
+/sg2002-camera-builds/
+/sg2002-camera-profile.patch
+/camera-board-test/capture-bench
+/camera-board-test/*.partial
+/camera-board-test/*.zip
+/camera-board-test/records/
