@@ -10,6 +10,14 @@ rustc="$HOME/.cargo/bin/rustc"
     --cfg 'feature="jpu-frame-buffer-reuse"' --cfg 'feature="uvc-eoi-on-boundary"' \
     tests/test-camera-optimizations.rs -o .build-tools/test-camera-optimizations
 .build-tools/test-camera-optimizations
+"$rustc" +nightly-2026-05-28 --edition 2024 --test -D warnings \
+    --cfg 'feature="jpu-frame-buffer-reuse"' --cfg 'feature="uvc-eoi-on-boundary"' \
+    --cfg 'feature="uvc-soi-resync"' \
+    tests/test-camera-optimizations.rs -o .build-tools/test-uvc-r2
+.build-tools/test-uvc-r2 --test-threads=1
+"$rustc" +nightly-2026-05-28 --edition 2024 --test -D warnings \
+    --cfg 'feature="jpu-stream-guard"' tests/test-jpu-stream.rs -o .build-tools/test-jpu-stream
+.build-tools/test-jpu-stream
 
 gcc -std=c11 -Wall -Wextra -Werror -O2 -Wl,--wrap=ioctl \
     camera-board-test/capture-bench.c tests/capture-bench-ioctl-mock.c \

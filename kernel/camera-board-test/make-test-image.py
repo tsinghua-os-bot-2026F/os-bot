@@ -20,6 +20,7 @@ AUTOTEST_BUILDS = {
     "dma-reuse": ("chenlongos-camera-autotest-dma-reuse-v2.img", "starryos-sd-export-dma-reuse.uimg"),
     "uvc-eoi": ("chenlongos-camera-autotest-uvc-eoi-v2.img", "starryos-sd-export-uvc-eoi.uimg"),
     "jpu-v3": ("chenlongos-camera-autotest-v3.img", "starryos-sd-export-jpu-v3.uimg"),
+    "jpu-v3-r2": ("chenlongos-camera-autotest-v3-r2.img", "starryos-sd-export-jpu-v3-r2.uimg"),
 }
 EXPECTED_SHA = "fa6af9e723714eda1065e06be6feff5455d02f45f9b90f082987564723098640"
 KERNELS = {

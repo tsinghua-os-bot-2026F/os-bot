@@ -35,6 +35,8 @@ pub(super) struct FrameSample {
     pub(super) retried: bool,
     #[cfg(feature = "sg2002-camera-jpu-v3")]
     jpeg_counts: [u16; 2],
+    #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+    jpeg_bytes: usize,
 }
 
 impl FrameSample {
@@ -48,6 +50,8 @@ impl FrameSample {
             retried: false,
             #[cfg(feature = "sg2002-camera-jpu-v3")]
             jpeg_counts: [0; 2],
+            #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+            jpeg_bytes: 0,
         }
     }
 
@@ -55,6 +59,10 @@ impl FrameSample {
     pub(super) fn observe_jpeg(&mut self, len: usize) {
         self.jpeg_counts[0] += 1;
         self.jpeg_counts[1] += u16::from(len.is_multiple_of(256));
+        #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+        {
+            self.jpeg_bytes += len;
+        }
     }
 
     pub(super) fn finish(&mut self, stage: Stage) {
@@ -84,6 +92,8 @@ pub(super) struct FrameProfile {
     retries: u16,
     #[cfg(feature = "sg2002-camera-jpu-v3")]
     recovered: u16,
+    #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+    jpeg_bytes: usize,
 }
 
 impl FrameProfile {
@@ -97,6 +107,10 @@ impl FrameProfile {
             self.retries += u16::from(sample.retried);
             self.recovered += u16::from(sample.retried && success);
         }
+        #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+        {
+            self.jpeg_bytes += sample.jpeg_bytes;
+        }
         for (counts, elapsed) in self.counts.iter_mut().zip(sample.elapsed) {
             if let Some(elapsed) = elapsed {
                 let bucket =
@@ -108,7 +122,17 @@ impl FrameProfile {
     }
 
     pub(super) fn log(self) {
-        #[cfg(feature = "sg2002-camera-jpu-v3")]
+        #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+        {
+            let (same_fid, uvc_err) = sg200x_bsp::usb::class::uvc::take_uvc_counts();
+            info!(
+                "cvi-camera jpu-v3-r2: jpeg={} aligned_256={} retries={} recovered={} \
+                 jpeg_bytes={} same_fid={same_fid} uvc_err={uvc_err}",
+                self.jpeg_counts[0], self.jpeg_counts[1], self.retries, self.recovered,
+                self.jpeg_bytes,
+            );
+        }
+        #[cfg(all(feature = "sg2002-camera-jpu-v3", not(feature = "sg2002-camera-jpu-v3-r2")))]
         info!(
             "cvi-camera jpu-v3: jpeg={} aligned_256={} retries={} recovered={}",
             self.jpeg_counts[0], self.jpeg_counts[1], self.retries, self.recovered,

@@ -85,6 +85,31 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual((events[0]["attempt"], events[0]["final_errno"]), (621, 0))
 
+    def test_r2_requires_matching_kernel_and_excludes_warmup_from_uvc_counts(self):
+        self.make_v3()
+        old = compare.archive(self.src)
+        for name in ("START.TXT", "READY.TXT"):
+            self.replace(name, "jpu-v3", "jpu-v3-r2")
+        with self.assertRaisesRegex(ValueError, "kernel vs BOOT variant"):
+            compare.archive(self.src)
+
+        def revised(lines):
+            for line in lines:
+                if "cvi-camera jpu-v3:" in line:
+                    count = int(line.split("jpeg=")[1].split()[0])
+                    line = line.replace("jpu-v3:", "jpu-v3-r2:")
+                    line += f" jpeg_bytes={count * 5000} same_fid=3 uvc_err=2"
+                yield line
+
+        self.edit_logs(revised)
+        new = compare.archive(self.src)
+        self.assertEqual(new.name, "jpu-v3-r2-RUN0001")
+        report = compare.pooled_report([old.name, new.name])
+        self.assertIn("[jpu-v3] ", report)
+        self.assertIn("[jpu-v3-r2] ", report)
+        self.assertIn("mean_jpeg_bytes=5000.0 same_fid_starts=12 uvc_error_packets=8", report)
+        self.assertEqual(report.count("jpu_timeouts=1 retries=1 recovered=1"), 2)
+
     def test_v3_rejects_duplicate_timeout_for_one_decode_pass(self):
         self.make_v3()
 

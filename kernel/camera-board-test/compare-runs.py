@@ -12,10 +12,12 @@ from typing import NamedTuple
 RESULTS = Path(__file__).resolve().parent / "results"
 FILES = ("START.TXT", "READY.TXT", "TEST.TXT", "FRAMES.CSV", "KBOOT.LOG", "KERNEL.LOG", "CAMERA.LOG")
 PREFIX = {"profile-baseline": "baseline-v2", "dma-reuse": "dma-reuse-v2",
-          "uvc-eoi": "uvc-eoi-v2", "jpu-v3": "jpu-v3"}
+          "uvc-eoi": "uvc-eoi-v2", "jpu-v3": "jpu-v3", "jpu-v3-r2": "jpu-v3-r2"}
+V3_VARIANTS = {"jpu-v3", "jpu-v3-r2"}
 PROFILE = re.compile(r"cvi-camera profile: requests=(\d+) failed=(\d+) upper_us=(\[.*?\]) "
                      r"stages=\[(.*?)\] counts=(\[\[.*\]\])")
-RECOVERY = re.compile(r"cvi-camera jpu-v3: jpeg=(\d+) aligned_256=(\d+) retries=(\d+) recovered=(\d+)")
+RECOVERY = re.compile(r"cvi-camera (jpu-v3(?:-r2)?): jpeg=(\d+) aligned_256=(\d+) retries=(\d+) "
+                      r"recovered=(\d+)(?: jpeg_bytes=(\d+) same_fid=(\d+) uvc_err=(\d+))?$")
 TIMEOUT = re.compile(r"\[JPU\] Timeout! status=(0x[0-9a-fA-F]+), polls=(\d+)(.*)$")
 EVENT_KEYS = ("run", "phase", "window", "attempt", "match", "pass", "status", "polls",
               "elapsed_us", "jpeg_len", "mod_256", "empty", "reset_pending", "log_seconds",
@@ -63,6 +65,9 @@ class BoardRun(NamedTuple):
     events: list[dict]
     frames: list[tuple[int, ...]]
     reset_warnings: list[str]
+    jpeg_bytes: int
+    same_fid: int
+    uvc_err: int
 
 
 def load_run(path):
@@ -72,7 +77,7 @@ def load_run(path):
           "write or unmount failure")
     start, end = fields(path / "START.TXT"), fields(path / "READY.TXT")
     variant = start["variant"]
-    is_v3 = variant == "jpu-v3"
+    is_v3 = variant in V3_VARIANTS
     check(variant in PREFIX and (end.get("variant") == variant or
           (variant == "profile-baseline" and "variant" not in end)), "variant mismatch")
     check((start["attempts"], start["warmup"], start["timeout_seconds"]) == ("1024", "256", "180"),
@@ -105,10 +110,11 @@ def load_run(path):
     check(success == len(frames) - len(failures) and end["result"] == (
         "COMPLETE_WITH_ERRORS" if failures or warm_errors else "COMPLETE"), "summary mismatch")
     stamps, events, windows = [], [], []
+    jpeg_bytes = same_fid = uvc_err = 0
     pending, counters = [], None
     kernel = read(path / "KERNEL.LOG").splitlines()
     relevant = lambda line: any(key in line for key in
-                                ("[JPU] Timeout!", "cvi-camera profile:", "cvi-camera jpu-v3:"))
+                                ("[JPU] Timeout!", "cvi-camera profile:", "cvi-camera jpu-v3"))
     check(list(filter(relevant, kernel)) == list(filter(relevant, read(path / "CAMERA.LOG").splitlines())),
           "camera/kernel log mismatch")
     for line in kernel:
@@ -122,7 +128,16 @@ def load_run(path):
             continue
         if rec := RECOVERY.search(line):
             check(is_v3 and counters is None, "unexpected recovery summary")
-            counters = tuple(map(int, rec.groups()))
+            check(rec[1] == variant and (rec[6] is not None) == (variant == "jpu-v3-r2"),
+                  "kernel vs BOOT variant mismatch")
+            counters = tuple(map(int, rec.groups()[1:5]))
+            if rec[6] is not None:
+                size, starts, errors = map(int, rec.groups()[5:])
+                check(4096 * counters[0] <= size <= 320 * 1024 * counters[0], "invalid JPEG byte count")
+                if stamps:  # Exclude the warmup window, including stream startup.
+                    jpeg_bytes += size
+                    same_fid += starts
+                    uvc_err += errors
             continue
         profile = PROFILE.search(line)
         check(profile and int(profile[1]) == 256, "bad profile window")
@@ -200,7 +215,7 @@ def load_run(path):
                    uvc_50_to_66ms=typical, jpeg_inputs=jpeg if is_v3 else "", aligned_256=aligned if is_v3 else "")
     # A failed hardware reset can also be logged outside a timeout, including in warmup.
     warnings = [line for line in kernel if "reset_pending=true" in line]
-    return BoardRun(summary, failures, events, frames, warnings)
+    return BoardRun(summary, failures, events, frames, warnings, jpeg_bytes, same_fid, uvc_err)
 
 
 def analyze(path):
@@ -270,12 +285,17 @@ def pooled_report(names):
         lines.append(f"  jpu_timeouts={total('jpu_timeouts')} retries={total('retries')} "
                      f"recovered={total('recovered')} jpu_gt_1s={total('jpu_gt_1s')}")
         lines.append("  " + " ".join(f"{key}={value}" for key, value in stats.items()))
-        if variant == "jpu-v3":
+        if variant in V3_VARIANTS:
             aligned = total("aligned_256")
             hits = sum(event["phase"] == "measured" and int(event["mod_256"]) == 0
                        for run in runs for event in run.events)
             lines.append(f"  timeouts_per_jpeg aligned_256={rate(hits, aligned)} "
                          f"unaligned={rate(total('jpu_timeouts') - hits, total('jpeg_inputs') - aligned)}")
+        if variant == "jpu-v3-r2":
+            count = total("jpeg_inputs")
+            average = f"{sum(run.jpeg_bytes for run in runs) / count:.1f}" if count else "n/a"
+            lines.append(f"  mean_jpeg_bytes={average} same_fid_starts={sum(run.same_fid for run in runs)} "
+                         f"uvc_error_packets={sum(run.uvc_err for run in runs)}")
         for run in runs:
             name = run.summary["run"]
             for attempt, ns, _, err in run.frames:

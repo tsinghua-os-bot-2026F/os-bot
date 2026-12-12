@@ -20,6 +20,7 @@ enum UsbError {
 
 type UsbResult<T> = Result<T, UsbError>;
 
+#[cfg(not(feature = "uvc-soi-resync"))]
 enum FrameState {
     WaitFirstSwitch { last_fid: Option<u8> },
     Capturing { frame_fid: u8, saw_data: bool },
@@ -30,6 +31,7 @@ thread_local! {
     static FRAME: RefCell<[u8; 32]> = const { RefCell::new([0; 32]) };
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
     static FREES: Cell<usize> = const { Cell::new(0) };
+    static UFRAME: Cell<u32> = const { Cell::new(0) };
 }
 
 mod dwc2_ep0 {
@@ -51,11 +53,61 @@ mod dwc2_ep0 {
     }
 
     pub(super) fn current_uframe() -> u32 {
-        0
+        UFRAME.get()
     }
 }
 
+#[cfg(not(feature = "uvc-soi-resync"))]
 include!("../.build-tools/uvc-capture-under-test.rs");
+#[cfg(feature = "uvc-soi-resync")]
+include!("../.build-tools/uvc-r2-under-test.rs");
+
+#[cfg(feature = "uvc-soi-resync")]
+#[test]
+fn resync_requires_fresh_soi_and_handles_microframe_wrap() {
+    reset_frame_continuity();
+    take_uvc_counts();
+    let mut state = FrameState::WaitFirstSwitch { last_fid: None };
+    let mut len = 0;
+    let complete = [2, 2, 0xff, 0xd8, 0x33, 0xff, 0xd9];
+    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
+    UFRAME.set(0x3ff0);
+    continuity::delivered(0);
+    state = FrameState::WaitFirstSwitch { last_fid: Some(0) };
+    len = 0;
+    UFRAME.set(0x0f); // 31 microframes since EOF
+    assert!(!process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
+    UFRAME.set(0x10);
+    for tail in [&[9, 0][..], &[2, 2, 0xff], &[2, 2, 0x11, 0xff, 0xd9]] {
+        assert!(!process_packet(tail, &mut state, &mut len, 32, &mut 0).unwrap());
+        assert_eq!(len, 0);
+    }
+    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
+    assert_eq!((len, take_uvc_counts()), (5, (1, 0)));
+    reset_frame_continuity();
+    assert!(!continuity::fresh_start(Some(0), 0, &complete[2..]));
+}
+
+#[cfg(feature = "uvc-soi-resync")]
+#[test]
+fn error_payload_discards_the_partial_image_until_a_new_frame() {
+    reset_frame_continuity();
+    take_uvc_counts();
+    let mut state = FrameState::WaitFirstSwitch { last_fid: None };
+    let mut len = 0;
+    let first = [2, 0, 0xff, 0xd8, 0x77];
+    let bad = [2, 0x42, 0xff, 0xd9];
+    let next = [2, 3, 0xff, 0xd8, 0x55, 0xff, 0xd9];
+    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0).unwrap());
+    assert_eq!(len, 3);
+    assert!(!process_packet(&bad, &mut state, &mut len, 32, &mut 0).unwrap());
+    assert_eq!(len, 0);
+    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0).unwrap());
+    assert!(process_packet(&next, &mut state, &mut len, 32, &mut 0).unwrap());
+    assert_eq!(dwc2_ep0::dma_rx_slice(0, len).unwrap(), &next[2..]);
+    assert_eq!(take_uvc_counts(), (0, 1));
+    assert_eq!(take_uvc_counts(), (0, 0));
+}
 
 #[derive(Clone, Copy, Debug)]
 struct PhysBuffer {

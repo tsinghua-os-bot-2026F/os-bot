@@ -48,6 +48,7 @@ EOF
         dma-reuse|sd-export-dma-reuse) feature=sg2002-camera-dma-reuse ;;
         uvc-eoi|sd-export-uvc-eoi) feature=sg2002-camera-uvc-eoi ;;
         jpu-v3|sd-export-jpu-v3) feature=sg2002-camera-jpu-v3 ;;
+        jpu-v3-r2|sd-export-jpu-v3-r2) feature=sg2002-camera-jpu-v3-r2 ;;
         sd-export) feature=sg2002-camera-sd-export ;;
         *) printf 'Unknown variant: %s\n' "$variant" >&2; exit 2 ;;
     esac

@@ -39,7 +39,7 @@ diff --git a/Cargo.toml b/Cargo.toml
 diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
 --- a/os/StarryOS/kernel/Cargo.toml
 +++ b/os/StarryOS/kernel/Cargo.toml
-@@ -40,6 +40,12 @@
+@@ -40,6 +40,13 @@
      "dep:sg200x-bsp",
      "dep:tock-registers",
  ]
@@ -49,6 +49,7 @@ diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
 +sg2002-camera-dma-reuse = ["sg2002-camera-profile", "sg200x-bsp/jpu-frame-buffer-reuse"]
 +sg2002-camera-uvc-eoi = ["sg2002-camera-profile", "sg200x-bsp/uvc-eoi-on-boundary"]
 +sg2002-camera-jpu-v3 = ["sg2002-camera-profile", "sg200x-bsp/jpu-bounded-wait"]
++sg2002-camera-jpu-v3-r2 = ["sg2002-camera-jpu-v3", "sg200x-bsp/jpu-stream-guard", "sg200x-bsp/uvc-soi-resync"]
  stack-guard-page = ["ax-runtime/stack-guard-page"]
  stack-protector = ["ax-runtime/stack-protector"]
  axtest = []

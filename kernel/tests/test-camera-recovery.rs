@@ -24,6 +24,16 @@ mod wait;
 pub mod jpu {
     pub use super::wait::DecodeError;
 }
+#[cfg(feature = "sg2002-camera-jpu-v3-r2")]
+pub mod usb {
+    pub mod class {
+        pub mod uvc {
+            pub fn take_uvc_counts() -> (u32, u32) {
+                (3, 2)
+            }
+        }
+    }
+}
 use jpu::DecodeError;
 
 #[path = "../src/camera/profile.rs"]

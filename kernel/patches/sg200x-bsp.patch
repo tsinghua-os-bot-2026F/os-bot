@@ -1,20 +1,43 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -25,6 +25,9 @@
+@@ -25,6 +25,11 @@
  # 关闭后 `utils::cache` 全部退化为标准 RISC-V fence —— 仅保证内存序，不做 line 级 clean/invalidate；
  # 非 T-Head C906 RISC-V 核（或其它 ISA）务必关掉本 feature，否则会执行未定义的自定义编码。
  c906 = []
 +jpu-frame-buffer-reuse = []
 +jpu-bounded-wait = []
++jpu-stream-guard = ["jpu-bounded-wait", "jpu-frame-buffer-reuse"]
 +uvc-eoi-on-boundary = []
++uvc-soi-resync = ["uvc-eoi-on-boundary"]
  # 启用 SG2002 板载 cvitek-eth (DWMAC + 内部 EPHY) **纯硬件**驱动。
  # BSP 只暴露中性的 transmit/receive 接口，**不**直接 impl `axdriver_*` trait；
  # 与 ArceOS 的 `axdriver_net::NetDriverOps` 适配请放到上层 crate
 diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
 --- a/src/jpu/decoder.rs
 +++ b/src/jpu/decoder.rs
-@@ -53,6 +53,8 @@
+@@ -1,13 +1,17 @@
+ //! JPU 硬件 JPEG 解码器（Baseline，轮询模式）。
+ 
+ use super::header::{HuffTable, JpegHeaderInfo, parse_jpeg_header};
+-use super::mem::{PhysBuffer, copy_to_phys, init_jpu_memory, jpu_alloc, jpu_free, phys_slice};
++use super::mem::{PhysBuffer, init_jpu_memory, jpu_alloc, jpu_free, phys_slice};
++#[cfg(not(feature = "jpu-stream-guard"))]
++use super::{mem::copy_to_phys, regs::{STREAM_BUF_SIZE, wait_bbc_idle_at}};
++#[cfg(feature = "jpu-stream-guard")]
++use super::mem::{GUARDED_STREAM_SIZE as STREAM_BUF_SIZE, copy_guarded};
+ use super::regs::{
+     HUFF_ADDR_MAX, HUFF_ADDR_PTR, HUFF_PHASE_MAX, HUFF_PHASE_MIN, HUFF_PHASE_PTR, HUFF_PHASE_VAL,
+     JPU_REG_BASE, MJPEG_HUFF_CTRL, MJPEG_PIC_SIZE, MJPEG_PIC_START, MJPEG_PIC_STATUS,
+-    MJPEG_QMAT_CTRL, QMAT_PHASE_CB, QMAT_PHASE_CR, QMAT_PHASE_Y, STREAM_BUF_SIZE, VALUE32,
++    MJPEG_QMAT_CTRL, QMAT_PHASE_CB, QMAT_PHASE_CR, QMAT_PHASE_Y, VALUE32,
+     VC_REG_BASE, bbc_strm_ctrl_value, clear_pic_status_at, hardware_init_at, jpu_regs_at,
+-    pic_ctrl_value, wait_bbc_idle_at, FORMAT_400, FORMAT_420, FORMAT_422, FORMAT_224, FORMAT_444,
++    pic_ctrl_value, FORMAT_400, FORMAT_420, FORMAT_422, FORMAT_224, FORMAT_444,
+ };
+ use crate::soc::TOP_BASE;
+ use crate::utils::cache::{dcache_clean_range, dcache_invalidate_range};
+@@ -53,6 +57,8 @@
      stream_buf: PhysBuffer,
      frame_buf: PhysBuffer,
      initialized: bool,
@@ -23,7 +46,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
  }
  
  impl JpuDecoder {
-@@ -88,6 +90,8 @@
+@@ -88,6 +94,8 @@
              stream_buf: PhysBuffer { addr: 0, size: 0 },
              frame_buf: PhysBuffer { addr: 0, size: 0 },
              initialized: false,
@@ -32,7 +55,18 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          };
  
          decoder.init()?;
-@@ -104,11 +108,87 @@
+@@ -97,6 +105,10 @@
+     fn init(&mut self) -> Result<(), &'static str> {
+         init_jpu_memory();
+         hardware_init_at(self.mmio.jpu_base, self.mmio.top_base, self.mmio.vc_base);
++        #[cfg(feature = "jpu-stream-guard")]
++        if jpu_regs_at(self.mmio.jpu_base).pic_start.is_set(MJPEG_PIC_START::START_INIT) {
++            return Err("Initial JPU reset pending");
++        }
+ 
+         self.stream_buf = jpu_alloc(STREAM_BUF_SIZE).ok_or("Failed to allocate stream buffer")?;
+         self.initialized = true;
+@@ -104,23 +116,113 @@
      }
  
      pub fn decode(&mut self, jpeg_data: &[u8]) -> Result<DecodeResult, &'static str> {
@@ -111,6 +145,11 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          }
  
          let header_info = parse_jpeg_header(jpeg_data)?;
+-
+-        let copy_len = jpeg_data.len().min(self.stream_buf.size);
+-        copy_to_phys(self.stream_buf, &jpeg_data[..copy_len]);
+-        dcache_clean_range(self.stream_buf.addr, copy_len);
+-
 +        // gram_setup preloads two full pages starting at the entropy data.
 +        #[cfg(feature = "jpu-bounded-wait")]
 +        if header_info.ecs_offset >= jpeg_data.len()
@@ -118,14 +157,26 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
 +        {
 +            return Err("JPEG scan outside stream buffer".into());
 +        }
- 
-         let copy_len = jpeg_data.len().min(self.stream_buf.size);
-         copy_to_phys(self.stream_buf, &jpeg_data[..copy_len]);
-@@ -116,11 +196,14 @@
- 
++
++        #[cfg(feature = "jpu-stream-guard")]
++        if header_info.width == 0 || header_info.height == 0
++            || header_info.width > 640 || header_info.height > 480
++        {
++            return Err("Unsupported JPEG dimensions".into());
++        }
          let (frame_size, layout) = frame_layout(&header_info)?;
- 
+-
 -        if !self.frame_buf.is_empty() {
++        #[cfg(feature = "jpu-stream-guard")]
++        let (copy_len, clean_len) = copy_guarded(self.stream_buf, jpeg_data, header_info.ecs_offset)?;
++        #[cfg(not(feature = "jpu-stream-guard"))]
++        let (copy_len, clean_len) = {
++            let len = jpeg_data.len().min(self.stream_buf.size);
++            copy_to_phys(self.stream_buf, &jpeg_data[..len]);
++            (len, len)
++        };
++        dcache_clean_range(self.stream_buf.addr, clean_len);
++
 +        if !cfg!(feature = "jpu-frame-buffer-reuse")
 +            || self.frame_buf.is_empty()
 +            || self.frame_buf.size < frame_size
@@ -139,7 +190,21 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          dcache_invalidate_range(self.frame_buf.addr, frame_size);
  
          configure_stream_regs(
-@@ -141,7 +224,7 @@
+@@ -136,12 +238,20 @@
+         upload_quant_tables(self.mmio.jpu_base, &header_info)?;
+ 
+         let stream_dma = (self.dma_to_phys)(self.stream_buf.addr);
+-        gram_setup(self.mmio.jpu_base, stream_dma, &header_info)?;
++        if let Err(err) = gram_setup(self.mmio.jpu_base, stream_dma, &header_info) {
++            // A BBC prefetch may still own the stream. Never start a decode
++            // or recycle the allocation before the reset is acknowledged.
++            #[cfg(feature = "jpu-stream-guard")]
++            {
++                self.reset_pending = !super::regs::try_sw_reset_at(self.mmio.jpu_base);
++            }
++            return Err(err.into());
++        }
+ 
          let frame_dma = (self.dma_to_phys)(self.frame_buf.addr);
          start_decode(self.mmio.jpu_base, frame_dma, &header_info, layout)?;
  
@@ -148,7 +213,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
  
          dcache_invalidate_range(self.frame_buf.addr, frame_size);
  
-@@ -156,6 +239,11 @@
+@@ -156,6 +266,11 @@
  
  impl Drop for JpuDecoder {
      fn drop(&mut self) {
@@ -160,6 +225,83 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          if !self.stream_buf.is_empty() {
              jpu_free(self.stream_buf);
          }
+@@ -378,6 +493,11 @@
+         r.bbc_int_addr.write(VALUE32::VAL.val(((cur_page & 1) as u32) << 6));
+         r.bbc_data_cnt.write(VALUE32::VAL.val(256 / 4));
+         r.bbc_command.write(VALUE32::VAL.val(0));
++        #[cfg(feature = "jpu-stream-guard")]
++        if !super::regs::try_bbc_idle_at(jpu_base) {
++            return Err("JPU BBC prefetch timeout");
++        }
++        #[cfg(not(feature = "jpu-stream-guard"))]
+         wait_bbc_idle_at(jpu_base);
+     }
+ 
+diff --git a/src/jpu/mem.rs b/src/jpu/mem.rs
+--- a/src/jpu/mem.rs
++++ b/src/jpu/mem.rs
+@@ -111,7 +111,8 @@
+     }
+ }
+ 
+-#[repr(C, align(4096))]
++#[cfg_attr(feature = "jpu-stream-guard", repr(C, align(16384)))]
++#[cfg_attr(not(feature = "jpu-stream-guard"), repr(C, align(4096)))]
+ struct AlignedMem<const N: usize>([u8; N]);
+ 
+ struct JpuMemState {
+@@ -166,6 +167,7 @@
+ }
+ 
+ /// 将 JPEG bitstream 拷贝到已分配的 stream 物理缓冲。
++#[cfg(not(feature = "jpu-stream-guard"))]
+ pub fn copy_to_phys(buf: PhysBuffer, src: &[u8]) {
+     let len = src.len().min(buf.size);
+     if len == 0 {
+@@ -175,6 +177,43 @@
+     dst.copy_from_slice(&src[..len]);
+ }
+ 
++// The UVC assembler has 384 KiB minus its 64 KiB transfer workspace. Reserve
++// two more 256-byte BBC pages even for the largest complete JPEG it accepts.
++#[cfg(feature = "jpu-stream-guard")]
++pub(super) const MAX_JPEG: usize = 320 * 1024;
++#[cfg(feature = "jpu-stream-guard")]
++pub(super) const GUARDED_STREAM_SIZE: usize = MAX_JPEG + 512;
++
++#[cfg(feature = "jpu-stream-guard")]
++const _: () = {
++    let stream_pages = GUARDED_STREAM_SIZE.div_ceil(VMEM_PAGE_SIZE);
++    let frame_pages = (640usize * 480 * 2).div_ceil(VMEM_PAGE_SIZE);
++    assert!((stream_pages + frame_pages) * VMEM_PAGE_SIZE <= JPU_DRAM_PHYSICAL_SIZE);
++    assert!(core::mem::align_of::<AlignedMem<1>>() >= VMEM_PAGE_SIZE);
++};
++
++/// Return (BBC write/end offset, length to clean). Only the DMA copy is
++/// extended. Initialize the entire last page, including any unused suffix.
++#[cfg(feature = "jpu-stream-guard")]
++pub(super) fn copy_guarded(
++    buf: PhysBuffer,
++    jpeg: &[u8],
++    scan: usize,
++) -> Result<(usize, usize), &'static str> {
++    if jpeg.len() > MAX_JPEG || scan >= jpeg.len() || !jpeg.ends_with(&[0xff, 0xd9]) {
++        return Err("Invalid JPEG length, scan or EOI");
++    }
++    let end = jpeg.len() + 512;
++    let clean = end.next_multiple_of(256);
++    if buf.is_empty() || clean > buf.size {
++        return Err("No space for JPEG read-ahead");
++    }
++    let dst = phys_slice_mut(buf.addr, clean);
++    dst[..jpeg.len()].copy_from_slice(jpeg);
++    dst[jpeg.len()..].fill(0);
++    Ok((end, clean))
++}
++
+ /// 读取帧缓冲中的 YUV 数据（调用方需保证 `[addr, addr+len)` 仍在分配期内）。
+ pub fn phys_slice(addr: usize, len: usize) -> &'static [u8] {
+     // SAFETY: `addr`/`len` 来自本模块分配且尚未 free。
 diff --git a/src/jpu/mod.rs b/src/jpu/mod.rs
 --- a/src/jpu/mod.rs
 +++ b/src/jpu/mod.rs
@@ -207,10 +349,131 @@ diff --git a/src/jpu/regs.rs b/src/jpu/regs.rs
  }
  
  pub fn wait_sw_reset_done() {
+@@ -226,13 +234,18 @@
+ }
+ 
+ pub fn wait_bbc_idle_at(jpu_base: usize) {
++    let _ = try_bbc_idle_at(jpu_base);
++}
++
++pub(super) fn try_bbc_idle_at(jpu_base: usize) -> bool {
+     let regs = jpu_regs_at(jpu_base);
+     for _ in 0..100_000 {
+         if !regs.bbc_busy.is_set(MJPEG_BBC_BUSY::BUSY) {
+-            return;
++            return true;
+         }
+         core::hint::spin_loop();
+     }
++    false
+ }
+ 
+ pub fn wait_bbc_idle() {
 diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
 --- a/src/usb/class/uvc.rs
 +++ b/src/usb/class/uvc.rs
-@@ -1278,6 +1278,11 @@
+@@ -1180,10 +1180,62 @@
+ /// 开始，免去等到下一次完整翻转的 ~半~一个帧周期。
+ pub static LAST_EOF_FID: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+ 
++#[cfg(feature = "uvc-soi-resync")]
++mod continuity {
++    use super::{LAST_EOF_FID, dwc2_ep0};
++    use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
++
++    static LAST_END: AtomicU32 = AtomicU32::new(u32::MAX);
++    static SAME_FID: AtomicU32 = AtomicU32::new(0);
++    static ERR_PACKETS: AtomicU32 = AtomicU32::new(0);
++
++    pub(super) fn invalidate() {
++        LAST_END.store(u32::MAX, Relaxed);
++    }
++
++    pub(super) fn damaged() {
++        ERR_PACKETS.fetch_add(1, Relaxed);
++        invalidate();
++    }
++
++    pub(super) fn delivered(fid: u8) {
++        LAST_EOF_FID.store(fid, Relaxed);
++        LAST_END.store(dwc2_ep0::current_uframe(), Relaxed);
++    }
++
++    // If the consumer missed an entire intervening frame, the next real SOI
++    // may have the same one-bit FID. Never accept an arbitrary mid-frame tail.
++    pub(super) fn fresh_start(previous: Option<u8>, fid: u8, payload: &[u8]) -> bool {
++        if !payload.starts_with(&[0xff, 0xd8]) {
++            return false;
++        }
++        if previous.is_none() {
++            return true;
++        }
++        let end = LAST_END.load(Relaxed);
++        if end == u32::MAX || LAST_EOF_FID.load(Relaxed) != fid {
++            return false;
++        }
++        if (dwc2_ep0::current_uframe().wrapping_sub(end) & 0x3fff) < 32 {
++            return false;
++        }
++        SAME_FID.fetch_add(1, Relaxed);
++        true
++    }
++
++    pub fn take_uvc_counts() -> (u32, u32) {
++        (SAME_FID.swap(0, Relaxed), ERR_PACKETS.swap(0, Relaxed))
++    }
++}
++#[cfg(feature = "uvc-soi-resync")]
++pub use continuity::take_uvc_counts;
++
+ /// 重置跨 capture 的连续抓帧状态（停止 streaming/重新协商时调用）。
+ #[inline]
+ pub fn reset_frame_continuity() {
+     LAST_EOF_FID.store(0xFF, core::sync::atomic::Ordering::Relaxed);
++    #[cfg(feature = "uvc-soi-resync")]
++    continuity::invalidate();
+ }
+ 
+ /// UVC 抓帧过程中单包解析上下文（`Capturing` 状态）。
+@@ -1215,18 +1267,28 @@
+     let Some(cur_fid) = fid_opt else {
+         return Ok(false);
+     };
++    #[cfg(feature = "uvc-soi-resync")]
++    if info & 0x40 != 0 {
++        // An ERR-marked payload taints this frame even if the EOI looks valid.
++        continuity::damaged();
++        *jpeg_len = 0;
++        *state = FrameState::WaitFirstSwitch { last_fid: Some(cur_fid) };
++        return Ok(false);
++    }
+ 
+     match state {
+         FrameState::WaitFirstSwitch { last_fid } => {
+-            match *last_fid {
+-                None => *last_fid = Some(cur_fid),
+-                Some(prev) if prev != cur_fid => {
+-                    *state = FrameState::Capturing { frame_fid: cur_fid, saw_data: false };
+-                    let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap };
+-                    return process_packet_capturing(state, p);
+-                }
+-                _ => {}
+-            }
++            let flipped = last_fid.is_some_and(|prev| prev != cur_fid);
++            #[cfg(feature = "uvc-soi-resync")]
++            let enter = flipped || continuity::fresh_start(*last_fid, cur_fid, &pkt[pkt.len() - payload_len..]);
++            #[cfg(not(feature = "uvc-soi-resync"))]
++            let enter = flipped;
++            if enter {
++                *state = FrameState::Capturing { frame_fid: cur_fid, saw_data: false };
++                let p = CapturingPacket { pkt, payload_len, eof, cur_fid, info, jpeg_len, jpeg_cap };
++                return process_packet_capturing(state, p);
++            }
++            last_fid.get_or_insert(cur_fid);
+             Ok(false)
+         }
+         FrameState::Capturing { .. } => {
+@@ -1278,6 +1340,11 @@
          *p.jpeg_len += payload.len();
          *saw_data = true;
      }
@@ -222,3 +485,33 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
      // EOF 时同样校验 EOI(`ff d9`)：0c45:64ab 的 metadata 帧带合法 EOF 标记但 jpeg 仅
      // 有 SOI，没有 EOI（典型 1008 字节）。仅看 EOF flag 会让这种残帧被上抛。
      let has_eoi_now = *p.jpeg_len >= 2
+@@ -1295,6 +1362,8 @@
+         *p.jpeg_len = 0;
+         *saw_data = false;
+         *state = FrameState::WaitFirstSwitch { last_fid: Some(p.cur_fid) };
++        #[cfg(feature = "uvc-soi-resync")]
++        continuity::invalidate();
+         return Ok(false);
+     }
+     Ok(frame_done)
+@@ -1399,6 +1468,10 @@
+                 let slice = dwc2_ep0::dma_rx_slice(work_off, actual).ok_or(UsbError::Hardware("dma view"))?;
+                 let eof = process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining)?;
+                 if eof {
++                    #[cfg(feature = "uvc-soi-resync")]
++                    if let FrameState::Capturing { frame_fid, .. } = state {
++                        continuity::delivered(frame_fid);
++                    }
+                     if frame_dbg {
+                         log::info!("UVC: frame {} bytes ({} bulk transfers)", jpeg_len, transfers);
+                     }
+@@ -1444,6 +1517,9 @@
+                 }
+                 if eof {
+                     if let FrameState::Capturing { frame_fid, .. } = state {
++                        #[cfg(feature = "uvc-soi-resync")]
++                        continuity::delivered(frame_fid);
++                        #[cfg(not(feature = "uvc-soi-resync"))]
+                         LAST_EOF_FID.store(frame_fid, core::sync::atomic::Ordering::Relaxed);
+                     }
+                     if frame_dbg {

@@ -1,0 +1,86 @@
+[r2-build.log]
+    Finished `release` profile [optimized] target(s) in 20.19s
+457751bc0894b5f9863f57df81634900f102e8db24e6a932d09b193e84c6d5dc  ../sg2002-camera-builds/starryos-sd-export-jpu-v3-r2.uimg
+    Finished `release` profile [optimized] target(s) in 13.99s
+b0b54fe5d723779ae9afc60220d39df3c3a2a0b73d2c625b7be0b973487e23df  ../sg2002-camera-builds/starryos-jpu-v3-r2.uimg
+
+[starryos-sd-export-jpu-v3-r2.uimg.txt]
+  Data Size:    13356960 Bytes = 13043.91 KiB = 12.74 MiB
+  Architecture: RISC-V
+  Load Address: 0x80200000
+  Entry Point:  0x80200000
+  Hash algo:    sha256
+  Hash value:   c7a6db3beb88ab485cb3c321b8341d7f12fb15757e2fc20cb5eb6cea9bf1d248
+
+[starryos-jpu-v3-r2.uimg.txt]
+  Data Size:    13258656 Bytes = 12947.91 KiB = 12.64 MiB
+  Architecture: RISC-V
+  Load Address: 0x80200000
+  Entry Point:  0x80200000
+  Hash algo:    sha256
+  Hash value:   8705f521dd8cf9b1a1ddfb0bbc7c7f941a833d1d965e6e2105e0994949267e19
+
+[r2-host.log]
+Ran 15 tests in 0.100s
+OK
+virtual clock: legacy=2000000 us, v3=16000 us
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cvi-camera jpu-v3-r2: jpeg=2 aligned_256=1 retries=1 recovered=1 jpeg_bytes=8219 same_fid=3 uvc_err=2
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test error_payload_discards_the_partial_image_until_a_new_frame ... ok
+test resync_requires_fresh_soi_and_handles_microframe_wrap ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test largest_uvc_input_and_640x480_i422_fit_the_real_pool ... ok
+test never_truncate_or_touch_dma_on_rejected_input ... ok
+test bbc_limits_and_cache_clean_cover_only_initialized_pages ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[r2-mmio.log]
+test jpu::decoder::mmio_tests::busy_prefetch_blocks_start_and_quarantines_dma_until_reset ... ok
+test jpu::decoder::mmio_tests::read_ahead_programs_the_bbc_and_reuses_the_frame ... ok
+test jpu::decoder::mmio_tests::unacknowledged_initial_reset_fails_before_allocation ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[r2-lint.log]
+warning: `sg200x-bsp` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p sg200x-bsp -- --no-deps` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 7.15s
+warning: `ax-driver` (lib) generated 2 warnings (run `cargo clippy --fix --lib -p ax-driver -- --no-deps` to apply 2 suggestions)
+warning: `ax-fs-ng` (lib) generated 1 warning (run `cargo clippy --fix --lib -p ax-fs-ng -- --no-deps` to apply 1 suggestion)
+warning: `starry-kernel` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 15.05s
+
+[r2-qemu.log]
+camera=/dev/cvi-usb-camera0 size=4x4 expected_i422=32 warmup=256 attempts=1024
+success=409/1024 warmup_errors=153/256
+variant=jpu-v3-r2
+result=COMPLETE_WITH_ERRORS
+bench_exit=0
+csv_rows=1024
+csv_check_exit=0
+boot_log_exit=0
+kernel_log_exit=0
+export_exit=0
+variant=jpu-v3-r2
+variant=jpu-v3-r2
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+Verified FAT output survives shutdown and two boots keep separate run directories.
+
+[r2-factory.log]
+image kernel\chenlongos-jpu-v3-r2-akars.img  171966464 bytes  sha256 20c3e674b2fda1525488b8a386e3efa1f3ee84c38021196fb720b8f266aad8b0
+  ok   both FAT copies are identical
+  ok   BOOT: chain length 0 == 0 clusters
+  ok   BOOT_CMDTXT: chain length 1 == 1 clusters
+  ok   starryos.uimg is starryos-jpu-v3-r2.uimg (13260224 bytes)
+  ok   starryos.uimg is a FIT image
+  ok   FIT totalsize matches file size
+  ok   FIT loads StarryOS kernel at 0x80200000
+  ok   /root/akars: original bytes unchanged
+  ok   /root/akars: mode 0o100755 kept
+rootfs partition sha256 85bc9f79b07c92f4f1e801140a788635c4c0dc7e0d5947f8b2f4aa7680720d66
+  ok   rootfs partition is byte-identical to the official release
+RESULT: PASS
