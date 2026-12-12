@@ -4,6 +4,28 @@ use std::error::Error;
 use std::fmt;
 use std::path::Path;
 
+#[cfg(any(test, target_arch = "riscv64"))]
+fn infer_classes(shapes: &[[i32; 4]]) -> Option<i32> {
+    if shapes.len() == 1 {
+        let [_, channels, _, _] = shapes[0];
+        return (channels > 4).then_some(channels - 4);
+    }
+    if shapes.len() < 2 {
+        return None;
+    }
+    let mut classes = shapes.iter().enumerate().filter_map(|(ci, &[b, c, gh, gw])| {
+        if b != 1 || c <= 0 || c == 64 || gh <= 0 || gw <= 0 {
+            return None;
+        }
+        let has_reg = shapes.iter().enumerate().any(|(ri, &[rb, rc, rgh, rgw])| {
+            ri != ci && rb == 1 && rc == 64 && rgh == gh && rgw == gw
+        });
+        has_reg.then_some(c)
+    });
+    let first = classes.next()?;
+    classes.all(|count| count == first).then_some(first)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct InferenceConfig {
     pub classes_num: i32,
@@ -203,6 +225,7 @@ mod imp {
         input_w: i32,
         input_format: ModelInputFormat,
         input_aligned: bool,
+        model_classes: Option<i32>,
         output_shapes: Vec<CviShape>,
         preprocessor: image_bridge::ImagePreprocessor,
     }
@@ -263,15 +286,13 @@ mod imp {
                 _ => ModelInputFormat::RgbPlanar,
             };
             let packed_len = input_format.buffer_len(input_w, input_h).unwrap_or(0);
-            let aligned_len = if input_format == ModelInputFormat::Yuv420Planar
-                && input_w > 0
-                && input_h > 0
-            {
-                image_bridge::Yuv420Layout::cv181x_aligned(input_w as usize, input_h as usize)
-                    .total_bytes
-            } else {
-                packed_len
-            };
+            let aligned_len =
+                if input_format == ModelInputFormat::Yuv420Planar && input_w > 0 && input_h > 0 {
+                    image_bridge::Yuv420Layout::cv181x_aligned(input_w as usize, input_h as usize)
+                        .total_bytes
+                } else {
+                    packed_len
+                };
             let input_aligned = input_tensor.aligned
                 || (input_format == ModelInputFormat::Yuv420Planar
                     && aligned_len > packed_len
@@ -295,6 +316,12 @@ mod imp {
                 output_shapes.push(shape);
             }
 
+            let raw_shapes: Vec<[i32; 4]> = output_shapes
+                .iter()
+                .map(|shape| [shape.dim[0], shape.dim[1], shape.dim[2], shape.dim[3]])
+                .collect();
+            let model_classes = super::infer_classes(&raw_shapes);
+
             Ok(Self {
                 model,
                 inputs,
@@ -306,17 +333,27 @@ mod imp {
                 input_w,
                 input_format,
                 input_aligned,
+                model_classes,
                 output_shapes,
                 preprocessor: image_bridge::ImagePreprocessor::new(),
             })
+        }
+
+        pub fn model_classes(&self) -> Option<i32> {
+            self.model_classes
         }
 
         pub fn summary(&self) -> String {
             let out_count = self.output_num.max(0) as usize;
             let outputs_slice = unsafe { slice::from_raw_parts(self.outputs, out_count) };
             let mut s = format!(
-                "in={}x{} fmt={:?} aligned={} outputs={}",
-                self.input_w, self.input_h, self.input_format, self.input_aligned, out_count
+                "in={}x{} fmt={:?} aligned={} outputs={} classes={:?}",
+                self.input_w,
+                self.input_h,
+                self.input_format,
+                self.input_aligned,
+                out_count,
+                self.model_classes
             );
             for (i, (t, sh)) in outputs_slice.iter().zip(&self.output_shapes).enumerate() {
                 s.push_str(&format!(
@@ -357,7 +394,7 @@ mod imp {
         /// Zero-allocation inference writing detections into caller-owned `out`.
         pub fn infer_timed_into(
             &mut self,
-            frame: &CameraFrame,
+            frame: &CameraFrame<impl AsRef<[u8]>>,
             config: InferenceConfig,
             mut timing: Option<&mut InferTiming>,
             out: &mut Vec<Detection>,
@@ -368,7 +405,7 @@ mod imp {
             let pre_start = Instant::now();
             self.preprocessor
                 .prepare_i422_cached_aligned(
-                    &frame.pixels,
+                    frame.pixels.as_ref(),
                     input,
                     (frame.width as i32, frame.height as i32),
                     (self.input_w, self.input_h),
@@ -399,14 +436,17 @@ mod imp {
 
         /// Preprocess `frame` into the input tensor and launch `CVI_NN_ForwardAsync` so the CPU
         /// can overlap auxiliary work (e.g. odometry poll / bucket hint / next capture) with TPU DMA.
-        pub fn start_forward_async(&mut self, frame: &CameraFrame) -> Result<AsyncForward, TpuError> {
+        pub fn start_forward_async(
+            &mut self,
+            frame: &CameraFrame<impl AsRef<[u8]>>,
+        ) -> Result<AsyncForward, TpuError> {
             let (input_ptr, input_len) = self.input_buffer()?;
             let input = unsafe { slice::from_raw_parts_mut(input_ptr, input_len) };
 
             let pre_start = Instant::now();
             self.preprocessor
                 .prepare_i422_cached_aligned(
-                    &frame.pixels,
+                    frame.pixels.as_ref(),
                     input,
                     (frame.width as i32, frame.height as i32),
                     (self.input_w, self.input_h),
@@ -468,13 +508,7 @@ mod imp {
             let post_start = Instant::now();
             self.get_detections_into(config, out)?;
             nms(out, config.iou_threshold);
-            correct_yolo_boxes(
-                out,
-                job.image_h,
-                job.image_w,
-                self.input_h,
-                self.input_w,
-            );
+            correct_yolo_boxes(out, job.image_h, job.image_w, self.input_h, self.input_w);
             let postprocess_us = post_start.elapsed().as_micros() as i64;
             if let Some(t) = timing.as_deref_mut() {
                 *t = InferTiming {
@@ -698,7 +732,7 @@ mod imp {
                 let raw = tensor_as_raw(&mut outputs_slice[0], self.output_shapes[0])?;
                 parse_yolov8_single_raw_into(
                     raw,
-                    config.classes_num,
+                    self.model_classes.unwrap_or(config.classes_num),
                     config.confidence_threshold,
                     detections,
                 );
@@ -711,8 +745,10 @@ mod imp {
             };
             if out_count <= 8 {
                 let mut stack_heads = [EMPTY; 8];
-                for (i, (tensor, &shape)) in
-                    outputs_slice.iter_mut().zip(&self.output_shapes).enumerate()
+                for (i, (tensor, &shape)) in outputs_slice
+                    .iter_mut()
+                    .zip(&self.output_shapes)
+                    .enumerate()
                 {
                     stack_heads[i] = tensor_as_raw(tensor, shape)?;
                 }
@@ -720,7 +756,7 @@ mod imp {
                     &stack_heads[..out_count],
                     self.input_w,
                     self.input_h,
-                    config.classes_num,
+                    self.model_classes.unwrap_or(config.classes_num),
                     config.confidence_threshold,
                     detections,
                 );
@@ -734,7 +770,7 @@ mod imp {
                 &raw_heads,
                 self.input_w,
                 self.input_h,
-                config.classes_num,
+                self.model_classes.unwrap_or(config.classes_num),
                 config.confidence_threshold,
                 detections,
             );
@@ -860,7 +896,9 @@ mod imp {
     use super::{CameraFrame, Detection, InferTiming, InferenceConfig, ModelInputFormat, TpuError};
     use std::path::Path;
 
-    pub struct YoloModel;
+    pub struct YoloModel {
+        model_classes: Option<i32>,
+    }
     pub struct AsyncForward;
 
     impl YoloModel {
@@ -888,6 +926,10 @@ mod imp {
             ModelInputFormat::RgbPlanar
         }
 
+        pub fn model_classes(&self) -> Option<i32> {
+            self.model_classes
+        }
+
         pub fn summary(&self) -> String {
             "tpu-stub".to_string()
         }
@@ -905,7 +947,7 @@ mod imp {
 
         pub fn infer_timed_into(
             &mut self,
-            _frame: &CameraFrame,
+            _frame: &CameraFrame<impl AsRef<[u8]>>,
             _config: InferenceConfig,
             _timing: Option<&mut InferTiming>,
             _out: &mut Vec<Detection>,
@@ -915,7 +957,10 @@ mod imp {
             ))
         }
 
-        pub fn start_forward_async(&mut self, _frame: &CameraFrame) -> Result<AsyncForward, TpuError> {
+        pub fn start_forward_async(
+            &mut self,
+            _frame: &CameraFrame<impl AsRef<[u8]>>,
+        ) -> Result<AsyncForward, TpuError> {
             Err(TpuError::new(
                 "akars was built without SG2002 TPU runtime support",
             ))
@@ -998,4 +1043,41 @@ pub use imp::{AsyncForward, YoloModel};
 
 pub fn open_model(path: impl AsRef<Path>) -> Result<YoloModel, TpuError> {
     YoloModel::open(path.as_ref())
+}
+
+#[cfg(test)]
+mod class_tests {
+    #[test]
+    fn shapes_override_cli_and_reject_ambiguous_heads() {
+        for (shapes, expected) in [
+            (vec![[1, 5, 1764, 1]], Some(1)),
+            (vec![[1, 6, 1764, 1]], Some(2)),
+            (
+                vec![
+                    [1, 64, 28, 48],
+                    [1, 2, 28, 48],
+                    [1, 64, 14, 24],
+                    [1, 2, 14, 24],
+                    [1, 64, 7, 12],
+                    [1, 2, 7, 12],
+                ],
+                Some(2),
+            ),
+            (vec![[1, 64, 28, 48], [1, 1, 28, 48]], Some(1)),
+            (
+                vec![
+                    [1, 64, 28, 48],
+                    [1, 1, 28, 48],
+                    [1, 64, 14, 24],
+                    [1, 2, 14, 24],
+                ],
+                None,
+            ),
+            (vec![[1, 64, 28, 48], [1, 64, 14, 24]], None),
+            // Non-raw-head multi-output without matching 64-ch DFL reg heads must return None.
+            (vec![[1, 32, 28, 48], [1, 32, 14, 24]], None),
+        ] {
+            assert_eq!(super::infer_classes(&shapes), expected);
+        }
+    }
 }

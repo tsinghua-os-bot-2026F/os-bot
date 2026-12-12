@@ -99,6 +99,14 @@ impl Motor {
         }
     }
 
+    /// Test-only: inject consecutive encoder read failures to trip the circuit breaker.
+    #[cfg(test)]
+    pub(crate) fn mock_encoder_failures(&mut self, count: u8) {
+        for _ in 0..count {
+            self.record_encoder_outcome(false, Instant::now());
+        }
+    }
+
     /// Single source of truth for whether the chassis was last commanded to move.
     pub fn is_commanding_motion(&self) -> bool {
         self.commanding_motion
@@ -243,7 +251,9 @@ impl Motor {
     fn cmd_init(&mut self) {
         self.send_frame(CMD_INIT, &[]);
         match self.recv_frame(Duration::from_millis(500)) {
-            Ok(Some((RSP_ACK, _, _))) => eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding"),
+            Ok(Some((RSP_ACK, _, _))) => {
+                eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding")
+            }
             Ok(Some((cmd, _, _))) => {
                 eprintln!("[motor] CMD_INIT: unexpected reply 0x{cmd:02X} (not ACK)")
             }
@@ -264,7 +274,7 @@ impl Motor {
 
     fn send_paired_single_byte(&mut self, cmd: u8) {
         let mut packet = [0u8; 12];
-        for (id, frame) in packet.chunks_exact_mut(6).enumerate() {
+        for (id, frame) in packet.as_chunks_mut::<6>().0.iter_mut().enumerate() {
             let payload = [id as u8];
             frame.copy_from_slice(&[
                 FRAME_SOF0,
@@ -287,7 +297,9 @@ impl Motor {
     fn cmd_set_speeds(&mut self, left_pwm: i16, right_pwm: i16) {
         let mut packet = [0u8; 16];
         for (id, (frame, pwm)) in packet
-            .chunks_exact_mut(8)
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
             .zip([left_pwm, right_pwm])
             .enumerate()
         {
@@ -311,7 +323,10 @@ impl Motor {
         }
         let now = Instant::now();
         if let Some((last_l, last_r, sent_at)) = self.last_drive {
-            if last_l == left_pwm && last_r == right_pwm && now.duration_since(sent_at) < DRIVE_KEEPALIVE {
+            if last_l == left_pwm
+                && last_r == right_pwm
+                && now.duration_since(sent_at) < DRIVE_KEEPALIVE
+            {
                 return;
             }
         }
@@ -344,7 +359,12 @@ impl Motor {
         Self::query_encoder_port(&mut port)
     }
 
-    pub fn watch_encoder(device: &str, send_init: bool, samples: u32, interval_ms: u64) -> io::Result<()> {
+    pub fn watch_encoder(
+        device: &str,
+        send_init: bool,
+        samples: u32,
+        interval_ms: u64,
+    ) -> io::Result<()> {
         crate::pinmux::configure_for_device(device);
         let mut port = SerialPort::open(device, 115200, true)?;
         if send_init {
@@ -359,7 +379,9 @@ impl Motor {
                 Ok((reply, left, right)) => {
                     let (dl, dr) = prev.map_or((0, 0), |(pl, pr)| (left - pl, right - pr));
                     prev = Some((left, right));
-                    println!("#{i:03} reply={reply:#04x} left={left} right={right} dL={dl:+} dR={dr:+}");
+                    println!(
+                        "#{i:03} reply={reply:#04x} left={left} right={right} dL={dl:+} dR={dr:+}"
+                    );
                 }
                 Err(err) => eprintln!("#{i:03} error: {err}"),
             }

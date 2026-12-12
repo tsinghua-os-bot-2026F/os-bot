@@ -117,6 +117,11 @@ impl<'a> RawData<'a> {
     }
 
     #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
     pub fn get_f32(&self, idx: usize) -> f32 {
         match *self {
             Self::Fp32(s) => s[idx],
@@ -177,8 +182,9 @@ pub fn parse_yolov8_output_into(
         let w_row = batch_base + 2 * num_boxes;
         let h_row = batch_base + 3 * num_boxes;
 
-        if classes_num == 1 {
-            let scores = &data[batch_base + 4 * num_boxes..batch_base + 5 * num_boxes];
+        for class in 0..classes_num {
+            let start = batch_base + (4 + class) * num_boxes;
+            let scores = &data[start..start + num_boxes];
             for (index, &score) in scores.iter().enumerate() {
                 if score > confidence_threshold {
                     detections.push(Detection {
@@ -188,40 +194,12 @@ pub fn parse_yolov8_output_into(
                             w: data[w_row + index],
                             h: data[h_row + index],
                         },
-                        cls: 0,
+                        cls: class as i32,
                         score,
                         batch_idx: b as i32,
                     });
                 }
             }
-            continue;
-        }
-        for j in 0..num_boxes {
-            let mut max_score = -1.0f32;
-            let mut max_cls = 0usize;
-            for c in 0..classes_num {
-                let score = data[batch_base + (4 + c) * num_boxes + j];
-                if score > max_score {
-                    max_score = score;
-                    max_cls = c;
-                }
-            }
-
-            if max_score <= confidence_threshold {
-                continue;
-            }
-
-            detections.push(Detection {
-                bbox: Box2d {
-                    x: data[cx_row + j],
-                    y: data[cy_row + j],
-                    w: data[w_row + j],
-                    h: data[h_row + j],
-                },
-                cls: max_cls as i32,
-                score: max_score,
-                batch_idx: b as i32,
-            });
         }
     }
 }
@@ -234,7 +212,13 @@ pub fn parse_yolov8_single_raw_into(
     detections: &mut Vec<Detection>,
 ) {
     if let RawData::Fp32(slice) = tensor.data {
-        parse_yolov8_output_into(slice, tensor.shape, classes_num, confidence_threshold, detections);
+        parse_yolov8_output_into(
+            slice,
+            tensor.shape,
+            classes_num,
+            confidence_threshold,
+            detections,
+        );
         return;
     }
     detections.clear();
@@ -260,8 +244,8 @@ pub fn parse_yolov8_single_raw_into(
 
     for b in 0..batch {
         let base = b * channels * num_boxes;
-        if classes_num == 1 {
-            let score_base = base + 4 * num_boxes;
+        for class in 0..classes_num {
+            let score_base = base + (4 + class) * num_boxes;
             scan_raw_threshold(
                 tensor.data,
                 score_base,
@@ -275,37 +259,12 @@ pub fn parse_yolov8_single_raw_into(
                             w: tensor.data.get_f32(base + 2 * num_boxes + j),
                             h: tensor.data.get_f32(base + 3 * num_boxes + j),
                         },
-                        cls: 0,
+                        cls: class as i32,
                         score,
                         batch_idx: b as i32,
                     });
                 },
             );
-            continue;
-        }
-        for j in 0..num_boxes {
-            let mut max_score = -1.0f32;
-            let mut max_cls = 0usize;
-            for c in 0..classes_num {
-                let s = tensor.data.get_f32(base + (4 + c) * num_boxes + j);
-                if s > max_score {
-                    max_score = s;
-                    max_cls = c;
-                }
-            }
-            if max_score > confidence_threshold {
-                detections.push(Detection {
-                    bbox: Box2d {
-                        x: tensor.data.get_f32(base + j),
-                        y: tensor.data.get_f32(base + num_boxes + j),
-                        w: tensor.data.get_f32(base + 2 * num_boxes + j),
-                        h: tensor.data.get_f32(base + 3 * num_boxes + j),
-                    },
-                    cls: max_cls as i32,
-                    score: max_score,
-                    batch_idx: b as i32,
-                });
-            }
         }
     }
 }
@@ -337,7 +296,11 @@ pub fn parse_yolov8_raw_heads_into(
         }
         // Find matching regression head with identical spatial grid (gh, gw) and 64 DFL channels (4 * 16).
         let Some(reg_t) = tensors.iter().enumerate().find_map(|(ri, t)| {
-            (ri != ci && t.shape[0] == 1 && t.shape[1] == 64 && t.shape[2] == gh && t.shape[3] == gw)
+            (ri != ci
+                && t.shape[0] == 1
+                && t.shape[1] == 64
+                && t.shape[2] == gh
+                && t.shape[3] == gw)
                 .then_some(*t)
         }) else {
             continue;
@@ -351,47 +314,26 @@ pub fn parse_yolov8_raw_heads_into(
         let stride_x = input_w as f32 / cols as f32;
         let stride_y = input_h as f32 / rows as f32;
 
-        if classes_num == 1 {
-            scan_raw_threshold(cls_t.data, 0, grid, logit_thresh, |idx, logit| {
-                let score = 1.0 / (1.0 + (-logit.clamp(-80.0, 80.0)).exp());
-                if score <= confidence_threshold {
-                    return;
-                }
-                let bbox = decode_dfl_box(reg_t.data, idx, grid, cols, stride_x, stride_y);
-                detections.push(Detection {
-                    bbox,
-                    cls: 0,
-                    score,
-                    batch_idx: 0,
-                });
-            });
-        } else {
-            let classes_usize = classes_num as usize;
-            for idx in 0..grid {
-                let mut best_logit = f32::NEG_INFINITY;
-                let mut best_cls = 0usize;
-                for c in 0..classes_usize {
-                    let v = cls_t.data.get_f32(c * grid + idx);
-                    if v > best_logit {
-                        best_logit = v;
-                        best_cls = c;
+        for class in 0..classes_num {
+            scan_raw_threshold(
+                cls_t.data,
+                class as usize * grid,
+                grid,
+                logit_thresh,
+                |idx, logit| {
+                    let score = 1.0 / (1.0 + (-logit.clamp(-80.0, 80.0)).exp());
+                    if score <= confidence_threshold {
+                        return;
                     }
-                }
-                if best_logit <= logit_thresh {
-                    continue;
-                }
-                let score = 1.0 / (1.0 + (-best_logit.clamp(-80.0, 80.0)).exp());
-                if score <= confidence_threshold {
-                    continue;
-                }
-                let bbox = decode_dfl_box(reg_t.data, idx, grid, cols, stride_x, stride_y);
-                detections.push(Detection {
-                    bbox,
-                    cls: best_cls as i32,
-                    score,
-                    batch_idx: 0,
-                });
-            }
+                    let bbox = decode_dfl_box(reg_t.data, idx, grid, cols, stride_x, stride_y);
+                    detections.push(Detection {
+                        bbox,
+                        cls: class,
+                        score,
+                        batch_idx: 0,
+                    });
+                },
+            );
         }
     }
 }
@@ -406,12 +348,12 @@ fn decode_dfl_box(
     stride_y: f32,
 ) -> Box2d {
     let mut dist = [0.0f32; 4];
-    for side in 0..4 {
+    for (side, distance) in dist.iter_mut().enumerate() {
         let mut bins = [0.0f32; 16];
         let mut max_v = f32::NEG_INFINITY;
-        for b in 0..16 {
+        for (b, bin) in bins.iter_mut().enumerate() {
             let v = reg.get_f32((side * 16 + b) * grid + idx);
-            bins[b] = v;
+            *bin = v;
             if v > max_v {
                 max_v = v;
             }
@@ -423,7 +365,7 @@ fn decode_dfl_box(
             sum_w += w;
             acc += w * (b as f32);
         }
-        dist[side] = if sum_w > 0.0 { acc / sum_w } else { 0.0 };
+        *distance = if sum_w > 0.0 { acc / sum_w } else { 0.0 };
     }
     let col = (idx % cols) as f32;
     let row = (idx / cols) as f32;
@@ -471,12 +413,26 @@ fn scan_raw_threshold(
                 } else {
                     q_min as i32
                 };
-                for (i, &q) in slice[offset..offset + len].iter().enumerate() {
-                    if q as i32 > qi_thresh {
-                        let v = q as f32 * qscale;
-                        if v > thresh {
-                            on_hit(i, v);
+                let (blocks, tail) = slice[offset..offset + len].as_chunks::<16>();
+                let mut emit = |index, sample: i8| {
+                    let value = sample as f32 * qscale;
+                    if value > thresh {
+                        on_hit(index, value);
+                    }
+                };
+                for (block_index, block) in blocks.iter().enumerate() {
+                    if i32::from(*block.iter().max().unwrap()) <= qi_thresh {
+                        continue;
+                    }
+                    for (lane, &sample) in block.iter().enumerate() {
+                        if i32::from(sample) > qi_thresh {
+                            emit(block_index * 16 + lane, sample);
                         }
+                    }
+                }
+                for (lane, &sample) in tail.iter().enumerate() {
+                    if i32::from(sample) > qi_thresh {
+                        emit(blocks.len() * 16 + lane, sample);
                     }
                 }
             } else {
@@ -545,6 +501,103 @@ fn scan_raw_threshold(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn single_output_preserves_both_classes_in_float_and_int8() {
+        use super::{parse_yolov8_single_raw_into, RawData, RawTensor};
+        for data in [
+            RawData::Int8(&[10, 10, 4, 4, 8, 9], 0.1),
+            RawData::Fp32(&[10., 10., 4., 4., 0.8, 0.9]),
+        ] {
+            let mut dets = Vec::new();
+            parse_yolov8_single_raw_into(
+                RawTensor {
+                    shape: [1, 6, 1, 1],
+                    data,
+                },
+                2,
+                0.5,
+                &mut dets,
+            );
+            assert_eq!(dets.len(), 2);
+            assert_eq!((dets[0].cls, dets[1].cls), (0, 1));
+        }
+    }
+
+    #[test]
+    fn raw_six_head_p345_dual_class_int8_decodes_both_classes_on_same_anchor() {
+        use super::{parse_yolov8_raw_heads_into, RawData, RawTensor};
+        let mut arrays = Vec::new();
+        let mut shapes = Vec::new();
+        for stride in [8, 16, 32] {
+            let (width, height) = (384 / stride, 224 / stride);
+            let size = width * height;
+            let mut cls = vec![-80i8; size * 2];
+            cls[1] = 40;
+            cls[size + 1] = 50;
+            arrays.push(vec![0i8; 64 * size]);
+            shapes.push([1, 64, height as i32, width as i32]);
+            arrays.push(cls);
+            shapes.push([1, 2, height as i32, width as i32]);
+        }
+        let floats: Vec<Vec<_>> = arrays
+            .iter()
+            .map(|v| v.iter().map(|&x| x as f32 * 0.1).collect())
+            .collect();
+        let quant: Vec<_> = arrays
+            .iter()
+            .zip(&shapes)
+            .map(|(v, &shape)| RawTensor {
+                shape,
+                data: RawData::Int8(v, 0.1),
+            })
+            .collect();
+        let fp: Vec<_> = floats
+            .iter()
+            .zip(&shapes)
+            .map(|(v, &shape)| RawTensor {
+                shape,
+                data: RawData::Fp32(v),
+            })
+            .collect();
+        let mut actual = Vec::new();
+        let mut reference = Vec::new();
+        parse_yolov8_raw_heads_into(&quant, 384, 224, 2, 0.5, &mut actual);
+        parse_yolov8_raw_heads_into(&fp, 384, 224, 2, 0.5, &mut reference);
+        assert_eq!(actual.len(), 6);
+        for (idx, (a, b)) in actual.iter().zip(reference).enumerate() {
+            let stride = (8 << (idx / 2)) as f32;
+            assert_eq!(a.cls, (idx % 2) as i32);
+            assert_eq!(
+                (a.bbox.x, a.bbox.y, a.bbox.w, a.bbox.h, a.score),
+                (b.bbox.x, b.bbox.y, b.bbox.w, b.bbox.h, b.score)
+            );
+            assert!(
+                (a.bbox.x - 1.5 * stride).abs() < 0.01 && (a.bbox.w - 15. * stride).abs() < 0.01
+            );
+        }
+    }
+    #[test]
+    fn nms_suppresses_within_class_but_keeps_overlapping_ball_and_bucket() {
+        let ball = Detection {
+            bbox: Box2d {
+                x: 50.,
+                y: 50.,
+                w: 20.,
+                h: 20.,
+            },
+            score: 0.9,
+            ..Default::default()
+        };
+        let mut all = vec![
+            ball,
+            Detection { score: 0.7, ..ball },
+            Detection { cls: 1, ..ball },
+        ];
+        nms(&mut all, 0.5);
+        assert_eq!(all.len(), 2);
+        assert_ne!(all[0].cls, all[1].cls);
+    }
+
     use super::{cal_iou, correct_yolo_boxes, nms, parse_yolov8_output, Box2d, Detection};
 
     #[test]
@@ -762,7 +815,10 @@ mod tests {
         parse_yolov8_raw_heads_into(&heads, 512, 288, 1, 0.5, &mut out);
         assert_eq!(out.len(), 2);
 
-        let d16 = out.iter().find(|d| (d.score - 0.8808).abs() < 0.01).unwrap();
+        let d16 = out
+            .iter()
+            .find(|d| (d.score - 0.8808).abs() < 0.01)
+            .unwrap();
         // x1 = (10.5 - 2) * 16 = 136, x2 = (10.5 + 4) * 16 = 232 => cx = 184, w = 96
         // y1 = (5.5 - 3) * 16 = 40,  y2 = (5.5 + 1) * 16 = 104 => cy = 72,  h = 64
         assert!((d16.bbox.x - 184.0).abs() < 0.05, "cx={}", d16.bbox.x);
@@ -770,7 +826,10 @@ mod tests {
         assert!((d16.bbox.w - 96.0).abs() < 0.05, "w={}", d16.bbox.w);
         assert!((d16.bbox.h - 64.0).abs() < 0.05, "h={}", d16.bbox.h);
 
-        let d32 = out.iter().find(|d| (d.score - 0.9526).abs() < 0.01).unwrap();
+        let d32 = out
+            .iter()
+            .find(|d| (d.score - 0.9526).abs() < 0.01)
+            .unwrap();
         // cx = 8.5 * 32 = 272, cy = 4.5 * 32 = 144, w = 2 * 32 = 64, h = 64
         assert!((d32.bbox.x - 272.0).abs() < 0.05, "cx={}", d32.bbox.x);
         assert!((d32.bbox.y - 144.0).abs() < 0.05, "cy={}", d32.bbox.y);

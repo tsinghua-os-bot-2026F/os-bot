@@ -1,0 +1,85 @@
+# 路线 C：独立测试卡交接与验收
+
+2026-12-12。**仅供独立测试卡。已完成离线开发、联编、主机回归；六项实车门槛均待测，未获准替换赛用卡。** 原厂卡、赛用卡和项目根目录的原始启动文件均不是输出目标。没有把主机模拟或历史的 33.7 ms 当作本次实测。
+
+## 从哪里开始
+
+1. 用专用测试卡，在同一台车上固定应用 `out/app/akars`、模型和配置，先跑原内核基线。核实没有开机自启动的第二份程序抢占相机，车轮架空，确认底盘和机械臂安全。不要同时运行 `serve`、`capture`、`hunt` 和 `selfcheck`。
+2. 首次只用 **`out/phase0/starryos.uimg`**。关闭 `camera_mmap`、`latest_frame` 和 `lock_exposure`，用 `selfcheck --frames 200` 收集 UVC、JPU、copy 和等待微帧分布。没有真机数据前不要推进其他阶段。
+3. 其余镜像均是隔离的离线候选，不是已验证升级。按实测瓶颈选 `out/c1/starryos.uimg`（加曝光、增益、白平衡）或 `out/c2a/starryos.uimg`（累加 FID 和 JPU 优化）。`out/c2b/starryos.uimg` 额外支持只读共享，只有 Phase 0 的 `copy_avg >= 0.8 ms` 且 C-1、C-2a 经测试卡稳定验收后才试。低于阈值不启用。C-2c 按规格延期；没有 VPSS 或内核采集线程。
+4. A/B 时两侧用同一个二进制、模型、TOML、光照和场景。不同实验组分别留档。对照 mmap 时两侧都设置 `camera_mmap=true` 并关闭 `latest_frame`；老内核退回同步 ioctl 4。不能拿后台线程的队列等待时间对比直接采集耗时。
+
+## 构建及证据
+
+- 源码：`tgoskits` 固定 `88d98bd140358a947dc5baab2d6feb69e27b8e72`，`sg200x-bsp` 固定 `222ae7d8ec7da98bd3b393b8528ac7310b1508ae`。两仓均为独立检出，工作目录是 C-2b 完整源码。内核通过 Cargo 本地路径加载同级 BSP。除本地依赖与锁文件，仅改相机、设备映射、UVC 会话、JPU 解码与内存池。未修改启动链、文件系统、调度、网络、PWM 或 TPU 驱动。
+- `patches/<阶段>-<仓库>.patch` 各自相对原始提交，**不叠加**。`build.sh` 用 `git archive` 从指定基线在独立 Linux 临时构建目录还原，然后应用对应补丁，不使用未导出的工作树改动。若修改内核或 BSP 源码，需先将对应 `git diff --output=../patches/c2b-仓库名.patch` 从各仓库根目录重新导出，再联编。不要将 `WS_C_BUILD` 指向有个人文件的目录。
+- 本机 GHCR 官方容器两次下载中断，实际用 WSL Ubuntu、仓库锁定的 `nightly-2026-05-28`、本机玄铁 musl 工具链、Clang 21、u-boot-tools 和 dtc。未声称复现官方容器环境。目标板配置是 `riscv64gc-unknown-none-elf`，`cargo starry build` 实际生成 `riscv64gc-unknown-linux-musl/release/starryos.uimg`。玄铁应用动态解释器为 `/lib/ld-musl-riscv64v0p7_xthead.so.1`，需要 `libcviruntime.so`、`libgcc_s.so.1` 和 `libc.so`。
+- 4 个镜像均已用 `mkimage`、`dumpimage` 核对 RISC-V、加载和入口地址 `0x80200000` 及内部 SHA256。单个文件 13,259,344 至 13,267,536 字节。`out/SHA256SUMS` 包含本次 4 个镜像、应用及 8 份补丁的 SHA256；重新构建会改变 FIT 时间戳，请单独归档新哈希。根目录基线内核 SHA256 为 `efcd2d0b40fdd8bca133b7317caada7f473bbe781ef8c4644a0adac67080feab`。
+- 本机验证：应用 181 项通过（串行和默认并发均复跑过；首次并行联编时一个后台时序测试超时）；驱动模拟 4 项、A/B 日志检查 3 项通过。内核 Clippy 17/17 通过，最终版另跑 `sg2002` 定向检查和格式检查。BSP `cargo check` 通过，Clippy 仍有上游既有的两处 `abs_diff` 和两处缓存函数安全文档警告；其他依赖的未使用项警告未修改。见 `out/` 中日志。主机验证不模拟 JPU 寄存器执行、真实 USB 事务、物理缓存或启动过程。
+
+本机 WSL 在 `workstream-c` 下运行，构建脚本不访问卡。首次在其他环境运行需先准备上述两个指定提交的源码、Rust 工具链及交叉编译器、Clang、`mkimage`、`dumpimage`、`dtc`、`flock` 和应用的 TPU SDK 子模块。
+
+```bash
+sha256sum -c out/SHA256SUMS
+bash verify-fit.sh out/phase0/starryos.uimg
+cargo +stable test --manifest-path verify/Cargo.toml --locked
+python3 -B -m unittest discover -s verify -p test_ab.py
+export AKARS_TOOLCHAIN_DIR="$HOME/.cache/Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.4.0"
+bash build.sh phase0
+cd ../akars
+cargo +stable test --locked -- --test-threads=1
+AKARS_OUTPUT_DIR=../workstream-c/out/app bash scripts/race-cross.sh
+```
+
+## 八项自审
+
+1. **EP0**：取描述符中真实 VC 接口和实体。模式、优先级均 1 B；曝光检查 D3、4 B LE；按 `GET_RES` 试手动和快门优先，再退自动。增益和亮度按设备范围处理；白平衡先取样再关闭自动。模拟覆盖非默认实体、超过 16 位的曝光和增益钳位。
+2. **控制失败**：可选 VC 请求失败只警告，返回确认生效的标志；不把 STALL/Timeout 透传给 open 或采集。流本身的枚举、协商、DMA 错误仍会报错。`ioctl 5/6` 非负只代表受理，不代表全部锁定。
+3. **重连**：内核保存 `tune`、已采样的实际色温，重建会话和重协商后重施。`camera before tuning` 在应用重新调参前打印；不要以重新设置后的状态代替重连证据。切换到不同分辨率的相机时应重新打开应用。
+4. **ABI 和指针**：1 至 4 原命令不变。6 通过 `VmPtr::vm_read` 读取 16 B，7 通过 `vm_write` 写入 64 B，8 写 24 B 元数据。规格的 `CameraDiag` 示例有 4 个 u64 和 9 个 u32，字段净长 68 B，按 RV64 C 布局为 72 B。为满足固定 64 B，实际顺序为 4 个 u64（累计帧数和 3 段累计耗时）、6 个 u32（3 段最近耗时和 3 个异常计数）、偏移 56/58 的两个 u16（14 位微帧差和标志）、偏移 60 的 u32 曝光。两端有编译期大小/偏移检查及字段比对。第三方工具须按实际 ABI 解析。
+5. **JPU 容量**：池对齐 16 KiB，262,144 + 622,592 = 884,736 B，不超过 1 MiB。拒绝超大输入、越界扫描和过大输出。填充 `min(len+512, capacity)` 并据此 clean、设 BBC 末址、写指针和页数。覆盖 255/256/257 B 及容量边缘。25 ms 单调时钟限于解码完成轮询，不是 USB 全链路超时。
+6. **地址稳定**：C-2a 起固定预分配，出错只做 START_INIT 和状态清除，不释放 decoder。C-2b 持有独占映射，限制取帧线程，防止另一条 ioctl 4 覆盖帧；`munmap` 后解除限制。用户态核对序号、偏移、格式、尺寸与边界，只消费 I422。
+7. **缓存**：使用 `PhysicalCached`、`PROT_READ | MAP_SHARED`，限制改权限和映射扩展。映射交付前通过 BSP 的 `dcache_invalidate_after_dma` 执行 `dcache.ciall` 和 `fence rw,rw`，未删 DWC2 缓存操作。开启映射必须在真机检查双分辨率、旧帧和撕裂。
+8. **单核**：仍在调用者上下文和同一把相机锁下完成采集、解码、交付。应用打开 mmap 时禁用 `Latest` 后台线程，同步借用到 TPU 预处理和桶检测，下一次取帧前结束借用。Bulk 与 Isoch 的同 FID 新帧需以 SOI 开始且距上次 EOF 至少 32 微帧；保留 JPEG 长度及 SOI/EOI 检查。
+
+## 独立卡实测与回退
+
+确认**物理测试卡**身份、FAT32 第一分区和剩余容量，预留原内核与候选并存空间。首次在该分区备份 `starryos.uimg` 为 `starryos.uimg.orig`，不要覆盖已有备份；对照哈希后仅替换 `starryos.uimg`，同步、复核再安全卸载。禁止修改 `fip.bin`、`boot_cmd.txt` 或设备树。将 `out/app/akars` 以 `/root/akars-c` 独立路径部署到测试卡根文件系统，确认可执行。任何异常先停止试验，把同卡 `.orig` 恢复为 `starryos.uimg` 并同步，或直接换回隔离的已验证卡。U-Boot 临时启动备份见原规格 §6.3。
+
+在现有 `[chassis]` 中设置参数，不要重复添加表头。旧配置全部兼容。C-1 锁定试验可用：
+
+```toml
+lock_exposure = true
+cam_exposure_100us = 0
+cam_gain = 0
+cam_wb_temp_k = 0
+camera_mmap = false
+latest_frame = false
+```
+
+全零细调先自动预热 6 帧，再走 ioctl 5（80 即 8 ms，快照现场色温）。有任一细调值时先走 6；老内核回退 5 或原相机行为。先拍 3 张复查亮度，偏暗可试 100、120 和适量增益；建议不超过 12 ms。指定色温可试 4500。标志 bit0/1/2 对应曝光锁、白平衡锁、恒帧率，`0x7` 表示三项均确认，`exp` 单位为 100 µs。日志中的均值、异常计数是本次取样增量，`before tuning` 是设置前累计快照。
+
+在板端 shell 逐项执行，按实际文件修改模型路径。保存完整串口日志，断电前将 `/run` 下文件导出。未准备好场地时不要启动 `hunt`。
+
+```sh
+MODEL=/root/tennis384-raw.cvimodel
+/root/akars-c selfcheck "$MODEL" --frames 60
+/root/akars-c selfcheck "$MODEL" --frames 200
+/root/akars-c selfcheck "$MODEL" --frames 60 --soak-secs 600
+/root/akars-c capture --burst 3 --out /run/light.jpg
+/root/akars-c capture --burst 10 --bucket --out /run/turn.jpg
+/root/akars-c capture --bucket --out /run/near.jpg
+/root/akars-c capture --bucket --out /run/middle.jpg
+/root/akars-c capture --bucket --out /run/far.jpg
+```
+
+六项均需人工签核，当前全部未执行：
+
+1. 断电 5 秒后冷启动，重复 3 次，逐次正常进 shell、首次打开成功、无 panic。记录底盘 ACK 和机械臂 PRAD。
+2. 连续 600 秒取流并缓慢改变光照，接近 30 fps，零卡死、重启、连续 EIO、重协商及 JPU 复位。核对串口与 `seconds`、帧数、P50/P95、超两周期帧间隔计数。
+3. 允许时热拔插后确认恢复，不能拔插则在锁定后独立开关设备 10 次。对比调参前状态和锁定色温，确认重施；反复开关不等于真实 USB 重枚举。
+4. 同条件在两个内核上执行 200 帧及完整实车轮，使用未占用的新日志路径，如 `AKARS_TRACE=/run/trace.csv /root/akars-c hunt "$MODEL" --motor /dev/ttyS1 --arm /dev/ttyS2`。两项 P95 均需下降至少 20%，目标 18 ms；连续阻塞取流可能受正常 33 ms 帧周期限制，不得替换基线或仅选有利样本。静止、转动、完整带球场景分别 60 秒，重复三次。
+5. 核实旋转抓拍 10 张的球边缘和亮度，保存近中远三组 H/S/V 与面积，检查桶色漂移和曝光。两款相机分别留档。
+6. 关闭新特性，基线和候选各跑 1 m 单球 10 轮（覆盖规格 5 轮和 `RACE-PLAN` §5 的更严要求），核对原速视频、有效入桶率不降且耗时不增。另测旧应用配新内核、新应用配旧内核。留存卡号、光照、模型/配置/应用/内核 SHA256、每轮时间和日志。
+
+将原始日志按实验组放在 `evidence/baseline/{200.log,trace.csv}` 和 `evidence/candidate/{boot1.log,boot2.log,boot3.log,soak.log,200.log,trace.csv}`。每份 `.log` 恰好包含一次完整自检。候选 soak 应使用锁曝光配置。执行 `python3 check_ab.py evidence`；C-2b 映射组加 `--mmap`。该工具只检查可量化子集，缺记录时返回非零。它不核实物理断电、现场条件、真实入桶、版本一致性或真实卡剩余空间，**不授权合入**。

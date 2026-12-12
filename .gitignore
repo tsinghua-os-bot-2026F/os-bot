@@ -9,11 +9,17 @@ akars/toolchains/.cache/
 akars/toolchains/.extract.*/
 akars/toolchains/xuantie-*/
 
-# OS / editor noise
+# Workstream C upstream checkouts & local verification build cache
+# (reproducible from pinned commits + workstream-c/patches/*.patch)
+workstream-c/tgoskits/
+workstream-c/sg200x-bsp/
+workstream-c/verify/target/
+
+# Python & OS / editor noise
+**/__pycache__/
+*.py[cod]
 .DS_Store
 Thumbs.db
 
 # Local handoff files (patch, Git bundle, optional board binaries)
 /delivery/
-__pycache__/
-*.py[cod]

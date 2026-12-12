@@ -30,26 +30,32 @@ fn bench(label: &str, mut work: impl FnMut()) {
     for _ in 0..30 {
         work();
     }
-    let mut samples = [0u64; 300];
+    let mut best_p50 = u64::MAX;
+    let mut best_p95 = u64::MAX;
     let before = COUNT.load(Ordering::Relaxed);
-    for sample in &mut samples {
-        let start = Instant::now();
-        work();
-        *sample = start.elapsed().as_nanos() as u64;
+    for _ in 0..3 {
+        let mut samples = [0u64; 300];
+        for sample in &mut samples {
+            let start = Instant::now();
+            work();
+            *sample = start.elapsed().as_nanos() as u64;
+        }
+        samples.sort_unstable();
+        if samples[149] < best_p50 {
+            best_p50 = samples[149];
+            best_p95 = samples[284];
+        }
     }
     let allocs = COUNT.load(Ordering::Relaxed) - before;
-    samples.sort_unstable();
+    assert_eq!(allocs, 0, "{label} allocated");
     println!(
         "{label:34} allocs/300={allocs:<4} p50={:>7.1} us  p95={:>7.1} us",
-        samples[149] as f64 / 1000.0,
-        samples[284] as f64 / 1000.0
+        best_p50 as f64 / 1000.0,
+        best_p95 as f64 / 1000.0
     );
 }
 
-fn make_raw6(
-    w: usize,
-    h: usize,
-) -> (
+type RawHeads = (
     Vec<i8>,
     Vec<i8>,
     Vec<i8>,
@@ -57,26 +63,39 @@ fn make_raw6(
     Vec<i8>,
     Vec<i8>,
     [usize; 6],
-) {
-    let (gw0, gh0) = (w / 4, h / 4);
+);
+
+fn make_raw6(w: usize, h: usize, stride0: usize, classes: usize) -> RawHeads {
+    let (gw0, gh0) = (w / stride0, h / stride0);
     let (gw1, gh1) = (w / 16, h / 16);
     let (gw2, gh2) = (w / 32, h / 32);
     let (n0, n1, n2) = (gw0 * gh0, gw1 * gh1, gw2 * gh2);
-    let mut cls0 = vec![-80i8; n0];
+    let mut cls0 = vec![-80i8; n0 * classes];
     let mut reg0 = vec![-20i8; 64 * n0];
-    let mut cls1 = vec![-80i8; n1];
+    let mut cls1 = vec![-80i8; n1 * classes];
     let mut reg1 = vec![-20i8; 64 * n1];
-    let mut cls2 = vec![-80i8; n2];
+    let mut cls2 = vec![-80i8; n2 * classes];
     let mut reg2 = vec![-20i8; 64 * n2];
     for i in [n0 / 3, n0 / 3 + 1] {
         cls0[i] = 45;
         reg0[i] = 60;
     }
+    if classes == 2 {
+        cls0[n0 + n0 / 3] = 45;
+    }
     cls1[n1 / 2] = 55;
     reg1[n1 / 2] = 60;
     cls2[n2 / 2] = 60;
     reg2[n2 / 2] = 60;
-    (cls0, reg0, cls1, reg1, cls2, reg2, [gw0, gh0, gw1, gh1, gw2, gh2])
+    (
+        cls0,
+        reg0,
+        cls1,
+        reg1,
+        cls2,
+        reg2,
+        [gw0, gh0, gw1, gh1, gw2, gh2],
+    )
 }
 
 fn main() {
@@ -153,29 +172,70 @@ fn main() {
 
     let mut vision = BucketVision::default();
     bench("bucket_swar_lut_empty_i422", || {
-        black_box(vision.detect(black_box(&bg_frame), 640, 360, PlanarFormat::I422, 1000, None));
+        black_box(vision.detect(
+            black_box(&bg_frame),
+            640,
+            360,
+            PlanarFormat::I422,
+            1000,
+            None,
+        ));
     });
     bench("bucket_swar_lut_hit_i422", || {
-        black_box(vision.detect(black_box(&hit_frame), 640, 360, PlanarFormat::I422, 1000, None));
+        black_box(vision.detect(
+            black_box(&hit_frame),
+            640,
+            360,
+            PlanarFormat::I422,
+            1000,
+            None,
+        ));
     });
 
     let mut dets: Vec<Detection> = Vec::with_capacity(64);
-    for (label, w, h) in [
-        ("decode_raw6_int8_512x288_9936", 512usize, 288usize),
-        ("decode_raw6_int8_384x224_5628", 384usize, 224usize),
-        ("decode_raw6_int8_320x192_4140", 320usize, 192usize),
+    for (label, w, h, stride0, classes) in [
+        ("decode_raw6_p345_2cls_int8_384", 384usize, 224usize, 8usize, 2usize),
+        ("decode_raw6_p345_2cls_int8_320", 320usize, 192usize, 8usize, 2usize),
+        ("decode_raw6_int8_512x288_9936", 512usize, 288usize, 4usize, 1usize),
+        ("decode_raw6_int8_384x224_5628", 384usize, 224usize, 4usize, 1usize),
+        ("decode_raw6_int8_320x192_4140", 320usize, 192usize, 4usize, 1usize),
     ] {
-        let (cls0, reg0, cls1, reg1, cls2, reg2, g) = make_raw6(w, h);
+        let (cls0, reg0, cls1, reg1, cls2, reg2, g) = make_raw6(w, h, stride0, classes);
         let heads = [
-            RawTensor { data: RawData::Int8(&reg0, 0.1), shape: [1, 64, g[1] as i32, g[0] as i32] },
-            RawTensor { data: RawData::Int8(&cls0, 0.05), shape: [1, 1, g[1] as i32, g[0] as i32] },
-            RawTensor { data: RawData::Int8(&reg1, 0.1), shape: [1, 64, g[3] as i32, g[2] as i32] },
-            RawTensor { data: RawData::Int8(&cls1, 0.05), shape: [1, 1, g[3] as i32, g[2] as i32] },
-            RawTensor { data: RawData::Int8(&reg2, 0.1), shape: [1, 64, g[5] as i32, g[4] as i32] },
-            RawTensor { data: RawData::Int8(&cls2, 0.05), shape: [1, 1, g[5] as i32, g[4] as i32] },
+            RawTensor {
+                data: RawData::Int8(&reg0, 0.1),
+                shape: [1, 64, g[1] as i32, g[0] as i32],
+            },
+            RawTensor {
+                data: RawData::Int8(&cls0, 0.05),
+                shape: [1, classes as i32, g[1] as i32, g[0] as i32],
+            },
+            RawTensor {
+                data: RawData::Int8(&reg1, 0.1),
+                shape: [1, 64, g[3] as i32, g[2] as i32],
+            },
+            RawTensor {
+                data: RawData::Int8(&cls1, 0.05),
+                shape: [1, classes as i32, g[3] as i32, g[2] as i32],
+            },
+            RawTensor {
+                data: RawData::Int8(&reg2, 0.1),
+                shape: [1, 64, g[5] as i32, g[4] as i32],
+            },
+            RawTensor {
+                data: RawData::Int8(&cls2, 0.05),
+                shape: [1, classes as i32, g[5] as i32, g[4] as i32],
+            },
         ];
         bench(label, || {
-            parse_yolov8_raw_heads_into(black_box(&heads), w as i32, h as i32, 1, 0.5, &mut dets);
+            parse_yolov8_raw_heads_into(
+                black_box(&heads),
+                w as i32,
+                h as i32,
+                classes as i32,
+                0.5,
+                &mut dets,
+            );
             black_box(&dets);
         });
     }

@@ -40,6 +40,13 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ChassisConfig {
+    pub vel_pi_kp: f32,
+    pub vel_pi_ki: f32,
+    pub target_v_far_mm_s: f32,
+    pub target_v_near_mm_s: f32,
+    pub reverse_brake_ms: u64,
+    pub reverse_brake_speed: i32,
+    pub reverse_brake_min_v_mm_s: f32,
     /// 参考帧宽度,像素类阈值以此为基准按分辨率缩放。
     pub pd_kp: f32,
     pub pd_kd: f32,
@@ -64,6 +71,10 @@ pub struct ChassisConfig {
     pub async_tpu: bool,
     /// 是否向相机驱动尝试锁定曝光/白平衡 (ioctl cmd 5, 老内核自动忽略)。
     pub lock_exposure: bool,
+    pub cam_exposure_100us: u32,
+    pub cam_gain: u16,
+    pub cam_wb_temp_k: u16,
+    pub camera_mmap: bool,
     /// 编码器真实速度运动学制动减速度 (mm/s²), 0 = 关闭 (退回面积前瞻)。
     pub brake_decel_mm_s2: f32,
     /// 编码器判定车身已物理停稳的速度门限 (mm/s)。
@@ -120,6 +131,13 @@ pub struct ChassisConfig {
 impl Default for ChassisConfig {
     fn default() -> Self {
         Self {
+            vel_pi_kp: 0.0,
+            vel_pi_ki: 0.0,
+            target_v_far_mm_s: 0.0,
+            target_v_near_mm_s: 0.0,
+            reverse_brake_ms: 0,
+            reverse_brake_speed: 0,
+            reverse_brake_min_v_mm_s: 280.0,
             pd_kp: 0.0,
             pd_kd: 0.0,
             multi_ball: false,
@@ -136,6 +154,10 @@ impl Default for ChassisConfig {
             explore_drive_ms: 550,
             async_tpu: false,
             lock_exposure: false,
+            cam_exposure_100us: 0,
+            cam_gain: 0,
+            cam_wb_temp_k: 0,
+            camera_mmap: false,
             brake_decel_mm_s2: 0.0,
             stop_v_mm_s: 35.0,
             arena_map: false,
@@ -272,6 +294,27 @@ pub enum BucketColor {
     Green,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketVisionMode {
+    #[default]
+    Hsv,
+    Hybrid,
+}
+
+impl BucketVisionMode {
+    pub fn active(self, classes: Option<i32>) -> bool {
+        self == Self::Hybrid && classes.is_some_and(|count| count >= 2)
+    }
+    pub fn description(self, classes: Option<i32>) -> &'static str {
+        match (self, self.active(classes)) {
+            (Self::Hsv, _) => "hsv",
+            (_, true) => "hybrid (active)",
+            _ => "hybrid -> hsv (no bucket class)",
+        }
+    }
+}
+
 /// 追桶/放桶参数:是否追桶、目标颜色、两级趋近速度、中心死区、找桶与放球时序。
 ///
 /// 闭环比追球简单得多(桶是静止大目标),所以这里的值大多沿用参考实现;换颜色、
@@ -279,6 +322,17 @@ pub enum BucketColor {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct BucketConfig {
+    pub vision_mode: BucketVisionMode,
+    pub yolo_conf: f32,
+    pub yolo_handoff_area: f32,
+    pub yolo_color_verify: bool,
+    pub yolo_min_color_ratio: f32,
+    pub instant_stop_release: bool,
+    pub min_brake_ms: u64,
+    pub prior_turn_deg: f32,
+    pub prior_turn_speed: i32,
+    pub prior_decel_deg: f32,
+    pub transport_verify_ms: u64,
     /// 抓到球后是否进入“追桶 → 放球”循环;false 退回旧行为(抓完原地松爪再追球)。
     pub chase_bucket: bool,
     /// 目标桶色:只写颜色名,色相窗口那种内情不进配置文件。
@@ -340,6 +394,17 @@ pub struct BucketConfig {
 impl Default for BucketConfig {
     fn default() -> Self {
         Self {
+            vision_mode: BucketVisionMode::Hsv,
+            yolo_conf: 0.45,
+            yolo_handoff_area: 0.55,
+            yolo_color_verify: false,
+            yolo_min_color_ratio: 0.12,
+            instant_stop_release: false,
+            min_brake_ms: 60,
+            prior_turn_deg: 0.0,
+            prior_turn_speed: 0,
+            prior_decel_deg: 30.0,
+            transport_verify_ms: 0,
             chase_bucket: true,
             initial_search_dir: GrabTurnDirection::Right,
             hint_interval_frames: 0,
@@ -376,6 +441,10 @@ impl Default for BucketConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct ArmConfig {
+    pub brake_lower_finish_area: f32,
+    pub clamp_early_poll_ms: u64,
+    pub clamp_early_interval_ms: u64,
+    pub clamp_stall_delta_pulse: i32,
     /// 爪子张开角度(舵机2)。
     pub id2_angle_open: f32,
     /// 爪子闭合角度(舵机2)。
@@ -431,6 +500,10 @@ pub struct ArmConfig {
 impl Default for ArmConfig {
     fn default() -> Self {
         Self {
+            brake_lower_finish_area: 0.0,
+            clamp_early_poll_ms: 0,
+            clamp_early_interval_ms: 25,
+            clamp_stall_delta_pulse: 12,
             id2_angle_open: ID2_ANGLE_OPEN,
             id2_angle_close: ID2_ANGLE_CLOSE,
             angle_max: ANGLE_MAX,
@@ -579,6 +652,183 @@ pub fn load(path: &Path) -> Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workstream_b_defaults_are_safe_off() {
+        let cfg = super::BucketConfig::default();
+        assert_eq!(cfg.vision_mode, super::BucketVisionMode::Hsv);
+        assert_eq!(
+            (
+                cfg.yolo_conf,
+                cfg.yolo_handoff_area,
+                cfg.yolo_color_verify,
+                cfg.yolo_min_color_ratio
+            ),
+            (0.45, 0.55, false, 0.12)
+        );
+    }
+    #[test]
+    fn bucket_vision_mode_parses_and_rejects_invalid() {
+        for (value, mode) in [
+            ("hsv", super::BucketVisionMode::Hsv),
+            ("hybrid", super::BucketVisionMode::Hybrid),
+        ] {
+            let text = format!("[bucket]\nvision_mode='{value}'");
+            assert_eq!(
+                super::parse_config(&text).unwrap().0.bucket.vision_mode,
+                mode
+            );
+        }
+        assert!(super::parse_config("[bucket]\nvision_mode='invalid'").is_err());
+    }
+    #[test]
+    fn workstream_b_profiles_match_spec() {
+        let cases = [
+            (
+                include_str!("../profiles/01-safe-baseline.toml"),
+                super::BucketVisionMode::Hsv,
+                0.45f32,
+                0.55f32,
+                false,
+                0.12f32,
+            ),
+            (
+                include_str!("../profiles/02-prelim-fast.toml"),
+                super::BucketVisionMode::Hybrid,
+                0.45f32,
+                0.55f32,
+                false,
+                0.12f32,
+            ),
+            (
+                include_str!("../profiles/03-finals-10ball.toml"),
+                super::BucketVisionMode::Hybrid,
+                0.50f32,
+                0.55f32,
+                true,
+                0.12f32,
+            ),
+            (
+                include_str!("../profiles/race-card.toml"),
+                super::BucketVisionMode::Hsv,
+                0.45f32,
+                0.55f32,
+                false,
+                0.12f32,
+            ),
+        ];
+        for (text, mode, conf, handoff, verify, min_ratio) in cases {
+            let (cfg, ignored) = super::parse_config(text).unwrap();
+            assert!(ignored.is_empty(), "{ignored:?}");
+            assert_eq!(cfg.bucket.vision_mode, mode);
+            assert_eq!(cfg.bucket.yolo_conf, conf);
+            assert_eq!(cfg.bucket.yolo_handoff_area, handoff);
+            assert_eq!(cfg.bucket.yolo_color_verify, verify);
+            assert_eq!(cfg.bucket.yolo_min_color_ratio, min_ratio);
+        }
+    }
+
+    #[test]
+    fn workstream_a_defaults_are_safe_off() {
+        let (cfg, unknown) = super::parse_config("").unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(cfg.chassis.vel_pi_kp, 0.0);
+        assert_eq!(cfg.chassis.vel_pi_ki, 0.0);
+        assert_eq!(cfg.chassis.target_v_far_mm_s, 0.0);
+        assert_eq!(cfg.chassis.target_v_near_mm_s, 0.0);
+        assert_eq!(cfg.chassis.reverse_brake_ms, 0);
+        assert_eq!(cfg.chassis.reverse_brake_speed, 0);
+        assert_eq!(cfg.chassis.reverse_brake_min_v_mm_s, 280.0);
+        assert_eq!(cfg.arm.brake_lower_finish_area, 0.0);
+        assert_eq!(cfg.arm.clamp_early_poll_ms, 0);
+        assert_eq!(cfg.arm.clamp_early_interval_ms, 25);
+        assert_eq!(cfg.arm.clamp_stall_delta_pulse, 12);
+        assert!(!cfg.bucket.instant_stop_release);
+        assert_eq!(cfg.bucket.min_brake_ms, 60);
+        assert_eq!(cfg.bucket.prior_turn_deg, 0.0);
+        assert_eq!(cfg.bucket.prior_turn_speed, 0);
+        assert_eq!(cfg.bucket.prior_decel_deg, 30.0);
+        assert_eq!(cfg.bucket.transport_verify_ms, 0);
+    }
+    #[test]
+    fn workstream_a_profiles_match_spec() {
+        let docs = [
+            include_str!("../profiles/01-safe-baseline.toml"),
+            include_str!("../profiles/02-prelim-fast.toml"),
+            include_str!("../profiles/03-finals-10ball.toml"),
+        ];
+        for (index, text) in docs.into_iter().enumerate() {
+            let values: toml::Value = text.parse().unwrap();
+            assert_eq!(values["chassis"]["use_encoder_odom"].as_bool(), Some(false));
+            assert_eq!(
+                values["chassis"]["vel_pi_kp"].as_float(),
+                Some([0.0, 0.045, 0.045][index])
+            );
+            assert_eq!(
+                values["chassis"]["vel_pi_ki"].as_float(),
+                Some([0.0, 0.025, 0.025][index])
+            );
+            assert_eq!(
+                values["chassis"]["target_v_far_mm_s"].as_float(),
+                Some([0.0, 680.0, 650.0][index])
+            );
+            assert_eq!(
+                values["chassis"]["target_v_near_mm_s"].as_float(),
+                Some([0.0, 180.0, 180.0][index])
+            );
+            assert_eq!(
+                values["chassis"]["reverse_brake_ms"].as_integer(),
+                Some([0, 45, 45][index])
+            );
+            assert_eq!(
+                values["chassis"]["reverse_brake_speed"].as_integer(),
+                Some([0, 30, 30][index])
+            );
+            assert_eq!(
+                values["chassis"]["reverse_brake_min_v_mm_s"].as_float(),
+                Some([280.0, 280.0, 280.0][index])
+            );
+            assert_eq!(
+                values["arm"]["brake_lower_finish_area"].as_float(),
+                Some([0.0, 0.34, 0.34][index])
+            );
+            assert_eq!(
+                values["arm"]["clamp_early_poll_ms"].as_integer(),
+                Some([0, 140, 140][index])
+            );
+            assert_eq!(
+                values["arm"]["clamp_early_interval_ms"].as_integer(),
+                Some([25, 25, 25][index])
+            );
+            assert_eq!(
+                values["arm"]["clamp_stall_delta_pulse"].as_integer(),
+                Some([12, 12, 12][index])
+            );
+            assert_eq!(
+                values["bucket"]["instant_stop_release"].as_bool(),
+                Some([false, true, true][index])
+            );
+            assert_eq!(
+                values["bucket"]["min_brake_ms"].as_integer(),
+                Some([60, 60, 60][index])
+            );
+            assert_eq!(
+                values["bucket"]["prior_turn_deg"].as_float(),
+                Some([0.0, 0.0, 0.0][index])
+            );
+            assert_eq!(
+                values["bucket"]["prior_turn_speed"].as_integer(),
+                Some([0, 55, 55][index])
+            );
+            assert_eq!(
+                values["bucket"]["prior_decel_deg"].as_float(),
+                Some([30.0, 30.0, 30.0][index])
+            );
+            assert_eq!(
+                values["bucket"]["transport_verify_ms"].as_integer(),
+                Some([0, 450, 450][index])
+            );
+        }
+    }
     use super::{get, BucketColor, BucketConfig, Config, GrabTurnDirection};
 
     /// 缺省字段回退到内置默认,给出的字段生效。
@@ -684,19 +934,31 @@ turn_pulse_speed = 33
     #[test]
     fn all_round3_profiles_parse_with_zero_unknown_keys() {
         for (name, text) in [
-            ("01-safe-baseline", include_str!("../profiles/01-safe-baseline.toml")),
-            ("02-prelim-fast", include_str!("../profiles/02-prelim-fast.toml")),
-            ("03-finals-10ball", include_str!("../profiles/03-finals-10ball.toml")),
+            (
+                "01-safe-baseline",
+                include_str!("../profiles/01-safe-baseline.toml"),
+            ),
+            (
+                "02-prelim-fast",
+                include_str!("../profiles/02-prelim-fast.toml"),
+            ),
+            (
+                "03-finals-10ball",
+                include_str!("../profiles/03-finals-10ball.toml"),
+            ),
         ] {
             let (cfg, ignored) =
                 super::parse_config(text).unwrap_or_else(|e| panic!("{name} parse failed: {e}"));
+            assert!(ignored.is_empty(), "{name} has unknown keys: {ignored:?}");
             assert!(
-                ignored.is_empty(),
-                "{name} has unknown keys: {ignored:?}"
+                cfg.chassis.latest_frame,
+                "{name} should enable latest_frame"
             );
-            assert!(cfg.chassis.latest_frame, "{name} should enable latest_frame");
             assert!(cfg.chassis.async_tpu, "{name} should enable async_tpu");
-            assert!(cfg.arm.grab_verify, "{name} should keep grab_verify enabled");
+            assert!(
+                cfg.arm.grab_verify,
+                "{name} should keep grab_verify enabled"
+            );
         }
     }
 }

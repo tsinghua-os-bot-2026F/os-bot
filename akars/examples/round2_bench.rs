@@ -80,7 +80,7 @@ fn main() {
         let input = black_box(&data).to_vec();
         #[cfg(not(round_one))]
         let input = black_box(&data);
-        black_box(decode(&input));
+        black_box(decode(input.as_slice()));
     });
     println!(
         "result {:?} {:?} {:016x}",

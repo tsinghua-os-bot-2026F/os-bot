@@ -8,6 +8,11 @@
 
 # ── 底盘运动:直线锁定 / 修正脉冲 / 接近速度分级 / 搜索与后退 ──
 [chassis]
+lock_exposure = false
+cam_exposure_100us = 0
+cam_gain = 0
+cam_wb_temp_k = 0
+camera_mmap = false
 reference_frame_width = 640.0 # 像素类阈值以此为基准按分辨率缩放
 center_margin = 50            # 基础中心死区(像素),偏离中心在此内视为已居中
 margin_proximity_gain = 2.0   # 中心死区随接近放大的系数

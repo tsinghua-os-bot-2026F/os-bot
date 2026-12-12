@@ -1,0 +1,19 @@
+FIT description: StarryOS for AKA-00-SG2002
+Created:         Sat Dec 12 19:17:05 2026
+ Image 0 (kernel)
+  Description:  StarryOS kernel
+  Created:      Sat Dec 12 19:17:05 2026
+  Type:         Kernel Image
+  Compression:  uncompressed
+  Data Size:    13262752 Bytes = 12951.91 KiB = 12.65 MiB
+  Architecture: RISC-V
+  OS:           Linux
+  Load Address: 0x80200000
+  Entry Point:  0x80200000
+  Hash algo:    sha256
+  Hash value:   1a68551cb3bd1f8e8c96021c9da8966498210b099e9763edb92954fa0d832e62
+ Default Configuration: 'config'
+ Configuration 0 (config)
+  Description:  StarryOS SG2002
+  Kernel:       kernel
+Verified kernel payload: 1a68551cb3bd1f8e8c96021c9da8966498210b099e9763edb92954fa0d832e62

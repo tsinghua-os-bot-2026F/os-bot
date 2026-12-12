@@ -117,7 +117,7 @@ pub async fn serve(config: WebConfig) -> io::Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     axum::serve(listener, app)
         .await
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))
+        .map_err(io::Error::other)
 }
 
 async fn index() -> Html<&'static str> {
