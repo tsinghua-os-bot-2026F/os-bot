@@ -26,6 +26,17 @@ class CompareTests(unittest.TestCase):
         self.assertIn(old, body)
         path.write_text(body.replace(old, new), encoding="utf-8")
 
+    def replace_both(self, old, new):
+        # The parser cross-checks CAMERA.LOG against KERNEL.LOG, so keep both in sync.
+        for name in ("CAMERA.LOG", "KERNEL.LOG"):
+            self.replace(name, old, new)
+
+    def edit_logs(self, edit):
+        for name in ("CAMERA.LOG", "KERNEL.LOG"):
+            path = self.src / name
+            lines = edit(compare.read(path).splitlines())
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
     def test_duplicate_attempt_never_published(self):
         self.replace("FRAMES.CSV", "\n622,", "\n621,")
         with self.assertRaisesRegex(ValueError, "bad sample"):
@@ -45,8 +56,9 @@ class CompareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "log mismatch"):
             compare.analyze(self.src)
 
-    def test_recovered_timeout_belongs_to_a_success(self):
-        # A temporary synthetic event is used only to test the v3 parser.
+    def make_v3(self):
+        # A temporary synthetic event is used only to test the v3 parser: one
+        # recoverable pass-1 timeout that consumes a second JPEG and succeeds.
         for name in ("START.TXT", "READY.TXT"):
             self.replace(name, "uvc-eoi", "jpu-v3")
         self.replace("READY.TXT", "COMPLETE_WITH_ERRORS", "COMPLETE")
@@ -64,10 +76,69 @@ class CompareTests(unittest.TestCase):
                     line = line.replace("failed=1", "failed=0")
                 output.append(line)
             (self.src / name).write_text("\n".join(output), encoding="utf-8")
+        return self.src
+
+    def test_recovered_timeout_belongs_to_a_success(self):
+        self.make_v3()
         row, errors, events = compare.analyze(self.src)
         self.assertEqual((row["success"], row["first_pass_success"], row["jpu_timeouts"]), (1024, 1023, 1))
         self.assertEqual(errors, [])
         self.assertEqual((events[0]["attempt"], events[0]["final_errno"]), (621, 0))
+
+    def test_v3_rejects_duplicate_timeout_for_one_decode_pass(self):
+        self.make_v3()
+
+        def duplicate(lines):
+            out = []
+            for line in lines:
+                out.append(line)
+                if "[JPU] Timeout!" in line:
+                    out.append(line)
+            return out
+
+        self.edit_logs(duplicate)
+        with self.assertRaisesRegex(ValueError, "duplicate timeout"):
+            compare.analyze(self.src)
+
+    def test_v3_second_pass_requires_the_first_timeout(self):
+        self.make_v3()
+        self.replace_both("request=877 pass=1", "request=877 pass=2")
+        with self.assertRaisesRegex(ValueError, "second timeout without retry"):
+            compare.analyze(self.src)
+
+    def test_v3_rejects_jpeg_count_disagreeing_with_retries(self):
+        self.make_v3()
+        self.replace_both("jpeg=257", "jpeg=256")
+        with self.assertRaisesRegex(ValueError, "JPEG count"):
+            compare.analyze(self.src)
+
+    def test_v3_rejects_bad_jpeg_length_residue(self):
+        self.make_v3()
+        self.replace_both("jpeg_len=4096 mod_256=0", "jpeg_len=4095 mod_256=0")
+        with self.assertRaisesRegex(ValueError, "length residue"):
+            compare.analyze(self.src)
+
+    def test_v3_rejects_unknown_timeout_flags(self):
+        self.make_v3()
+        self.replace_both("reset_pending=false", "reset_pending=maybe")
+        with self.assertRaisesRegex(ValueError, "invalid v3 timeout flags"):
+            compare.analyze(self.src)
+
+    def test_v3_rejects_terminal_timeout_on_a_success(self):
+        self.make_v3()
+        self.replace_both("empty=true reset_pending=false",
+                          "empty=false reset_pending=false")
+        with self.assertRaisesRegex(ValueError, "terminal timeout on successful request"):
+            compare.analyze(self.src)
+
+    def test_v3_surfaces_unacknowledged_reset(self):
+        self.make_v3()
+        warning = ("[ 42.000000 0:28 starry_kernel::pseudofs::dev::cvi_usb_camera::recovery:35] "
+                   "cvi-camera: JPU decode failed request=900 pass=1 error=ResetPending reset_pending=true")
+        self.edit_logs(lambda lines: lines + [warning])
+        run = compare.load_run(self.src)
+        self.assertEqual(len(run.reset_warnings), 1)
+        self.assertIn("request=900", run.reset_warnings[0])
 
 
 if __name__ == "__main__":
