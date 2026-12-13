@@ -950,11 +950,10 @@ turn_pulse_speed = 33
             let (cfg, ignored) =
                 super::parse_config(text).unwrap_or_else(|e| panic!("{name} parse failed: {e}"));
             assert!(ignored.is_empty(), "{name} has unknown keys: {ignored:?}");
-            assert!(
-                cfg.chassis.latest_frame,
-                "{name} should enable latest_frame"
-            );
-            assert!(cfg.chassis.async_tpu, "{name} should enable async_tpu");
+            let fast = name != "01-safe-baseline";
+            assert_eq!(cfg.chassis.latest_frame, fast, "{name} latest_frame");
+            assert_eq!(cfg.chassis.async_tpu, fast, "{name} async_tpu");
+            assert!(!cfg.chassis.camera_mmap, "{name} camera_mmap");
             assert!(
                 cfg.arm.grab_verify,
                 "{name} should keep grab_verify enabled"

@@ -1,64 +1,82 @@
-#!/bin/ash
-# Start/stop/restart akars (TPU inference + chassis/arm control) after the UART
-# pads are routed.  Invoked by /usr/bin/chenlongos-init with no arguments
-# (defaults to start) -- detaches immediately so boot reaches the login shell.
+#!/bin/sh
 AKARS_HOME="${AKARS_HOME:-/root}"
 if [ -n "${AKARS_MODEL:-}" ]; then
     MODEL="$AKARS_MODEL"
 elif [ -r "$AKARS_HOME/active.cvimodel" ]; then
-    MODEL="active.cvimodel"
+    MODEL="$AKARS_HOME/active.cvimodel"
 else
-    MODEL="yolov8n_tennis_v4.cvimodel"
+    MODEL="$AKARS_HOME/yolov8n_tennis_v4.cvimodel"
 fi
 AKARS_MOTOR="${AKARS_MOTOR:-/dev/ttyS1}"
 AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
-PIDFILE=/run/akars.pid
-LOG=/run/akars.log
+PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
+LOG="$AKARS_HOME/akars-boot.log"
+
+running() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$AKARS_HOME/akars" ]
+}
 
 stop_akars() {
-    if [ -f "$PIDFILE" ]; then
-        pid=$(cat "$PIDFILE" 2>/dev/null)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            kill -TERM "$pid" 2>/dev/null || true
-            i=0
-            while [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do
-                sleep 0.1 2>/dev/null || sleep 1
-                i=$((i + 1))
-            done
-            kill -KILL "$pid" 2>/dev/null || true
+    if running; then
+        kill -TERM "$pid" || return 1
+        elapsed=0
+        while running && [ "$elapsed" -lt 30 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            elapsed=$((elapsed + 1))
+        done
+        if running; then
+            echo "akars pid=$pid has not stopped; refusing a second controller" >&2
+            return 1
         fi
-        rm -f "$PIDFILE"
     fi
+    /bin/busybox rm -f "$PIDFILE" || return 1
+    sync
 }
 
 start_akars() {
-    [ -x "$AKARS_HOME/akars" ] || exit 0
-    if [ -f "$PIDFILE" ]; then
-        pid=$(cat "$PIDFILE" 2>/dev/null)
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            exit 0
-        fi
-    fi
+    running && return 0
     cd "$AKARS_HOME" || exit 1
-    setsid nohup ./akars "$MODEL" --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
+    if [ -f "$LOG" ]; then
+        mv -f "$LOG" "$AKARS_HOME/akars-boot.prev.log" || exit 1
+    fi
+    echo "[boot] hunt-fix model=$MODEL motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
+    if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$MODEL" ] || [ ! -r "$AKARS_HOME/akars.toml" ]; then
+        echo "[boot] missing executable, model or configuration" >>"$LOG"
+        sync
+        exit 1
+    fi
+    mkdir -p "${PIDFILE%/*}" || exit 1
+    : >"$PIDFILE" || exit 1
+    setsid nohup "$AKARS_HOME/akars" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
+        --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
         >>"$LOG" 2>&1 </dev/null &
-    echo $! >"$PIDFILE"
+    controller=$!
+    echo "$controller" >"$PIDFILE"
+    (
+        while sleep 5; do
+            sync
+            [ "$(cat "$PIDFILE" 2>/dev/null)" = "$controller" ] && kill -0 "$controller" 2>/dev/null || break
+        done
+    ) </dev/null >/dev/null 2>&1 &
 }
 
-case "${1:-start}" in
+case "${1:-status}" in
     start)
         start_akars
         ;;
     stop)
-        stop_akars
+        stop_akars || exit 1
         ;;
     restart)
-        stop_akars
+        stop_akars || exit 1
         start_akars
         ;;
     status)
-        if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
-            echo "akars running (pid=$(cat "$PIDFILE"), model=$MODEL)"
+        if running; then
+            echo "akars running (pid=$pid, model=$MODEL)"
         else
             echo "akars stopped (model=$MODEL)"
             exit 1

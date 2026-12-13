@@ -1,0 +1,37 @@
+/dts-v1/;
+
+/ {
+    description = "AKA-00 StarryOS offline";
+    #address-cells = <1>;
+
+    images {
+        kernel-1 {
+            description = "StarryOS SG2002";
+            data = /incbin/("kernel.bin");
+            type = "kernel";
+            arch = "riscv";
+            os = "linux";
+            compression = "none";
+            load = <0x80200000>;
+            entry = <0x80200000>;
+            hash-1 { algo = "sha256"; };
+        };
+        fdt-cv1812cp_hd05085a_sd {
+            description = "AKA-00 SG2002 competition device tree";
+            data = /incbin/("aka-00-sg2002.dtb");
+            type = "flat_dt";
+            arch = "riscv";
+            compression = "none";
+            hash-1 { algo = "sha256"; };
+        };
+    };
+
+    configurations {
+        default = "config-cv1812cp_hd05085a_sd";
+        config-cv1812cp_hd05085a_sd {
+            description = "StarryOS on the vendor v0.6 boot path";
+            kernel = "kernel-1";
+            fdt = "fdt-cv1812cp_hd05085a_sd";
+        };
+    };
+};

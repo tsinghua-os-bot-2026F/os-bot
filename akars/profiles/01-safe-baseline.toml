@@ -1,8 +1,8 @@
 # Round 4 Tier 1 — Safe Baseline (默认写入板端 /root/akars.toml)
 #
 # 用途: 首次刷卡、架空轮子干跑、以及首次落地回归验证。
-# 保留原车全部物理标定(电机 speed_scale=50、红桶、舵机角度、传统机械臂时序与盲转),
-# 仅开启零风险底层加速与安全加固(latest_frame / async_tpu / SWAR+LUT 桶检测 / 高光空洞补偿 / 近桶紧死区 / 归位倒退并行)。
+# 保留原车电机限幅、红桶、舵机角度和机械臂时序。用视觉偏移对准，取消抓前盲转。
+# 使用同步取帧与同步推理；后台采集和异步 TPU 分别通过实车对照后再开启。
 # 硬件自检 (`akars selfcheck /root/active.cvimodel`) 通过后，执行 `/root/switch-mode.sh prelim384`
 # 或 `/root/switch-mode.sh finals384` 一键切入竞速档与高速模型。
 
@@ -14,15 +14,16 @@ target_v_near_mm_s = 0.0
 reverse_brake_ms = 0
 reverse_brake_speed = 0
 reverse_brake_min_v_mm_s = 280.0
-latest_frame = true
-async_tpu = true
+latest_frame = false
+async_tpu = false
+camera_mmap = false
 lock_exposure = false
-smooth_approach = false
+smooth_approach = true
 multi_ball = false
 arena_map = false
-pd_kp = 0.0
-pd_kd = 0.0
-brake_lookahead_ms = 0
+pd_kp = 36.0
+pd_kd = 2.4
+brake_lookahead_ms = 60
 brake_decel_mm_s2 = 0.0
 stop_v_mm_s = 35.0
 use_encoder_odom = false
@@ -31,14 +32,14 @@ wheel_base_mm = 160.0
 encoder_left_sign = 1
 encoder_right_sign = 1
 stall_timeout_ms = 0
-explore_sweep_ms = 0
-explore_drive_ms = 550
+explore_sweep_ms = 6500
+explore_drive_ms = 300
 reference_frame_width = 640.0
 center_margin = 35
-margin_proximity_gain = 0.0
+margin_proximity_gain = 0.25
 lane_break_px = 18
 turn_pulse_speed = 30
-turn_pulse_speed_diff = 10
+turn_pulse_speed_diff = 18
 turn_pulse_gain_ms = 400.0
 turn_pulse_min_ms = 55
 turn_pulse_max_ms = 500
@@ -48,30 +49,30 @@ proximity_damp_min = 0.35
 turn_inplace_area = 0.20
 chase_far_area = 0.030
 chase_mid_area = 0.12
-chase_speed_far = 35
-chase_speed_mid = 27
-chase_speed_near = 22
-idle_speed = 30
+chase_speed_far = 62
+chase_speed_mid = 44
+chase_speed_near = 27
+idle_speed = 40
 backward_speed = 35
 turn_reverse = false
 
 [grab]
-grab_area = 0.39
+grab_area = 0.30
 grab_area_max = 0.46
-grab_offset_px = 0
-grab_turn_count = 2
+grab_offset_px = 35
+grab_turn_count = 0
 grab_turn_speed = 35
 grab_turn_direction = "left"
-clip_width_ranging = false
-settle_stable_px = 0
+clip_width_ranging = true
+settle_stable_px = 5
 cooldown_sec = 15
 backoff_dist_mm = 0.0
-miss_backoff_ms = 0
-area_filter_alpha = 0.4
-grab_hysteresis_frac = 0.1
-grab_confirm_ms = 200
+miss_backoff_ms = 120
+area_filter_alpha = 0.55
+grab_hysteresis_frac = 0.06
+grab_confirm_ms = 160
 lost_grace_frames = 8
-grab_backoff_ms = 200
+grab_backoff_ms = 120
 grab_turn_ms = 250
 grab_turn_gap_ms = 100
 grab_close_ms = 200
@@ -106,16 +107,16 @@ instant_brake_confirm = false
 min_area_fullres = 1000
 confirm_frames = 3
 lost_frames = 10
-search_speed = 30
-approach_speed = 35
-brake_speed = 25
+search_speed = 38
+approach_speed = 46
+brake_speed = 28
 area_brake = 0.50
 area_deposit = 0.90
 k_turn = 20.0
 max_bias = 8
 center_dead_zone = 15
 brake_ms = 350
-deposit_ms = 500
+deposit_ms = 1000
 home_ms = 100
 deposit_backoff_ms = 1200
 

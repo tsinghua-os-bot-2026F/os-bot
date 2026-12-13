@@ -181,7 +181,8 @@ impl Arm {
     /// 读回夹爪闭合角度并判定是否夹到球。读不到位置时退化到 `Unknown`。
     fn claw_verdict(&mut self) -> GrabVerdict {
         let a = config::get().arm;
-        let verdict = claw_verdict_from_pulse(self.read_pulse(CLAW_SERVO_ID), &a);
+        let read = self.read_pulse(CLAW_SERVO_ID);
+        let verdict = claw_verdict_from_pulse(read, &a);
         match verdict {
             GrabVerdict::Held { pulse } => eprintln!(
                 "[arm] claw blocked at {:.0}° (pulse {pulse}, close target {:.0}°) -> ball held",
@@ -194,7 +195,7 @@ impl Arm {
                 a.id2_angle_close
             ),
             GrabVerdict::Unknown => {
-                eprintln!("[arm] claw position unavailable")
+                eprintln!("[arm] claw position unavailable or still open: pulse={read:?}")
             }
         }
         verdict
@@ -343,9 +344,11 @@ fn parse_position_reply(reply: &str, servo_id: i32) -> Option<i32> {
     if rest.get(0..3)?.parse::<i32>().ok()? != servo_id {
         return None;
     }
-    let tail = rest.get(3..)?.strip_prefix('P')?;
-    let length = tail.bytes().take_while(u8::is_ascii_digit).count();
-    let pulse = tail[..length].parse::<i32>().ok()?;
+    let tail = rest.get(3..)?.strip_prefix('P')?.strip_suffix('!')?;
+    if !tail.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pulse = tail.parse::<i32>().ok()?;
     let a = config::get().arm;
     (a.pulse_min..=a.pulse_max)
         .contains(&pulse)
@@ -373,7 +376,13 @@ pub(crate) fn claw_verdict_from_pulse(read: Option<i32>, cfg: &config::ArmConfig
         return GrabVerdict::Unknown;
     };
     let angle = pulse_to_angle(pulse, cfg);
-    if angle <= cfg.id2_angle_close + cfg.grab_close_tolerance_deg {
+    let span = cfg.id2_angle_open - cfg.id2_angle_close;
+    if !(cfg.pulse_min..=cfg.pulse_max).contains(&pulse)
+        || span <= 1.0
+        || angle > cfg.id2_angle_open - (span * 0.15).min(12.0)
+    {
+        GrabVerdict::Unknown
+    } else if angle <= cfg.id2_angle_close + cfg.grab_close_tolerance_deg {
         GrabVerdict::Missed { pulse }
     } else {
         GrabVerdict::Held { pulse }
@@ -456,6 +465,8 @@ mod tests {
     fn parses_only_real_position_replies() {
         assert_eq!(parse_position_reply("#002P1500!", 2), Some(1500));
         assert_eq!(parse_position_reply("#002P800!\r\n", 2), Some(800));
+        assert_eq!(parse_position_reply("#002P990", 2), None);
+        assert_eq!(parse_position_reply("#002P0990T1000!", 2), None);
         assert_eq!(parse_position_reply("#002P!", 2), None);
         assert_eq!(parse_position_reply("#002PMOD1!", 2), None);
         assert_eq!(
@@ -469,6 +480,26 @@ mod tests {
     }
 
     /// 判定只看闭合线:走到闭合角(含容差)以内 = 空合;被球顶在闭合线之上 = 夹住。
+    #[test]
+    fn board_profile_requires_real_closure_before_carrying() {
+        let cfg: crate::config::Config =
+            toml::from_str(include_str!("../profiles/01-safe-baseline.toml")).unwrap();
+        for pulse in [None, Some(1500), Some(1537), Some(2501)] {
+            assert_eq!(
+                claw_verdict_from_pulse(pulse, &cfg.arm),
+                GrabVerdict::Unknown
+            );
+        }
+        assert_eq!(
+            claw_verdict_from_pulse(Some(796), &cfg.arm),
+            GrabVerdict::Missed { pulse: 796 }
+        );
+        assert_eq!(
+            claw_verdict_from_pulse(Some(990), &cfg.arm),
+            GrabVerdict::Held { pulse: 990 }
+        );
+    }
+
     #[test]
     fn claw_verdict_reads_the_closed_angle() {
         let mut cfg = config::Config::default().arm;

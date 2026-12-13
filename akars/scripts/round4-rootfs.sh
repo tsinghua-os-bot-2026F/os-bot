@@ -2,11 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
-artifact="$repo/target/round4/candidate"
+artifact="${AKARS_OUTPUT_DIR:-$repo/target/round4/candidate}"
 base="$repo/../aka00-rootfs.img"
-m384="$repo/target/round4/model/cv181x-384x224/tennis384-raw.cvimodel"
-m320="$repo/target/round4/model/cv181x-320x192/tennis320-raw.cvimodel"
-m512="$repo/target/round3/candidate/tennis512-raw.cvimodel"
+m384="$repo/models/tennis384-raw.cvimodel"
+m320="$repo/models/tennis320-raw.cvimodel"
+m512="$repo/models/tennis512-raw.cvimodel"
 init_script="$repo/scripts/round4-chenlongos-akars.init"
 switch_script="$repo/scripts/switch-mode.sh"
 
@@ -43,14 +43,31 @@ cp "$artifact/switch-mode.sh" "$tmp/switch-mode.sh"
 cp "$artifact/chenlongos-akars" "$tmp/chenlongos-akars"
 sed -i 's/\r$//' "$tmp/akars.toml" "$tmp/01-safe-baseline.toml" "$tmp/02-prelim-fast.toml" "$tmp/03-finals-10ball.toml"
 
+exists() {
+    debugfs -R "stat $1" "$image" 2>/dev/null | grep '^Inode:' >/dev/null
+}
+sed 's/\r$//' scripts/round4-chenlongos-init >"$tmp/run.sh"
+sed 's/\r$//' scripts/round4-standby-init >"$artifact/chenlongos-init"
+echo 'Offline standby. Start akars manually.'
+sh -n "$artifact/chenlongos-init"
+cp "$artifact/chenlongos-init" "$tmp/chenlongos-init"
+for target in /root/akars /root/akars.toml /root/active.cvimodel /root/switch-mode.sh \
+    /root/profiles/{01-safe-baseline,02-prelim-fast,03-finals-10ball}.toml \
+    /root/tennis{320,384,512}-raw.cvimodel /etc/init.d/chenlongos-akars \
+    /usr/bin/chenlongos-init /root/run.sh /run/akars.pid /run/akars.log; do
+    if exists "$target"; then
+        debugfs -w -R "rm $target" "$image"
+    fi
+done
+if ! exists /root/profiles; then
+    debugfs -w -R 'mkdir /root/profiles' "$image"
+fi
+
 (cd "$tmp" && debugfs -w -f /dev/stdin rootfs.img <<'EOF'
-rm /root/akars
 write akars /root/akars
 set_inode_field /root/akars mode 0100755
-rm /root/akars.toml
 write akars.toml /root/akars.toml
 set_inode_field /root/akars.toml mode 0100644
-mkdir /root/profiles
 write 01-safe-baseline.toml /root/profiles/01-safe-baseline.toml
 set_inode_field /root/profiles/01-safe-baseline.toml mode 0100644
 write 02-prelim-fast.toml /root/profiles/02-prelim-fast.toml
@@ -66,11 +83,19 @@ set_inode_field /root/tennis512-raw.cvimodel mode 0100644
 symlink /root/active.cvimodel yolov8n_tennis_v4.cvimodel
 write switch-mode.sh /root/switch-mode.sh
 set_inode_field /root/switch-mode.sh mode 0100755
-rm /etc/init.d/chenlongos-akars
 write chenlongos-akars /etc/init.d/chenlongos-akars
 set_inode_field /etc/init.d/chenlongos-akars mode 0100755
+write chenlongos-init /usr/bin/chenlongos-init
+set_inode_field /usr/bin/chenlongos-init mode 0100755
+write run.sh /root/run.sh
+set_inode_field /root/run.sh mode 0100755
+symlink /run/akars.log /root/akars-boot.log
+dump /lib/libcviruntime.so verify-runtime
+dump /usr/bin/chenlongos-init verify-boot
+dump /root/run.sh verify-run
 dump /root/akars verify-bin
 dump /root/akars.toml verify-config
+dump /root/profiles/01-safe-baseline.toml verify-p1
 dump /root/profiles/02-prelim-fast.toml verify-p2
 dump /root/profiles/03-finals-10ball.toml verify-p3
 dump /root/tennis384-raw.cvimodel verify-m384
@@ -82,7 +107,11 @@ EOF
 )
 
 cmp "$artifact/akars" "$tmp/verify-bin"
+cmp "$artifact/chenlongos-init" "$tmp/verify-boot"
+cmp "$tmp/run.sh" "$tmp/verify-run"
+[[ "$(sha256sum "$tmp/verify-runtime" | cut -d' ' -f1)" == 1f4751d347594dee59977c77c590f394be0bde185b86c9dbe3c254090c436348 ]]
 cmp "$tmp/akars.toml" "$tmp/verify-config"
+cmp "$tmp/akars.toml" "$tmp/verify-p1"
 cmp "$tmp/02-prelim-fast.toml" "$tmp/verify-p2"
 cmp "$tmp/03-finals-10ball.toml" "$tmp/verify-p3"
 cmp "$artifact/tennis384-raw.cvimodel" "$tmp/verify-m384"
@@ -94,6 +123,11 @@ cmp "$artifact/chenlongos-akars" "$tmp/verify-init"
 debugfs -R 'stat /root/akars' "$image" 2>/dev/null | grep -E 'Mode: +0755'
 debugfs -R 'stat /root/switch-mode.sh' "$image" 2>/dev/null | grep -E 'Mode: +0755'
 debugfs -R 'stat /etc/init.d/chenlongos-akars' "$image" 2>/dev/null | grep -E 'Mode: +0755'
+debugfs -R 'stat /usr/bin/chenlongos-init' "$image" 2>/dev/null | grep -E 'Mode: +0755'
+debugfs -R 'stat /root/run.sh' "$image" 2>/dev/null | grep -E 'Mode: +0755'
+debugfs -R 'stat /usr/bin/starry-run-case-tests' "$image" 2>/dev/null | grep -F '"chenlongos-init"'
+debugfs -R 'stat /run/akars.log' "$image" 2>/dev/null | grep -F '"/root/akars-boot.log"'
+if exists /run/akars.pid; then exit 1; fi
 debugfs -R 'stat /root/yolov8n_tennis_v4.cvimodel' "$image" 2>/dev/null | grep -E 'Type: regular'
 debugfs -R 'stat /root/active.cvimodel' "$image" 2>/dev/null | grep -E 'Type: symlink'
 debugfs -R 'stat /root/active.cvimodel' "$image" 2>/dev/null | grep -F 'yolov8n_tennis_v4.cvimodel'

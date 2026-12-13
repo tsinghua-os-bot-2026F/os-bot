@@ -1,0 +1,111 @@
+#requires -Version 7.2
+param(
+    [Parameter(Mandatory)][ValidateSet('Pull','Push','Wired')][string]$Direction,
+    [switch]$CheckOnly,
+    [switch]$R3
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot\Card.ps1"
+$root = Split-Path -Parent $PSScriptRoot
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$guard = $null
+
+function Invoke-Stage([string]$Stage) {
+    $program = if ($Direction -eq 'Wired') { 'card-tools/wired.py' } else { 'card-tools/stage.py' }
+    if ($R3) { $Stage += '-r3' }
+    & wsl.exe -d Ubuntu --cd $root --exec python3 -I -B -u $program $Stage $stamp
+    if ($LASTEXITCODE -ne 0) { throw "处理镜像失败：$Stage。未继续执行后续步骤。" }
+}
+
+function Invoke-Device([string]$Task) {
+    $arguments = @('-NoLogo','-NoProfile','-NonInteractive','-File',"`"$PSScriptRoot\Device.ps1`"",$Task,$stamp,$card.Key)
+    if ($Task -eq 'Write') {
+        $arguments += @($beforeHash,$readyHash)
+    }
+    $record = Join-Path $jobDir "$Task.log"
+    Write-Host '需要物理磁盘访问权限，请在 Windows 授权窗口中核对 PowerShell。'
+    $process = Start-Process -FilePath "$PSHOME\pwsh.exe" -ArgumentList $arguments -WorkingDirectory $root `
+        -Verb RunAs -WindowStyle Hidden -PassThru -Wait
+    if (Test-Path -LiteralPath $record) { Get-Content -LiteralPath $record | Out-Host }
+    if ($process.ExitCode -ne 0 -or !(Test-Path -LiteralPath $record) -or
+        (Get-Content -LiteralPath $record -Tail 1) -notmatch ' VERIFIED$') {
+        throw "磁盘操作 $Task 未通过校验。请查看 $record；如已开始写入，请勿上车。"
+    }
+}
+
+try {
+    if ($R3 -and $Direction -ne 'Wired') { throw '-R3 仅适用于 Wired。' }
+    if ($R3) { Write-Host '已选择 wired-r3 合并测试版，尚待实车验证。' }
+    $store = Get-CardBackupStore
+    $jobDir = Join-Path $store $stamp
+    if ($Direction -eq 'Wired' -and $CheckOnly) {
+        Invoke-Stage 'check'
+        Write-Host '有线版本地预检通过，未访问物理磁盘。'
+        return
+    }
+    $card = Get-RobotCard
+    Write-Host "目标：磁盘 $($card.Number)  $($card.Name)  $($card.Drive) BOOT  $($card.Size) 字节"
+    if ($Direction -ne 'Pull' -and $card.ReadOnly) { throw '卡被写保护，请检查读卡器锁定开关。' }
+    if ($Direction -eq 'Pull') { Invoke-Stage 'check-pull' } else { Invoke-Stage 'check' }
+    if ($CheckOnly) { Write-Host '只读预检通过，未执行同步。'; return }
+    if ([Console]::IsInputRedirected) { throw '请直接双击脚本并手动确认，不接受管道或重定向输入。' }
+    if ($Direction -eq 'Pull') {
+        Write-Host "从小车卡读到 $root。备份后更新本地启动文件、根分区、card-root 和日志。保留源码。"
+        Write-Host '识别到有线调试版时只保存原卡备份和日志，保留本地离线系统。'
+        if ((Read-Host '输入 READ 继续，其他输入取消') -cne 'READ') { Write-Host '已取消。'; return }
+    } elseif ($Direction -eq 'Wired') {
+        $mode = 'wired'
+        Write-Host '12  SG2002 有线调试版。上电待机，启动 SSH 和单机 DHCP，仅限网线直连电脑。'
+        Write-Host '以本次卡内系统为基础，保留小车应用、配置和模型，安装有线内核及调试工具。'
+        Write-Host '备份和候选镜像含小车主机密钥，请保存在本机。写入前还要核对目标磁盘。'
+    } else {
+        Write-Host '从本地 OS 写回小车卡。将完整替换 100 MiB 根分区，并同步启动文件。'
+        Write-Host '1  重新编译 akars，使用 profiles/01-safe-baseline.toml 和 v4 模型，上电待机。'
+        Write-Host '2  写回本地镜像和 card-root 中的修改，保留本地启动方式。'
+        $choice = Read-Host '输入 1 或 2，其他输入取消'
+        if ($choice -notin @('1','2')) { Write-Host '已取消。'; return }
+        $mode = if ($choice -eq '1') { 'build' } else { 'snapshot' }
+        if ($mode -eq 'snapshot' -and ![IO.File]::Exists((Join-Path $root 'card-root\original.json'))) {
+            throw '请先运行 01-卡到OS，获得可编辑的 card-root 副本。'
+        }
+    }
+    $guard = [IO.File]::Open((Join-Path $store 'sync.lock'),'OpenOrCreate','ReadWrite','None')
+    if (Test-Path -LiteralPath $jobDir) { throw '本次备份目录已存在，请重新运行。' }
+    [void][IO.Directory]::CreateDirectory($jobDir)
+    Write-Host "本次备份保存在 $jobDir"
+    Write-Host '正在保存卡上原有系统，请勿拔卡或打开盘符。'
+    if ($Direction -eq 'Pull') {
+        Invoke-Device 'Read'
+        Invoke-Stage 'pull'
+        if (Test-Path -LiteralPath (Join-Path $jobDir 'wired-only')) {
+            Write-Host "有线版读卡完成。原卡系统及本次日志保存在 $jobDir 和 $jobDir\logs。本地离线系统未改动。"
+        } else {
+            Write-Host "读卡完成。程序与配置在 $root\card-root\root，日志在 $root\card-logs。"
+        }
+    } else {
+        Invoke-Device 'Backup'
+        $beforeHash = (Get-FileHash -LiteralPath (Join-Path $jobDir 'before.img')).Hash
+        Invoke-Stage $mode
+        $readyHash = (Get-FileHash -LiteralPath (Join-Path $jobDir 'ready.img')).Hash
+        if ($readyHash -eq $beforeHash) { Write-Host '内容完全一致，无需写入。'; return }
+        Write-Host "将覆盖磁盘 $($card.Number) $($card.Drive) 的小车系统。请确认启动方式，首次上电请架空车轮，避开机械臂。" -ForegroundColor Yellow
+        if ($Direction -eq 'Wired') {
+            Write-Host '已核对小车应用、配置、模型及日志。请检查备份目录和读卡器。'
+        } else {
+            Write-Host '本次刷写会替换卡上的配置和日志。请确认备份目录正确，且没有更换读卡器。'
+        }
+        Write-Host "待写入 SHA-256：$readyHash"
+        $token = "WRITE $($card.Number)"
+        if ((Read-Host "输入 $token 才写卡，其他输入取消") -cne $token) { Write-Host '已取消，卡未写入。'; return }
+        Write-Host '正在复核原卡、写入并回读校验，请勿拔卡。'
+        Invoke-Device 'Write'
+        Write-Host '写卡完成，回读校验通过。'
+    }
+    Write-Host '如需拔卡，请在 Windows 中安全弹出读卡器。'
+} catch {
+    Write-Host "未完成：$($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+} finally {
+    if ($null -ne $guard) { $guard.Dispose() }
+}

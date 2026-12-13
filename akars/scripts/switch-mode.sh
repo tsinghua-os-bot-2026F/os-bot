@@ -1,4 +1,4 @@
-#!/bin/ash
+#!/bin/sh
 # One-command competition mode switcher installed at /root/switch-mode.sh.
 # Usage: /root/switch-mode.sh <safe|prelim384|prelim320|prelim512|finals384|finals320|finals512|status> [--restart]
 set -eu

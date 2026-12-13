@@ -1,0 +1,116 @@
+diff --git a/tests/test-camera-optimizations.rs b/tests/test-camera-optimizations.rs
+index 2295fe1..9bbb9c7 100644
+--- a/tests/test-camera-optimizations.rs
++++ b/tests/test-camera-optimizations.rs
+@@ -1,4 +1,6 @@
+ extern crate self as log;
++#[cfg(feature = "uvc-soi-resync")]
++use std::sync::atomic::{AtomicU32, Ordering};
+ 
+ use std::{
+     cell::{Cell, RefCell},
+@@ -65,24 +67,25 @@ include!("../.build-tools/uvc-r2-under-test.rs");
+ #[cfg(feature = "uvc-soi-resync")]
+ #[test]
+ fn resync_requires_fresh_soi_and_handles_microframe_wrap() {
++    assert_eq!(uframe_delta(2, 0x3fff), 3);
+     reset_frame_continuity();
+     take_uvc_counts();
+     let mut state = FrameState::WaitFirstSwitch { last_fid: None };
+     let mut len = 0;
+     let complete = [2, 2, 0xff, 0xd8, 0x33, 0xff, 0xd9];
+-    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     UFRAME.set(0x3ff0);
+     continuity::delivered(0);
+     state = FrameState::WaitFirstSwitch { last_fid: Some(0) };
+     len = 0;
+     UFRAME.set(0x0f); // 31 microframes since EOF
+-    assert!(!process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(!process_packet(&complete, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     UFRAME.set(0x10);
+     for tail in [&[9, 0][..], &[2, 2, 0xff], &[2, 2, 0x11, 0xff, 0xd9]] {
+-        assert!(!process_packet(tail, &mut state, &mut len, 32, &mut 0).unwrap());
++        assert!(!process_packet(tail, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+         assert_eq!(len, 0);
+     }
+-    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(process_packet(&complete, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     assert_eq!((len, take_uvc_counts()), (5, (1, 0)));
+     reset_frame_continuity();
+     assert!(!continuity::fresh_start(Some(0), 0, &complete[2..]));
+@@ -98,12 +101,12 @@ fn error_payload_discards_the_partial_image_until_a_new_frame() {
+     let first = [2, 0, 0xff, 0xd8, 0x77];
+     let bad = [2, 0x42, 0xff, 0xd9];
+     let next = [2, 3, 0xff, 0xd8, 0x55, 0xff, 0xd9];
+-    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     assert_eq!(len, 3);
+-    assert!(!process_packet(&bad, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(!process_packet(&bad, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     assert_eq!(len, 0);
+-    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0).unwrap());
+-    assert!(process_packet(&next, &mut state, &mut len, 32, &mut 0).unwrap());
++    assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
++    assert!(process_packet(&next, &mut state, &mut len, 32, &mut 0, &mut false).unwrap());
+     assert_eq!(dwc2_ep0::dma_rx_slice(0, len).unwrap(), &next[2..]);
+     assert_eq!(take_uvc_counts(), (0, 1));
+     assert_eq!(take_uvc_counts(), (0, 0));
+@@ -155,6 +158,7 @@ fn packet(state: &mut FrameState, bytes: &[u8], eof: bool, fid: u8, len: &mut us
+         info: 0,
+         jpeg_len: len,
+         jpeg_cap: 32,
++        started_soi: &mut false,
+     })
+ }
+ 
+diff --git a/tests/test-camera-recovery.rs b/tests/test-camera-recovery.rs
+index a3fc364..c3761ee 100644
+--- a/tests/test-camera-recovery.rs
++++ b/tests/test-camera-recovery.rs
+@@ -69,7 +69,12 @@ impl JpuDecoder {
+         self.pending
+     }
+ }
++#[derive(Default)]
++struct CameraDiag {
++    jpu_resets: u32,
++}
+ struct UsbCameraState {
++    diag: CameraDiag,
+     jpu: Option<JpuDecoder>,
+     yuv_requests: u64,
+     captures: usize,
+@@ -78,6 +83,7 @@ struct UsbCameraState {
+ impl UsbCameraState {
+     fn new(outcomes: impl Into<VecDeque<Result<(), DecodeError>>>) -> Self {
+         Self {
++            diag: CameraDiag::default(),
+             jpu: Some(JpuDecoder {
+                 outcomes: outcomes.into(),
+                 pending: false,
+@@ -116,6 +122,8 @@ fn returns_only_the_fresh_frame_and_counts_one_request() {
+     let frame = camera.yuv_frame(&mut sample).unwrap();
+     assert_eq!(frame, &[2; 4123]);
+     assert!(sample.retried);
++    assert_eq!(camera.diag.jpu_resets, 1);
++    assert!(sample.micros(Stage::Uvc) > 0);
+     assert_eq!((camera.captures, camera.yuv_requests), (2, 1));
+     sample.finish(Stage::CopyOut);
+     sample.finish(Stage::Total);
+diff --git a/tests/test-storage-dma.rs b/tests/test-storage-dma.rs
+index b10998d..9ad736c 100644
+--- a/tests/test-storage-dma.rs
++++ b/tests/test-storage-dma.rs
+@@ -14,6 +14,11 @@ mod dma;
+ mod dma_pages;
+ pub use ax_allocator::{AllocError, AllocResult};
+ pub use dma_pages::remap_dma_pages;
++pub use dma_pages::remap_dma_pages as set_dma_cacheability;
++
++pub mod asm {
++    pub fn flush_tlb(_: Option<ax_memory_addr::VirtAddr>) {}
++}
+ 
+ pub mod paging {
+     pub use ax_page_table_entry::MappingFlags;

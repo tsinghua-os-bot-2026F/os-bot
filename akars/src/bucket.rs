@@ -1516,12 +1516,9 @@ impl BucketTrack {
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
-                if bucket_log() {
-                    eprintln!(
-                        "[bucket] deposit: backed off (dist={:?}mm), handing back to chase",
-                        backed_mm
-                    );
-                }
+                eprintln!(
+                    "[bucket] deposit: backed off (dist={backed_mm:?}mm), handing back to chase"
+                );
                 self.finish()
             }
             _ => BucketOutcome::Busy,
@@ -1857,9 +1854,7 @@ impl BucketTrack {
                 self.phase = BucketPhase::DepositRelease {
                     until: now + Duration::from_millis(cfg.deposit_ms),
                 };
-                if bucket_log() {
-                    eprintln!("[bucket] deposit: braking done, released ball");
-                }
+                eprintln!("[bucket] deposit: braking done, released ball");
                 BucketOutcome::Busy
             }
 
@@ -1894,12 +1889,10 @@ impl BucketTrack {
                         if self.confirm >= cfg.confirm_frames || fast_confirmed {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] confirmed (fast={}), area={:.3} -> approach",
-                                    fast_confirmed, r.area_ratio
-                                );
-                            }
+                            eprintln!(
+                                "[bucket] confirmed (fast={}), area={:.3} -> approach",
+                                fast_confirmed, r.area_ratio
+                            );
                         } else if bucket_log() {
                             eprintln!(
                                 "[bucket] find: seen {}/{} area={:.3}",
@@ -1916,7 +1909,7 @@ impl BucketTrack {
                         let p = turn_polarity() * self.search_sign;
                         let speed = self.find_speed(cfg, odom_theta_rad);
                         motor.drive(p * speed, -p * speed);
-                        if bucket_log() {
+                        if bucket_log() || self.lost == 1 || self.lost % 120 == 0 {
                             eprintln!(
                                 "[bucket] searching sign={} lost={}",
                                 self.search_sign, self.lost
@@ -1989,12 +1982,10 @@ impl BucketTrack {
                                 until: now + Duration::from_millis(cfg.brake_ms),
                             };
                             motor.brake();
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] area={:.3} -> brake {}ms",
-                                    r.area_ratio, cfg.brake_ms
-                                );
-                            }
+                            eprintln!(
+                                "[bucket] area={:.3} -> brake {}ms",
+                                r.area_ratio, cfg.brake_ms
+                            );
                         } else {
                             self.confirm = 0;
                             self.aligning_since = None;

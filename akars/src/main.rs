@@ -423,14 +423,24 @@ fn run_selfcheck(cli: SelfcheckCli) {
                 let runs = cli.frames.max(1) as usize;
                 let mut forward_samples = Vec::with_capacity(runs);
                 let mut ok_runs = 0usize;
-                // 2 warmup runs
-                for _ in 0..2 {
-                    let _ = model.infer_timed_into(&last_frame, inf_cfg, None, &mut dets);
-                }
-                for _ in 0..runs {
+                let use_async = cfg.chassis.async_tpu;
+                eprintln!("[selfcheck] TPU async_tpu={use_async} warmup=2");
+                for attempt in 0..runs + 2 {
                     let mut timing = InferTiming::default();
-                    match model.infer_timed_into(&last_frame, inf_cfg, Some(&mut timing), &mut dets)
-                    {
+                    let result = if use_async {
+                        model.start_forward_async(&last_frame).and_then(|job| {
+                            model.wait_forward_async_into(
+                                job,
+                                inf_cfg,
+                                Some(&mut timing),
+                                &mut dets,
+                            )
+                        })
+                    } else {
+                        model.infer_timed_into(&last_frame, inf_cfg, Some(&mut timing), &mut dets)
+                    };
+                    match result {
+                        Ok(()) if attempt < 2 => continue,
                         Ok(()) => {
                             pre_sum += timing.preprocess_us;
                             forward_samples.push(timing.forward_us);
@@ -445,7 +455,7 @@ fn run_selfcheck(cli: SelfcheckCli) {
                         }
                     }
                 }
-                if ok_runs > 0 {
+                if ok_runs == runs {
                     forward_samples.sort_unstable();
                     eprintln!(
                         "[selfcheck] TPU p95={:.3}ms ball={} bucket={}",
@@ -491,7 +501,7 @@ fn run_selfcheck(cli: SelfcheckCli) {
     };
     match Motor::open(&motor_cfg) {
         Ok(mut motor) => {
-            eprintln!("[selfcheck] [OK] motor {} opened & initialized", cli.motor);
+            eprintln!("[selfcheck] [OK] motor {} CMD_INIT acknowledged", cli.motor);
             match motor.read_encoder() {
                 Ok((l0, r0)) => {
                     eprintln!("[selfcheck] [OK] encoder 0x22 readable: L={l0} R={r0}");
@@ -541,10 +551,14 @@ fn run_selfcheck(cli: SelfcheckCli) {
     match Arm::open(&cli.arm, 115200) {
         Ok(mut arm) => match arm.read_pulse(2) {
             Some(pulse) => eprintln!("[selfcheck] [OK] arm {} PRAD servo2 pulse={pulse}", cli.arm),
-            None => eprintln!(
-                "[selfcheck] [WARN] arm {} opened, PRAD servo2 unavailable (grab_verify={})",
-                cli.arm, cfg.arm.grab_verify
-            ),
+            None if cfg.arm.grab_verify => {
+                failures += 1;
+                eprintln!(
+                    "[selfcheck] [FAIL] arm {} PRAD servo2 unavailable; cannot confirm a grab",
+                    cli.arm
+                );
+            }
+            None => eprintln!("[selfcheck] PRAD skipped: grab_verify=false"),
         },
         Err(err) => {
             eprintln!("[selfcheck] [FAIL] arm {}: {err}", cli.arm);

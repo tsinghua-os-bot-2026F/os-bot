@@ -1,0 +1,14 @@
+Host aka00-wired
+    HostName 192.168.50.1
+    Port 22
+    User root
+    IdentityFile ~/.ssh/aka00_wired_ed25519
+    IdentitiesOnly yes
+    HostKeyAlias aka00-wired
+    UserKnownHostsFile ~/.ssh/aka00_wired_hosts
+    StrictHostKeyChecking yes
+    PasswordAuthentication no
+    BatchMode yes
+    ConnectTimeout 6
+    ServerAliveInterval 10
+    ServerAliveCountMax 3

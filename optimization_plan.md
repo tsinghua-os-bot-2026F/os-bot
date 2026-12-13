@@ -126,7 +126,7 @@ flowchart LR
 1. **锁定 UVC 曝光与白平衡（强烈推荐）**：`starryos.uimg` 内部已有 `UVC: CT.AeMode` 与 `UVC: PU.WB` 控制代码，且 `root/AKA-00/config.toml` 明确指出廉价 UVC 自动曝光/AWB 会周期性抖动。新增 `ioctl` 在赛前固定**较短手动曝光**（消除高速追球时的运动模糊拖影！）和**固定白平衡**（防止红/蓝桶色相漂移！）。
 2. **驱动内静默重试坏帧 + 帧序号返回**：`log-crawl1.txt` 中多次出现 `I/O error (os error 5)`，应用层被迫 `sleep(100 ms)` 并清空全部跟踪态。在 `cvi_usb_camera.rs` 内对单帧 USB/JPU 偶发错误立刻在内核丢弃并等下一帧（仅连续 3 帧失败才返回 `EIO`），避免把短暂干扰放大成 100 ms 失控。
 3. **JPU 直接输出 I420 + `mmap` / ION 零拷贝**：当前 `ioctl(cmd=4)` 每次把 460 KB I422 帧从内核 DMA 缓冲 `copy_to_user` 到用户态，用户态再转 I420 写到 TPU ION 内存。若内核 JPU 改为直接输出 I420（或将 DMA 缓冲通过 `mmap` / 物理地址导出，配合 [cviruntime.h](file:///c:/Users/HP/Desktop/os/akars/toolchains/tpu-sdk-sg200x/include/cviruntime.h#L265) 的 `CVI_NN_SetTensorPhysicalAddr`），可彻底消灭 `capture` 复制与 `pre` 转换，单帧再省 **5–7 ms**。
-4. **运行环境确定性**：比赛卡确认停用 `/etc/init.d/chenlongos-sync`（避免运行中途全局 `sync` 阻塞 TF 卡）、不启 SPI 屏、不启 Wi-Fi 扫描；必要时用 `sched_setscheduler(SCHED_FIFO)` 提升 `akars` 控制线程实时优先级。
+4. **运行环境确定性**：比赛卡确认停用 `/etc/init.d/chenlongos-sync`（避免运行中途全局 `sync` 阻塞 TF 卡）、不启 SPI 屏；必要时用 `sched_setscheduler(SCHED_FIFO)` 提升 `akars` 控制线程实时优先级。
 
 ---
 
@@ -274,7 +274,7 @@ sequenceDiagram
    - 若接入编码器：检测到发速度指令但轮子停转 > 0.5 s（顶墙/卡桶沿），立即自动倒退 250 ms + 转向 60° 脱困；若未接编码器，也给单次 `Chase` / `Approaching` 设超时护栏（例如超过 6 秒面积无单调增长即判定卡住并执行后退重寻）。
 3. **赛场工程效率工具（训练卡专用）**：
    - **事件驱动黑匣子（Flight Recorder）**：每帧写一行紧凑 CSV 到 `/run/trace.csv`（内存盘零阻塞），仅在 `GrabStart / Missed / Backoff / Deposit / Lost` 事件时异步保存 1 张缩略 JPEG。插卡即可秒定位每次失误是“识别丢、停偏、滑球还是桶误检”。
-   - **训练卡 Wi-Fi 热调参模式**：训练阶段通过 `wifi_switch` + `akars serve` 扩展配置热更新接口（改完参数秒跑下一轮，省去反复拔卡挂载 ext4），比赛冻结版卡保持完全离线自启。
+   - **离线调参**。通过读卡器导出日志和配置，修改 `card-root/root/akars.toml` 后用 `02` 选 `2` 写回。比赛冻结版保留一份已核对的配置。
 
 ---
 

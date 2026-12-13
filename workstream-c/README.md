@@ -1,5 +1,24 @@
 # 路线 C：独立测试卡交接与验收
 
+板载以太网调试使用 `bash build.sh wired`，产物在 `out/wired`。`wired-qemu` 仅用于模拟网络和根分区回归。部署和故障定位见[有线调试说明](../有线调试说明.md)。
+
+## wired-r3 合并测试版
+
+在本目录执行 `bash build.sh wired-r3`，随后用同一 `WS_C_BUILD` 运行 `bash verify/check-r3.sh`。构建从固定提交展开，依次合入 Phase 0、存储、有线补丁和 `kernel/` 的 v3-r3 组件。`out/wired-r3` 与 `out/wired` 分开保存。`kernel/` 继续提供独立的取帧实验和 SD 导出镜像。
+
+- 相机保留 ioctl 7 的 64 字节诊断布局和微帧等待计数，加入 UVC 错帧丢弃、同 FID 帧头恢复、JPU 码流保护、限时复位和一次新帧重取。
+- 保留有线网卡、单扇区 SD 轮询、超时及 DMA 分配失败回滚。SG2002 页属性切换采用 C906 物理地址缓存维护，镜像校验检查 `cipa`、`ipa` 及屏障指令。
+- ext4 使用 v3-r3 的 JBD2 格式与校验算法、待提交元数据合并读取，保留本地日志区间检查和写入错误传播。
+- `verify/check-r3.sh` 在临时目录适配上游测试，覆盖相机恢复、模拟 JPU 寄存器、DMA、ext4 和 `e2fsck` 回放。需要上游测试所用 Rust 工具链、GCC、Python 3、e2fsprogs 与离线 Cargo 依赖。主机测试无法验证实车链路、掉电恢复或比赛成绩。
+
+## 离线版
+
+> 2026-12-13 离线版使用 `bash build.sh phase0`。保留 SD 单扇区轮询、超时处理、异常写入读回和 ext4 日志修复。通过读卡器部署，步骤见[刷卡说明](../刷卡说明.md)。[STORAGE-07](STORAGE-07.md) 保存历史存储测试记录。
+
+当前板端镜像在 `out/phase0`，构建、存储测试及模拟启动记录在 `out/phase0/verification`。QEMU 检查了待机入口和文件系统，实车启动与运动仍需单独验证。其他阶段镜像为历史基线。
+
+> 2026-12-12 更新：下文 `out/app/akars` 与出现静止故障的卡上程序相同，保留用于复现，勿重新部署。实机复测请使用 [静止故障修复版](../akars/MOTION-FIX.md)，保留 Phase0 内核，A/B 两侧均使用同一修复版应用。
+
 2026-12-12。**仅供独立测试卡。已完成离线开发、联编、主机回归；六项实车门槛均待测，未获准替换赛用卡。** 原厂卡、赛用卡和项目根目录的原始启动文件均不是输出目标。没有把主机模拟或历史的 33.7 ms 当作本次实测。
 
 ## 从哪里开始
@@ -11,10 +30,10 @@
 
 ## 构建及证据
 
-- 源码：`tgoskits` 固定 `88d98bd140358a947dc5baab2d6feb69e27b8e72`，`sg200x-bsp` 固定 `222ae7d8ec7da98bd3b393b8528ac7310b1508ae`。两仓均为独立检出，工作目录是 C-2b 完整源码。内核通过 Cargo 本地路径加载同级 BSP。除本地依赖与锁文件，仅改相机、设备映射、UVC 会话、JPU 解码与内存池。未修改启动链、文件系统、调度、网络、PWM 或 TPU 驱动。
-- `patches/<阶段>-<仓库>.patch` 各自相对原始提交，**不叠加**。`build.sh` 用 `git archive` 从指定基线在独立 Linux 临时构建目录还原，然后应用对应补丁，不使用未导出的工作树改动。若修改内核或 BSP 源码，需先将对应 `git diff --output=../patches/c2b-仓库名.patch` 从各仓库根目录重新导出，再联编。不要将 `WS_C_BUILD` 指向有个人文件的目录。
+- `tgoskits` 固定 `88d98bd140358a947dc5baab2d6feb69e27b8e72`，`sg200x-bsp` 固定 `222ae7d8ec7da98bd3b393b8528ac7310b1508ae`。工作树同时包含 C-2b 相机改动和共用存储修复。内核通过 Cargo 本地路径加载同级 BSP。
+- `build.sh` 用 `git archive` 在独立 Linux 目录还原源码。`phase0`、`c1`、`c2a`、`c2b` 四组阶段补丁只选一组，随后应用 `storage-<仓库>.patch`、`storage-sd.patch` 与 `storage-dtime.patch`。未导出的工作树修改不会自动进入构建。请将 `WS_C_BUILD` 指向专用构建目录。
 - 本机 GHCR 官方容器两次下载中断，实际用 WSL Ubuntu、仓库锁定的 `nightly-2026-05-28`、本机玄铁 musl 工具链、Clang 21、u-boot-tools 和 dtc。未声称复现官方容器环境。目标板配置是 `riscv64gc-unknown-none-elf`，`cargo starry build` 实际生成 `riscv64gc-unknown-linux-musl/release/starryos.uimg`。玄铁应用动态解释器为 `/lib/ld-musl-riscv64v0p7_xthead.so.1`，需要 `libcviruntime.so`、`libgcc_s.so.1` 和 `libc.so`。
-- 4 个镜像均已用 `mkimage`、`dumpimage` 核对 RISC-V、加载和入口地址 `0x80200000` 及内部 SHA256。单个文件 13,259,344 至 13,267,536 字节。`out/SHA256SUMS` 包含本次 4 个镜像、应用及 8 份补丁的 SHA256；重新构建会改变 FIT 时间戳，请单独归档新哈希。根目录基线内核 SHA256 为 `efcd2d0b40fdd8bca133b7317caada7f473bbe781ef8c4644a0adac67080feab`。
+- 使用 `mkimage`、`dumpimage` 核对 RISC-V、加载和入口地址 `0x80200000` 及内部 SHA256。`out/SHA256SUMS` 记录 6 个镜像、应用、阶段补丁、存储补丁、有线补丁和合并测试依赖的摘要。重新构建会改变 FIT 时间戳，需单独归档新哈希。离线内核通过 `02` 写回，有线版按有线调试说明部署。
 - 本机验证：应用 181 项通过（串行和默认并发均复跑过；首次并行联编时一个后台时序测试超时）；驱动模拟 4 项、A/B 日志检查 3 项通过。内核 Clippy 17/17 通过，最终版另跑 `sg2002` 定向检查和格式检查。BSP `cargo check` 通过，Clippy 仍有上游既有的两处 `abs_diff` 和两处缓存函数安全文档警告；其他依赖的未使用项警告未修改。见 `out/` 中日志。主机验证不模拟 JPU 寄存器执行、真实 USB 事务、物理缓存或启动过程。
 
 本机 WSL 在 `workstream-c` 下运行，构建脚本不访问卡。首次在其他环境运行需先准备上述两个指定提交的源码、Rust 工具链及交叉编译器、Clang、`mkimage`、`dumpimage`、`dtc`、`flock` 和应用的 TPU SDK 子模块。
@@ -39,7 +58,7 @@ AKARS_OUTPUT_DIR=../workstream-c/out/app bash scripts/race-cross.sh
 4. **ABI 和指针**：1 至 4 原命令不变。6 通过 `VmPtr::vm_read` 读取 16 B，7 通过 `vm_write` 写入 64 B，8 写 24 B 元数据。规格的 `CameraDiag` 示例有 4 个 u64 和 9 个 u32，字段净长 68 B，按 RV64 C 布局为 72 B。为满足固定 64 B，实际顺序为 4 个 u64（累计帧数和 3 段累计耗时）、6 个 u32（3 段最近耗时和 3 个异常计数）、偏移 56/58 的两个 u16（14 位微帧差和标志）、偏移 60 的 u32 曝光。两端有编译期大小/偏移检查及字段比对。第三方工具须按实际 ABI 解析。
 5. **JPU 容量**：池对齐 16 KiB，262,144 + 622,592 = 884,736 B，不超过 1 MiB。拒绝超大输入、越界扫描和过大输出。填充 `min(len+512, capacity)` 并据此 clean、设 BBC 末址、写指针和页数。覆盖 255/256/257 B 及容量边缘。25 ms 单调时钟限于解码完成轮询，不是 USB 全链路超时。
 6. **地址稳定**：C-2a 起固定预分配，出错只做 START_INIT 和状态清除，不释放 decoder。C-2b 持有独占映射，限制取帧线程，防止另一条 ioctl 4 覆盖帧；`munmap` 后解除限制。用户态核对序号、偏移、格式、尺寸与边界，只消费 I422。
-7. **缓存**：使用 `PhysicalCached`、`PROT_READ | MAP_SHARED`，限制改权限和映射扩展。映射交付前通过 BSP 的 `dcache_invalidate_after_dma` 执行 `dcache.ciall` 和 `fence rw,rw`，未删 DWC2 缓存操作。开启映射必须在真机检查双分辨率、旧帧和撕裂。
+7. **缓存**使用 `PhysicalCached`、`PROT_READ | MAP_SHARED`，限制改权限和映射扩展。历史版本在映射交付前执行全局 `dcache.ciall`。存储补丁改为按区间维护缓存并同步，保留 DWC2 收发所需操作。开启映射必须在真机检查双分辨率、旧帧和撕裂。
 8. **单核**：仍在调用者上下文和同一把相机锁下完成采集、解码、交付。应用打开 mmap 时禁用 `Latest` 后台线程，同步借用到 TPU 预处理和桶检测，下一次取帧前结束借用。Bulk 与 Isoch 的同 FID 新帧需以 SOI 开始且距上次 EOF 至少 32 微帧；保留 JPEG 长度及 SOI/EOI 检查。
 
 ## 独立卡实测与回退

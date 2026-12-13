@@ -1,0 +1,2475 @@
+diff --git a/components/axcpu/src/riscv/asm.rs b/components/axcpu/src/riscv/asm.rs
+index ed9d1f8..a5c0070 100644
+--- a/components/axcpu/src/riscv/asm.rs
++++ b/components/axcpu/src/riscv/asm.rs
+@@ -6,6 +6,43 @@ use riscv::{
+     register::{satp, sstatus, stvec},
+ };
+ 
++#[doc = "Orders CPU cache maintenance and DMA page attribute transitions."]
++#[inline]
++pub fn dma_barrier() {
++    #[cfg(all(target_arch = "riscv64", feature = "xuantie-c9xx"))]
++    unsafe {
++        core::arch::asm!(".long 0x0190000b", options(nostack))
++    };
++    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
++}
++
++#[doc = "Clean and invalidate exclusively owned, page-aligned DMA memory before switching \
++         attributes."]
++#[inline]
++pub fn dma_clean_invalidate(start: usize, size: usize) {
++    #[cfg(all(target_arch = "riscv64", feature = "xuantie-c9xx"))]
++    for address in (start..start + size).step_by(64) {
++        unsafe {
++            core::arch::asm!(".insn i 0x0b, 0, x0, {0}, 0x027", in(reg) address, options(nostack))
++        };
++    }
++    #[cfg(not(all(target_arch = "riscv64", feature = "xuantie-c9xx")))]
++    let _ = (start, size);
++}
++
++#[doc = "Invalidate stale aliases of exclusively owned, previously cleaned DMA pages."]
++#[inline]
++pub fn dma_invalidate(start: usize, size: usize) {
++    #[cfg(all(target_arch = "riscv64", feature = "xuantie-c9xx"))]
++    for address in (start..start + size).step_by(64) {
++        unsafe {
++            core::arch::asm!(".insn i 0x0b, 0, x0, {0}, 0x026", in(reg) address, options(nostack))
++        };
++    }
++    #[cfg(not(all(target_arch = "riscv64", feature = "xuantie-c9xx")))]
++    let _ = (start, size);
++}
++
+ /// Allows the current CPU to respond to interrupts.
+ #[inline]
+ pub fn enable_irqs() {
+diff --git a/components/axklib/src/dma.rs b/components/axklib/src/dma.rs
+index 98bef2a..660cde7 100644
+--- a/components/axklib/src/dma.rs
++++ b/components/axklib/src/dma.rs
+@@ -118,6 +118,12 @@ impl CoherentDmaPolicy {
+         crate::klib::mem_restore_dma_cached(start, num_pages * PAGE_SIZE_4K)
+             .map_err(|_| DmaError::NoMemory)
+     }
++
++    unsafe fn release_pages(address: NonNull<u8>, pages: usize) {
++        if Self::restore_cached(address, pages).is_ok() {
++            unsafe { DmaPages::dealloc_pages(address, pages) };
++        }
++    }
+ }
+ 
+ impl DmaOp for KlibDma {
+@@ -141,7 +147,7 @@ impl DmaOp for KlibDma {
+         #[cfg(target_arch = "riscv64")]
+         {
+             if CoherentDmaPolicy::make_uncached(&pages, layout).is_err() {
+-                unsafe { DmaPages::dealloc_pages(pages.cpu_addr, pages.num_pages) };
++                unsafe { CoherentDmaPolicy::release_pages(pages.cpu_addr, pages.num_pages) };
+                 return None;
+             }
+         }
+@@ -151,15 +157,13 @@ impl DmaOp for KlibDma {
+     unsafe fn dealloc_contiguous(&self, handle: DmaAllocHandle) {
+         let num_pages = DmaPages::layout_pages(handle.layout());
+         #[cfg(target_arch = "riscv64")]
+-        {
+-            if CoherentDmaPolicy::restore_cached(handle.as_ptr(), num_pages).is_err() {
+-                // Refuse to hand uncached pages back to the cached page
+-                // allocator; leak this allocation rather than corrupt future
+-                // cached users.
+-                return;
+-            }
+-        }
+-        unsafe { DmaPages::dealloc_pages(handle.as_ptr(), num_pages) };
++        unsafe {
++            CoherentDmaPolicy::release_pages(handle.as_ptr(), num_pages)
++        };
++        #[cfg(not(target_arch = "riscv64"))]
++        unsafe {
++            DmaPages::dealloc_pages(handle.as_ptr(), num_pages)
++        };
+     }
+ 
+     unsafe fn alloc_coherent(
+@@ -169,7 +173,7 @@ impl DmaOp for KlibDma {
+     ) -> Option<DmaAllocHandle> {
+         let pages = unsafe { DmaPages::alloc_for_layout(constraints, layout).ok()? };
+         if CoherentDmaPolicy::make_uncached(&pages, layout).is_err() {
+-            unsafe { DmaPages::dealloc_pages(pages.cpu_addr, pages.num_pages) };
++            unsafe { CoherentDmaPolicy::release_pages(pages.cpu_addr, pages.num_pages) };
+             return None;
+         }
+ 
+@@ -178,10 +182,7 @@ impl DmaOp for KlibDma {
+ 
+     unsafe fn dealloc_coherent(&self, handle: DmaAllocHandle) {
+         let num_pages = DmaPages::layout_pages(handle.layout());
+-        if CoherentDmaPolicy::restore_cached(handle.as_ptr(), num_pages).is_err() {
+-            return;
+-        }
+-        unsafe { DmaPages::dealloc_pages(handle.as_ptr(), num_pages) };
++        unsafe { CoherentDmaPolicy::release_pages(handle.as_ptr(), num_pages) };
+     }
+ 
+     unsafe fn map_streaming(
+diff --git a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/blockdev/journal.rs
+index 20e33be..fa90a8c 100644
+--- a/components/rsext4/src/blockdev/journal.rs
++++ b/components/rsext4/src/blockdev/journal.rs
+@@ -76,6 +76,108 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn range_reads_overlay_pending_inodes_without_discarding_siblings() {
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
++        dev.set_journal_superblock(JournalSuperBllockS::default(), AbsoluteBN::new(128));
++        let table = AbsoluteBN::new(50);
++        let mut block = vec![0; BLOCK_SIZE];
++        block[8] = 65;
++        dev.write_blocks(&block, table, 1, true).unwrap();
++        let mut range = vec![0; BLOCK_SIZE * 3];
++        dev.read_blocks(&mut range, AbsoluteBN::new(49), 3).unwrap();
++        assert_eq!(range[BLOCK_SIZE + 8], 65);
++        assert_eq!(range[8], 0);
++        assert_eq!(range[2 * BLOCK_SIZE + 8], 0);
++        dev.read_blocks(&mut block, table, 1).unwrap();
++        block[7 * 256 + 8] = 72;
++        dev.write_blocks(&block, table, 1, true).unwrap();
++        dev.umount_commit().unwrap();
++        let disk = dev.into_inner();
++        assert_eq!(disk.data[50 * BLOCK_SIZE + 8], 65);
++        assert_eq!(disk.data[50 * BLOCK_SIZE + 7 * 256 + 8], 72);
++    }
++
++    #[test]
++    fn automatic_commits_follow_fragmented_journal_mapping() {
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
++        let mapping = (0..32).map(|idx| AbsoluteBN::new(128 + 2 * idx)).collect();
++        dev.set_journal_superblock_with_mapping(JournalSuperBllockS::default(), mapping)
++            .unwrap();
++        let blocks = JBD2_BUFFER_MAX + 1;
++        dev.write_blocks(
++            &vec![42; blocks * BLOCK_SIZE],
++            AbsoluteBN::new(3),
++            blocks as u32,
++            true,
++        )
++        .unwrap();
++        let disk = dev.into_inner();
++        assert!(
++            disk.data[129 * BLOCK_SIZE..130 * BLOCK_SIZE]
++                .iter()
++                .all(|byte| *byte == 0)
++        );
++        assert_eq!(
++            &disk.data[130 * BLOCK_SIZE..130 * BLOCK_SIZE + 4],
++            &0xc03b3998u32.to_be_bytes()
++        );
++    }
++
++    #[test]
++    fn checksummed_transaction_recovers_only_intact_escaped_payloads() {
++        use crate::jbd2::jbdstruct::*;
++        let header = JournalSuperBllockS {
++            s_uuid: [0x9c; 16],
++            s_feature_incompat: JBD2_FEATURE_INCOMPAT_CSUM_V3 | JBD2_FEATURE_INCOMPAT_64BIT,
++            s_checksum_type: JBD2_CRC32C_CHKSUM,
++            s_maxlen: 32,
++            ..Default::default()
++        };
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
++        dev.set_journal_superblock(header, AbsoluteBN::new(128));
++        let mut payload = vec![0x7c; 2 * BLOCK_SIZE];
++        payload[..4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
++        dev.write_blocks(&payload, AbsoluteBN::new(50), 2, true)
++            .unwrap();
++        dev.umount_commit().unwrap();
++        let disk = dev.into_inner();
++        let descriptor = &disk.data[129 * BLOCK_SIZE..130 * BLOCK_SIZE];
++        assert_eq!(&descriptor[28..44], &header.s_uuid);
++        assert_eq!(&disk.data[130 * BLOCK_SIZE..130 * BLOCK_SIZE + 4], &[0; 4]);
++        assert_eq!(
++            &disk.data[50 * BLOCK_SIZE..52 * BLOCK_SIZE],
++            payload.as_slice()
++        );
++        for damaged in [None, Some(129), Some(130), Some(131), Some(132)] {
++            let mut restored = MemBlockDev {
++                data: disk.data.clone(),
++            };
++            restored.data[50 * BLOCK_SIZE..52 * BLOCK_SIZE].fill(0);
++            if let Some(index) = damaged {
++                restored.data[index * BLOCK_SIZE + 128] ^= 1;
++            }
++            let mut replay = Jbd2Dev::initial_jbd2dev(0, restored, true);
++            replay.set_journal_superblock(
++                JournalSuperBllockS {
++                    s_start: 1,
++                    ..header
++                },
++                AbsoluteBN::new(128),
++            );
++            let status = replay.journal_replay_checked();
++            let image = replay.into_inner();
++            let home = &image.data[50 * BLOCK_SIZE..52 * BLOCK_SIZE];
++            if damaged.is_some() {
++                assert_eq!(status, ReplayStatus::Incomplete);
++                assert!(home.iter().all(|byte| *byte == 0));
++            } else {
++                assert_eq!(status, ReplayStatus::Complete);
++                assert_eq!(home, payload.as_slice());
++            }
++        }
++    }
++
+     #[test]
+     fn auto_commit_invalidates_stale_block_cache() {
+         let mut dev = Jbd2Dev::initial_jbd2dev(0, MemBlockDev::new(256), true);
+@@ -105,6 +207,7 @@ pub struct Jbd2Dev<B: BlockDevice> {
+     _mode: u8,
+     inner: BlockDev<B>,
+     journal_use: bool,
++    noatime: bool,
+     _state: Jbd2RunState,
+     system: Option<JBD2DEVSYSTEM>,
+     journal_blocks: Vec<AbsoluteBN>,
+@@ -114,6 +217,7 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+     fn enqueue_journal_update(
+         system: &mut JBD2DEVSYSTEM,
+         raw_dev: &mut B,
++        journal_blocks: &[AbsoluteBN],
+         update: Jbd2Update,
+     ) -> Ext4Result<bool> {
+         if let Some(existing) = system
+@@ -127,8 +231,7 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+ 
+         let mut committed = false;
+         if system.commit_queue.len() >= JBD2_BUFFER_MAX {
+-            system.commit_transaction(raw_dev)?;
+-            committed = true;
++            committed = system.commit_transaction_with_mapping(raw_dev, journal_blocks)?;
+         }
+ 
+         system.commit_queue.push(update);
+@@ -156,6 +259,7 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+             _mode,
+             inner: block_dev,
+             journal_use: use_journal,
++            noatime: false,
+             _state: Jbd2RunState::Commit,
+             system: None,
+             journal_blocks: Vec::new(),
+@@ -171,6 +275,14 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+         self.journal_use
+     }
+ 
++    pub fn set_noatime(&mut self, noatime: bool) {
++        self.noatime = noatime;
++    }
++
++    pub(crate) fn noatime(&self) -> bool {
++        self.noatime
++    }
++
+     /// Returns the current journal transaction sequence if journal is active.
+     pub fn journal_sequence(&self) -> Option<u32> {
+         self.system.as_ref().map(|s| s.sequence)
+@@ -266,24 +378,22 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+     }
+ 
+     /// Commits all buffered journal transactions during unmount.
+-    pub fn umount_commit(&mut self) {
++    pub fn umount_commit(&mut self) -> Ext4Result<()> {
+         if !self.journal_use {
+             trace!("Journal disabled, skip commit");
+-            return;
++            return Ok(());
+         }
+ 
+         if let Some(system) = self.system.as_mut() {
+             let committed = system
+-                .commit_transaction_with_mapping(self.inner.device_mut(), &self.journal_blocks)
+-                .expect("journal transaction commit failed");
++                .commit_transaction_with_mapping(self.inner.device_mut(), &self.journal_blocks)?;
+             if committed {
+-                self.inner
+-                    .invalidate_cache()
+-                    .expect("invalidate_cache failed during umount commit");
++                self.inner.invalidate_cache()?;
+             }
+         } else {
+             trace!("Journal enabled but system uninitialized, skip commit");
+         }
++        Ok(())
+     }
+ 
+     /// Writes the current internal block buffer.
+@@ -306,9 +416,10 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+         };
+         let raw_dev = self.inner.device_mut();
+ 
+-        let committed = Self::enqueue_journal_update(system, raw_dev, updates)?;
++        let committed =
++            Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         if committed {
+-            let _ = self.inner.invalidate_cache();
++            self.inner.invalidate_cache()?;
+         }
+         trace!("[JBD2 buffer] queued metadata block {block_id}");
+         Ok(())
+@@ -347,7 +458,20 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+         block_id: AbsoluteBN,
+         count: u32,
+     ) -> Ext4Result<()> {
+-        self.inner.read_blocks(buf, block_id, count)
++        self.inner.read_blocks(buf, block_id, count)?;
++        if self.journal_use
++            && let Some(system) = self.system.as_ref()
++        {
++            for update in &system.commit_queue {
++                if let Some(index) = update.0.raw().checked_sub(block_id.raw())
++                    && index < u64::from(count)
++                {
++                    let offset = index as usize * BLOCK_SIZE;
++                    buf[offset..offset + BLOCK_SIZE].copy_from_slice(&update.1[..]);
++                }
++            }
++        }
++        Ok(())
+     }
+ 
+     /// Writes multiple blocks, optionally journaling metadata buffers.
+@@ -382,10 +506,11 @@ impl<B: BlockDevice> Jbd2Dev<B> {
+             boxbuf[..].copy_from_slice(&buf[off..off + BLOCK_SIZE]);
+             let updates = Jbd2Update(block_id.checked_add(i)?, boxbuf);
+ 
+-            committed_any |= Self::enqueue_journal_update(system, raw_dev, updates)?;
++            committed_any |=
++                Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         }
+         if committed_any {
+-            let _ = self.inner.invalidate_cache();
++            self.inner.invalidate_cache()?;
+         }
+ 
+         Ok(())
+diff --git a/components/rsext4/src/ext4/mount.rs b/components/rsext4/src/ext4/mount.rs
+index 41197f8..5255360 100644
+--- a/components/rsext4/src/ext4/mount.rs
++++ b/components/rsext4/src/ext4/mount.rs
+@@ -220,7 +220,10 @@ impl Ext4FileSystem {
+                         error!("Journal inode missing while filesystem needs recovery");
+                         return Err(Ext4Error::corrupted());
+                     }
+-                    create_journal_entry(&mut fs, block_dev).expect("create journal entry failed");
++                    if options.readonly {
++                        return Err(Ext4Error::corrupted());
++                    }
++                    create_journal_entry(&mut fs, block_dev)?;
+                 }
+             }
+             if needs_recovery && options.replay_journal && !fs.superblock.has_journal() {
+@@ -233,9 +236,8 @@ impl Ext4FileSystem {
+                 // By this point the journal inode must exist, so resolve its
+                 // first data block and hand the loaded journal superblock to
+                 // `Jbd2Dev`.
+-                let mut j_inode = fs
+-                    .get_inode_by_num(block_dev, InodeNumber::new(JOURNAL_FILE_INODE as u32)?)
+-                    .expect("load journal inode failed");
++                let mut j_inode =
++                    fs.get_inode_by_num(block_dev, InodeNumber::new(JOURNAL_FILE_INODE as u32)?)?;
+ 
+                 let journal_blocks =
+                     fs.journal_blocks(block_dev, &mut j_inode)
+@@ -250,12 +252,28 @@ impl Ext4FileSystem {
+                 fs.journal_sb_block_start = Some(journal_first_block);
+                 let journal_data = fs
+                     .datablock_cache
+-                    .get_or_load(block_dev, journal_first_block)
+-                    .expect("load journal superblock block failed")
++                    .get_or_load(block_dev, journal_first_block)?
+                     .data
+                     .clone();
+ 
+-                let j_sb = JournalSuperBllockS::from_disk_bytes(&journal_data);
++                let mut j_sb = JournalSuperBllockS::from_disk_bytes(&journal_data);
++                if j_sb.s_header.h_magic != JBD2_MAGIC
++                    || j_sb.s_header.h_blocktype != JBD2_BLOCKTYPE_SUPERBLOCK_V2
++                    || j_sb.s_blocksize != BLOCK_SIZE as u32
++                    || j_sb.s_first == 0
++                    || j_sb.s_first >= j_sb.s_maxlen
++                    || j_sb.s_maxlen as usize > journal_blocks.len()
++                    || j_sb.s_start >= j_sb.s_maxlen
++                    || (j_sb.s_start != 0 && j_sb.s_start < j_sb.s_first)
++                    || (j_sb.s_checksum_type == JBD2_CRC32C_CHKSUM
++                        && j_sb.s_checksum != jbd2_superblock_csum32(&j_sb))
++                {
++                    return Err(Ext4Error::corrupted());
++                }
++                if !needs_recovery && !options.readonly && j_sb.s_start != 0 {
++                    j_sb.s_start = 0;
++                    j_sb.s_sequence = j_sb.s_sequence.wrapping_add(j_sb.s_maxlen);
++                }
+ 
+                 block_dev.set_journal_superblock_with_mapping(j_sb, journal_blocks)?;
+ 
+@@ -283,7 +301,8 @@ impl Ext4FileSystem {
+                     // mounting from the recovered on-disk state.
+                     fs.reload_after_journal_replay(block_dev)?;
+                     fs.clear_recovery_state();
+-                } else if !options.readonly && block_dev.is_use_journal() {
++                }
++                if !options.readonly && block_dev.is_use_journal() {
+                     fs.set_recovery_state();
+                 }
+             }
+@@ -471,7 +490,7 @@ impl Ext4FileSystem {
+         // can distinguish an unclean shutdown from a real EXT4_ERROR_FS state.
+         if !options.readonly {
+             fs.sync_filesystem(block_dev)?;
+-            block_dev.umount_commit();
++            block_dev.umount_commit()?;
+         }
+ 
+         Ok(fs)
+diff --git a/components/rsext4/src/ext4/sync.rs b/components/rsext4/src/ext4/sync.rs
+index 068a02f..448dfe7 100644
+--- a/components/rsext4/src/ext4/sync.rs
++++ b/components/rsext4/src/ext4/sync.rs
+@@ -37,7 +37,7 @@ impl Ext4FileSystem {
+ 
+         // Commit the journal transaction so all queued metadata (including
+         // the superblock with s_state = VALID_FS) is checkpointed to disk.
+-        block_dev.umount_commit();
++        block_dev.umount_commit()?;
+ 
+         self.mounted = false;
+         info!("Filesystem unmounted cleanly");
+diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd2.rs
+index c7bfc30..63e821a 100644
+--- a/components/rsext4/src/jbd2/jbd2.rs
++++ b/components/rsext4/src/jbd2/jbd2.rs
+@@ -9,7 +9,7 @@ use crate::{
+     bmalloc::{AbsoluteBN, InodeNumber},
+     checksum::jbd2_update_superblock_checksum,
+     config::*,
+-    crc32c::crc32c::ext4_superblock_has_metadata_csum,
++    crc32c::{crc32c::ext4_superblock_has_metadata_csum, crc32c_append, crc32c_init},
+     disknode::*,
+     endian::*,
+     error::*,
+@@ -48,6 +48,7 @@ fn zero_block_list<B: BlockDevice>(
+ struct ReplayTag {
+     block: AbsoluteBN,
+     flags: u32,
++    checksum: Option<u32>,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -100,6 +101,18 @@ impl<'a> ReplayRing<'a> {
+         })
+     }
+ 
++    fn valid_home(&self, block: AbsoluteBN, total: u64) -> bool {
++        block.raw() < total
++            && if self.blocks.is_empty() {
++                block
++                    .raw()
++                    .checked_sub(self.start_block.raw())
++                    .is_none_or(|rel| rel > u64::from(self.last_rel))
++            } else {
++                !self.blocks.contains(&block)
++            }
++    }
++
+     fn phys(&self, rel: u32) -> Ext4Result<AbsoluteBN> {
+         if self.blocks.is_empty() {
+             return self.start_block.checked_add(rel);
+@@ -173,6 +186,24 @@ impl JBD2DEVSYSTEM {
+         }
+     }
+ 
++    fn checksum_seed(&self) -> Ext4Result<Option<u32>> {
++        let header = &self.jbd2_super_block;
++        let supported = 1 | JBD2_FEATURE_INCOMPAT_64BIT | JBD2_FEATURE_INCOMPAT_CSUM_V3;
++        if header.s_feature_incompat & !supported != 0
++            || header.s_feature_compat != 0
++            || header.s_feature_ro_compat != 0
++        {
++            return Err(Ext4Error::invalid_input());
++        }
++        if !self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3) {
++            return Ok(None);
++        }
++        if header.s_checksum_type != JBD2_CRC32C_CHKSUM {
++            return Err(Ext4Error::corrupted());
++        }
++        Ok(Some(crc32c_append(crc32c_init(), &header.s_uuid)))
++    }
++
+     fn parse_replay_tags(&self, desc_buf: &[u8; BLOCK_SIZE], tid: u32) -> Option<Vec<ReplayTag>> {
+         let has_csum_v3 = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_CSUM_V3);
+         let has_64bit = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_64BIT);
+@@ -193,7 +224,7 @@ impl JBD2DEVSYSTEM {
+                     && tag.t_blocknr_high == 0
+                     && tag.t_checksum == 0;
+                 off += JBD2_TAG3_SIZE;
+-                (block, tag.t_flags, all_zero)
++                (block, tag.t_flags, all_zero, Some(tag.t_checksum))
+             } else {
+                 if off + JBD2_TAG_SIZE > BLOCK_SIZE {
+                     debug!("[JBD2 replay] descriptor tag truncated: tid={tid} tag_idx={tag_idx}");
+@@ -224,10 +255,17 @@ impl JBD2DEVSYSTEM {
+                     && tag.t_checksum == 0
+                     && tag.t_flags == 0
+                     && block_high == 0;
+-                (block, u32::from(tag.t_flags), all_zero)
++                (block, u32::from(tag.t_flags), all_zero, None)
+             };
+ 
+-            let (block, flags, all_zero) = parsed;
++            let (block, flags, all_zero, checksum) = parsed;
++            if has_csum_v3
++                && (off > BLOCK_SIZE - 4
++                    || flags & !0x0b != 0
++                    || (!has_64bit && block > u64::from(u32::MAX)))
++            {
++                return None;
++            }
+             if all_zero && desc_buf[off..].iter().all(|b| *b == 0) {
+                 break;
+             }
+@@ -242,6 +280,7 @@ impl JBD2DEVSYSTEM {
+             tags.push(ReplayTag {
+                 block: AbsoluteBN::new(block),
+                 flags,
++                checksum,
+             });
+ 
+             if !same_uuid {
+@@ -252,16 +291,23 @@ impl JBD2DEVSYSTEM {
+                     );
+                     return None;
+                 }
++                let uuid = &desc_buf[off..off + JBD2_UUID_SIZE];
++                if has_csum_v3
++                    && (off + JBD2_UUID_SIZE > BLOCK_SIZE - 4
++                        || (uuid != self.jbd2_super_block.s_uuid && uuid != [0; JBD2_UUID_SIZE]))
++                {
++                    return None;
++                }
+                 off += JBD2_UUID_SIZE;
+             }
+             tag_idx += 1;
+ 
+             if last {
+-                break;
++                return Some(tags);
+             }
+         }
+ 
+-        Some(tags)
++        (!has_csum_v3).then_some(tags)
+     }
+ 
+     fn parse_revoke_blocks(
+@@ -307,19 +353,13 @@ impl JBD2DEVSYSTEM {
+         &mut self,
+         block_dev: &mut B,
+         journal_blocks: &[AbsoluteBN],
+-    ) {
+-        let sb_block = self
+-            .journal_phys_block(journal_blocks, 0)
+-            .expect("journal superblock block is invalid");
++    ) -> Ext4Result<()> {
++        let sb_block = self.journal_phys_block(journal_blocks, 0)?;
+         let mut sb_data = [0u8; BLOCK_SIZE];
+-        block_dev
+-            .read(&mut sb_data, sb_block, 1)
+-            .expect("Read journal superblock failed");
++        block_dev.read(&mut sb_data, sb_block, 1)?;
+         jbd2_update_superblock_checksum(&mut self.jbd2_super_block);
+         self.jbd2_super_block.to_disk_bytes(&mut sb_data[0..1024]);
+-        block_dev
+-            .write(&sb_data, sb_block, 1)
+-            .expect("Write journal superblock failed");
++        block_dev.write(&sb_data, sb_block, 1)
+     }
+ 
+     /// Returns the next writable journal block, handling wrap-around.
+@@ -343,7 +383,8 @@ impl JBD2DEVSYSTEM {
+         // The first commit initializes `s_start` in the journal superblock.
+         if self.jbd2_super_block.s_start == 0 {
+             self.jbd2_super_block.s_start = self.jbd2_super_block.s_first;
+-            self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
++            self.write_journal_superblock_with_mapping(block_dev, journal_blocks)?;
++            block_dev.flush()?;
+             self.head += 1;
+             let mut rel = self
+                 .jbd2_super_block
+@@ -414,74 +455,91 @@ impl JBD2DEVSYSTEM {
+         new_jbd_header.to_disk_bytes(&mut desc_buffer[0..JournalHeaderS::disk_size()]);
+ 
+         let mut current_offset = JBD2_DESCRIPTOR_HEADER_SIZE;
+-        let mut first_tag = true;
+-        // Emit one tag per metadata block queued for this transaction.
+-        for (idx, update) in self.commit_queue.iter().enumerate() {
+-            // Metadata blocks that begin with the journal magic must be escaped
+-            // so replay never mistakes them for journal headers.
+-            let mut tag = JournalBlockTagS {
+-                t_blocknr: update.0.to_u32()?,
+-                t_checksum: 0,
+-                t_flags: 0,
+-            };
+-            let magic: u32 = u32::from_le_bytes(update.1[0..4].try_into().unwrap());
+-            if magic == JBD2_MAGIC {
+-                tag.t_flags |= JOURNAL_ESCAPE;
+-                debug!("[JBD2 commit] escaping metadata block that begins with journal magic");
++        let has_64bit = self.has_incompat_feature(JBD2_FEATURE_INCOMPAT_64BIT);
++        let seed = self.checksum_seed()?;
++        let payload_seed = seed.map(|value| crc32c_append(value, &tid.to_be_bytes()));
++        let tag_size = if seed.is_some() {
++            JBD2_TAG3_SIZE
++        } else if has_64bit {
++            JBD2_TAG_SIZE + JBD2_TAG_BLOCKNR_HIGH_SIZE
++        } else {
++            JBD2_TAG_SIZE
++        };
++        let ring = ReplayRing::new(self, journal_blocks).ok_or_else(Ext4Error::corrupted)?;
++        if self.jbd2_super_block.s_start != 0
++            || ring.first_rel == 0
++            || self.commit_queue.len() + 2 > (ring.last_rel - ring.first_rel + 1) as usize
++            || self.commit_queue.len()
++                > (BLOCK_SIZE - 4 - current_offset - JBD2_UUID_SIZE) / tag_size
++        {
++            return Err(Ext4Error::corrupted());
++        }
++        for (index, update) in self.commit_queue.iter().enumerate() {
++            if !ring.valid_home(update.0, block_dev.total_blocks()) {
++                return Err(Ext4Error::corrupted());
+             }
+-
+-            if idx == self.commit_queue.len() - 1 {
+-                tag.t_flags |= JBD2_FLAG_LAST_TAG;
++            let number = update.0.raw();
++            let high = (number >> 32) as u32;
++            if !has_64bit && high != 0 {
++                return Err(Ext4Error::invalid_input());
+             }
+-
+-            if !first_tag {
+-                tag.t_flags |= JBD2_FLAG_SAME_UUID;
++            let escaped = update.1.starts_with(&JBD2_MAGIC.to_be_bytes());
++            let mut flags = if escaped { JOURNAL_ESCAPE } else { 0 };
++            if index + 1 == self.commit_queue.len() {
++                flags |= JBD2_FLAG_LAST_TAG;
+             }
+-
+-            debug!(
+-                "[JBD2 commit] tid={} tag_idx={} t_blocknr={} t_flags=0x{:x}",
+-                tid, idx, tag.t_blocknr, tag.t_flags,
+-            );
+-            tag.to_disk_bytes(&mut desc_buffer[current_offset..current_offset + JBD2_TAG_SIZE]);
+-            current_offset += JBD2_TAG_SIZE;
+-
+-            if first_tag {
++            if index != 0 {
++                flags |= JBD2_FLAG_SAME_UUID;
++            }
++            let tag = &mut desc_buffer[current_offset..current_offset + tag_size];
++            if let Some(initial) = payload_seed {
++                let checksum = if escaped {
++                    crc32c_append(crc32c_append(initial, &[0; 4]), &update.1[4..])
++                } else {
++                    crc32c_append(initial, &update.1[..])
++                };
++                JournalBlockTag3S {
++                    t_blocknr: number as u32,
++                    t_blocknr_high: high,
++                    t_flags: u32::from(flags),
++                    t_checksum: checksum,
++                }
++                .to_disk_bytes(tag);
++            } else {
++                JournalBlockTagS {
++                    t_blocknr: number as u32,
++                    t_flags: flags,
++                    t_checksum: 0,
++                }
++                .to_disk_bytes(tag);
++                if has_64bit {
++                    tag[JBD2_TAG_SIZE..].copy_from_slice(&high.to_be_bytes());
++                }
++            }
++            current_offset += tag_size;
++            if index == 0 {
+                 desc_buffer[current_offset..current_offset + JBD2_UUID_SIZE]
+                     .copy_from_slice(&self.jbd2_super_block.s_uuid);
+                 current_offset += JBD2_UUID_SIZE;
+-                first_tag = false;
+             }
+         }
+-
+-        // Persist the descriptor first.
++        if let Some(initial) = seed {
++            let checksum = crc32c_append(initial, &desc_buffer);
++            desc_buffer[BLOCK_SIZE - 4..].copy_from_slice(&checksum.to_be_bytes());
++        }
+         let block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+-        debug!("[JBD2 commit] tid={tid} descriptor_block_id={block_id} (absolute)");
+         block_dev.write(&desc_buffer, block_id, 1)?;
+-
+-        let mut no_escape: Vec<(AbsoluteBN, [u8; BLOCK_SIZE])> = Vec::new();
+-        for update in self.commit_queue.iter() {
+-            let mut check_data: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+-            check_data.copy_from_slice(&*update.1);
+-            let magic = u32::from_le_bytes(check_data[0..4].try_into().unwrap());
+-            if magic == JBD2_MAGIC {
+-                debug!("[JBD2 commit] zero escaped journal magic in payload copy");
+-                check_data[0..4].fill(0);
++        for index in 0..self.commit_queue.len() {
++            let target = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
++            let bytes = &self.commit_queue[index].1[..];
++            if bytes.starts_with(&JBD2_MAGIC.to_be_bytes()) {
++                desc_buffer[..4].fill(0);
++                desc_buffer[4..].copy_from_slice(&bytes[4..]);
++                block_dev.write(&desc_buffer, target, 1)?;
++            } else {
++                block_dev.write(bytes, target, 1)?;
+             }
+-            no_escape.push((update.0, check_data));
+         }
+-
+-        // Then write the journaled metadata payload blocks.
+-        for (idx, up) in no_escape.iter().enumerate() {
+-            let metadata_journal_block_id =
+-                self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+-            debug!(
+-                "[JBD2 commit] tid={} meta_idx={} journal_block_id={} (absolute) \
+-                 target_phys_block={}",
+-                tid, idx, metadata_journal_block_id, up.0
+-            );
+-            block_dev.write(&up.1, metadata_journal_block_id, 1)?;
+-        }
+-
+         block_dev.flush()?;
+ 
+         // Write the commit block BEFORE checkpointing so that a crash during
+@@ -504,11 +562,15 @@ impl JBD2DEVSYSTEM {
+         };
+ 
+         commit_block.to_disk_bytes(&mut commit_buffer);
++        if let Some(initial) = seed {
++            let checksum = crc32c_append(initial, &commit_buffer);
++            commit_buffer[16..20].copy_from_slice(&checksum.to_be_bytes());
++        }
+         let commit_block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+         debug!("[JBD2 commit] tid={tid} commit_block_id={commit_block_id} (absolute)");
+         block_dev.write(&commit_buffer, commit_block_id, 1)?;
+         block_dev.flush()?;
+-        self.sequence += 1;
++        self.sequence = self.sequence.wrapping_add(1);
+ 
+         // Checkpoint: write metadata back to home blocks now that the commit
+         // record is safely on disk. If the system crashes here the journal
+@@ -519,14 +581,12 @@ impl JBD2DEVSYSTEM {
+         }
+         block_dev.flush()?;
+ 
+-        self.commit_queue.clear();
+-        debug!("[JBD2 buffer] commit queue cleared");
+-
+         self.jbd2_super_block.s_sequence = self.sequence;
+         self.jbd2_super_block.s_start = 0;
+         self.head = 0;
+-        self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
++        self.write_journal_superblock_with_mapping(block_dev, journal_blocks)?;
+         block_dev.flush()?;
++        self.commit_queue.clear();
+         debug!(
+             "[JBD2 commit] end: tid={} new_sequence={}",
+             tid, self.sequence
+@@ -547,6 +607,12 @@ impl JBD2DEVSYSTEM {
+         let mut revoked_blocks = BTreeSet::new();
+         let max_records = ring.last_rel - ring.first_rel + 1;
+         let mut records = 0u32;
++        let Ok(seed) = self.checksum_seed() else {
++            return ReplayScan::Incomplete {
++                restart_rel: start_rel,
++                records,
++            };
++        };
+ 
+         for _ in 0..max_records {
+             records = records.saturating_add(1);
+@@ -582,6 +648,22 @@ impl JBD2DEVSYSTEM {
+                 return ReplayScan::CleanEnd { records };
+             }
+ 
++            if let Some(initial) = seed {
++                let offset = if hdr.h_blocktype == JBD2_BLOCKTYPE_COMMIT {
++                    16
++                } else {
++                    BLOCK_SIZE - 4
++                };
++                let stored = u32::from_be_bytes(record_buf[offset..offset + 4].try_into().unwrap());
++                record_buf[offset..offset + 4].fill(0);
++                if crc32c_append(initial, &record_buf) != stored {
++                    return ReplayScan::Incomplete {
++                        restart_rel: start_rel,
++                        records,
++                    };
++                }
++            }
++
+             match hdr.h_blocktype {
+                 JBD2_BLOCKTYPE_DESCRIPTOR => {
+                     let tags = match self.parse_replay_tags(&record_buf, expect_seq) {
+@@ -596,6 +678,14 @@ impl JBD2DEVSYSTEM {
+                     };
+ 
+                     for tag in tags {
++                        if payloads.len() >= max_records as usize
++                            || !ring.valid_home(tag.block, block_dev.total_blocks())
++                        {
++                            return ReplayScan::Incomplete {
++                                restart_rel: start_rel,
++                                records,
++                            };
++                        }
+                         ring.advance(&mut record_rel);
+                         if ring.phys(record_rel).is_err() {
+                             return ReplayScan::Incomplete {
+@@ -636,6 +726,22 @@ impl JBD2DEVSYSTEM {
+                     let mut applied_payloads = 0usize;
+                     let mut journal_read_ops = 0usize;
+                     let mut home_write_ops = 0usize;
++                    let mut data = Vec::new();
++                    let Some(bytes) = committed.len().checked_mul(BLOCK_SIZE) else {
++                        return ReplayScan::Incomplete {
++                            restart_rel: start_rel,
++                            records,
++                        };
++                    };
++                    if data.try_reserve_exact(bytes).is_err() {
++                        return ReplayScan::Incomplete {
++                            restart_rel: start_rel,
++                            records,
++                        };
++                    }
++                    data.resize(bytes, 0u8);
++                    let payload_seed =
++                        seed.map(|value| crc32c_append(value, &expect_seq.to_be_bytes()));
+                     let mut pos = 0usize;
+                     while pos < committed.len() {
+                         let run_start = pos;
+@@ -649,8 +755,8 @@ impl JBD2DEVSYSTEM {
+ 
+                         let run_len = run_end - run_start;
+                         let first_journal = committed[run_start].2;
+-                        let mut data = vec![0u8; run_len * BLOCK_SIZE];
+-                        if let Err(e) = block_dev.read(&mut data, first_journal, run_len as u32) {
++                        let run = &mut data[run_start * BLOCK_SIZE..run_end * BLOCK_SIZE];
++                        if let Err(e) = block_dev.read(run, first_journal, run_len as u32) {
+                             debug!(
+                                 "[JBD2 replay] read committed meta run failed: start_idx={} \
+                                  phys_block={} count={} err={e:?}",
+@@ -662,61 +768,69 @@ impl JBD2DEVSYSTEM {
+                             };
+                         }
+                         journal_read_ops = journal_read_ops.saturating_add(1);
+-
+-                        let mut write_start = 0usize;
+-                        while write_start < run_len {
+-                            let first = run_start + write_start;
+-                            let first_home = committed[first].1.tag.block;
+-                            let mut write_end = write_start + 1;
+-                            while write_end < run_len {
+-                                let prev = run_start + write_end - 1;
+-                                let next = run_start + write_end;
+-                                let prev_home = committed[prev].1.tag.block.raw();
+-                                let next_home = committed[next].1.tag.block.raw();
+-                                if next_home != prev_home.saturating_add(1) {
+-                                    break;
++                        if let Some(initial) = payload_seed {
++                            for ((_, payload, _), block) in committed[run_start..run_end]
++                                .iter()
++                                .zip(run.chunks_exact(BLOCK_SIZE))
++                            {
++                                if payload.tag.checksum != Some(crc32c_append(initial, block)) {
++                                    return ReplayScan::Incomplete {
++                                        restart_rel: start_rel,
++                                        records,
++                                    };
+                                 }
+-                                write_end += 1;
+                             }
++                        }
++                        pos = run_end;
++                    }
+ 
+-                            for rel_idx in write_start..write_end {
+-                                let absolute_idx = run_start + rel_idx;
+-                                let (idx, payload, _) = committed[absolute_idx];
+-                                let off = rel_idx * BLOCK_SIZE;
+-                                if (payload.tag.flags & u32::from(JOURNAL_ESCAPE)) != 0 {
+-                                    data[off..off + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+-                                    debug!(
+-                                        "[JBD2 replay] restored escaped journal magic for block {}",
+-                                        payload.tag.block
+-                                    );
+-                                }
+-                                debug!(
+-                                    "[JBD2 replay] tid={expect_seq} apply meta_idx={idx} \
+-                                     phys_block={}",
+-                                    payload.tag.block
+-                                );
++                    let mut write_start = 0usize;
++                    while write_start < committed.len() {
++                        let first_home = committed[write_start].1.tag.block;
++                        let mut write_end = write_start + 1;
++                        while write_end < committed.len() {
++                            let prev_home = committed[write_end - 1].1.tag.block.raw();
++                            let next_home = committed[write_end].1.tag.block.raw();
++                            if next_home != prev_home.saturating_add(1) {
++                                break;
+                             }
++                            write_end += 1;
++                        }
+ 
+-                            let off = write_start * BLOCK_SIZE;
+-                            let bytes = &data[off..write_end * BLOCK_SIZE];
+-                            let write_count = write_end - write_start;
+-                            if let Err(e) = block_dev.write(bytes, first_home, write_count as u32) {
++                        for (position, (idx, payload, _)) in
++                            committed[write_start..write_end].iter().enumerate()
++                        {
++                            let off = (write_start + position) * BLOCK_SIZE;
++                            if (payload.tag.flags & u32::from(JOURNAL_ESCAPE)) != 0 {
++                                data[off..off + 4].copy_from_slice(&JBD2_MAGIC.to_be_bytes());
+                                 debug!(
+-                                    "[JBD2 replay] write meta run failed: start_idx={} \
+-                                     home_block={} count={} err={e:?}",
+-                                    committed[first].0, first_home, write_count
++                                    "[JBD2 replay] restored escaped journal magic for block {}",
++                                    payload.tag.block
+                                 );
+-                                return ReplayScan::Incomplete {
+-                                    restart_rel: start_rel,
+-                                    records,
+-                                };
+                             }
+-                            home_write_ops = home_write_ops.saturating_add(1);
+-                            applied_payloads = applied_payloads.saturating_add(write_count);
+-                            write_start = write_end;
++                            debug!(
++                                "[JBD2 replay] tid={expect_seq} apply meta_idx={idx} phys_block={}",
++                                payload.tag.block
++                            );
+                         }
+ 
+-                        pos = run_end;
++                        let off = write_start * BLOCK_SIZE;
++                        let bytes = &data[off..write_end * BLOCK_SIZE];
++                        let write_count = write_end - write_start;
++                        if let Err(e) = block_dev.write(bytes, first_home, write_count as u32) {
++                            debug!(
++                                "[JBD2 replay] write meta run failed: start_idx={} home_block={} \
++                                 count={} err={e:?}",
++                                committed[write_start].0, first_home, write_count
++                            );
++                            return ReplayScan::Incomplete {
++                                restart_rel: start_rel,
++                                records,
++                            };
++                        }
++                        home_write_ops = home_write_ops.saturating_add(1);
++                        applied_payloads = applied_payloads.saturating_add(write_count);
++                        write_start = write_end;
+                     }
+ 
+                     let mut next_rel = record_rel;
+@@ -768,20 +882,6 @@ impl JBD2DEVSYSTEM {
+             return ReplayStatus::Complete;
+         }
+ 
+-        // If s_start points beyond the physical journal extent the on-disk
+-        // journal superblock is inconsistent (e.g. corrupted by a crash that
+-        // also mangled s_maxlen). There are no valid transactions to replay.
+-        if !journal_blocks.is_empty() && journal_rel as usize >= journal_blocks.len() {
+-            warn!(
+-                "[JBD2] s_start={} >= journal_blocks.len()={}: journal superblock is \
+-                 inconsistent, treating journal as clean",
+-                journal_rel,
+-                journal_blocks.len()
+-            );
+-            self.jbd2_super_block.s_start = 0;
+-            return ReplayStatus::Complete;
+-        }
+-
+         let maxlen = self.jbd2_super_block.s_maxlen;
+         if maxlen == 0 {
+             return ReplayStatus::Incomplete;
+@@ -789,6 +889,9 @@ impl JBD2DEVSYSTEM {
+         let Some(ring) = ReplayRing::new(self, journal_blocks) else {
+             return ReplayStatus::Incomplete;
+         };
++        if ring.first_rel == 0 || !(ring.first_rel..=ring.last_rel).contains(&journal_rel) {
++            return ReplayStatus::Incomplete;
++        }
+         let mut expect_seq = self.jbd2_super_block.s_sequence;
+ 
+         debug!(
+@@ -865,8 +968,14 @@ impl JBD2DEVSYSTEM {
+                 "[JBD2 replay] write journal superblock to block={} (sequence={} s_start={})",
+                 sb_block, self.jbd2_super_block.s_sequence, self.jbd2_super_block.s_start
+             );
+-            self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
+-            let _ = block_dev.flush();
++            if block_dev.flush().is_err()
++                || self
++                    .write_journal_superblock_with_mapping(block_dev, journal_blocks)
++                    .is_err()
++                || block_dev.flush().is_err()
++            {
++                return ReplayStatus::Incomplete;
++            }
+         }
+         debug!(
+             "[JBD2 replay] end: status={status:?} transactions={} records={} payloads={} \
+diff --git a/components/rsext4/src/metadata/apply.rs b/components/rsext4/src/metadata/apply.rs
+index de1cfb2..18c07a7 100644
+--- a/components/rsext4/src/metadata/apply.rs
++++ b/components/rsext4/src/metadata/apply.rs
+@@ -118,6 +118,9 @@ impl Ext4FileSystem {
+         device: &mut Jbd2Dev<B>,
+         inode_num: InodeNumber,
+     ) -> Ext4Result<()> {
++        if device.noatime() {
++            return Ok(());
++        }
+         let inode = self.get_inode_by_num(device, inode_num)?;
+         if inode.i_flags & Ext4Inode::EXT4_NOATIME_FL != 0 {
+             return Ok(());
+diff --git a/components/rsext4/tests/crc_integrity.rs b/components/rsext4/tests/crc_integrity.rs
+index d4e1753..44a4a8a 100644
+--- a/components/rsext4/tests/crc_integrity.rs
++++ b/components/rsext4/tests/crc_integrity.rs
+@@ -145,11 +145,10 @@ fn sync_with_axfs_ng_order(
+     fs.datablock_cache.flush_all(dev)?;
+     fs.bitmap_cache.flush_all(dev)?;
+     fs.inodetable_cache.flush_all(dev)?;
+-    fs.superblock.s_state = Ext4Superblock::EXT4_VALID_FS;
+     fs.sync_superblock(dev)?;
+     fs.sync_group_descriptors(dev)?;
+     if dev.is_use_journal() {
+-        dev.umount_commit();
++        dev.umount_commit()?;
+     }
+     dev.cantflush()
+ }
+@@ -182,10 +181,32 @@ fn write_journal_start(device: &SharedCrcDevice, journal_block: u64, start: u32)
+     let mut bytes = device.read_block_bytes(journal_block);
+     let mut journal_sb = JournalSuperBllockS::from_disk_bytes(&bytes);
+     journal_sb.s_start = start;
++    rsext4::checksum::jbd2_update_superblock_checksum(&mut journal_sb);
+     journal_sb.to_disk_bytes(&mut bytes);
+     device.write_block_bytes(journal_block, &bytes);
+ }
+ 
++#[test]
++fn corrupt_journal_header_must_never_be_rewritten_on_mount() {
++    let (device, _) = build_filesystem_with_written_file();
++    let mut dev = new_jbd2_dev(device.clone());
++    let state = mount(&mut dev).unwrap();
++    let position = state.journal_sb_block_start.unwrap().raw();
++    umount(state, &mut dev).unwrap();
++    let original = device.read_block_bytes(position);
++    for offset in [0, 12, 20, 48, 252] {
++        let mut broken = original.clone();
++        broken[offset] ^= 1;
++        device.write_block_bytes(position, &broken);
++        let mut dev = new_jbd2_dev(device.clone());
++        assert!(
++            mount(&mut dev).is_err(),
++            "accepted damaged header at {offset}"
++        );
++        assert_eq!(device.read_block_bytes(position), broken);
++    }
++}
++
+ fn write_incomplete_journal_descriptor(device: &SharedCrcDevice, journal_block: u64) {
+     let bytes = device.read_block_bytes(journal_block);
+     let journal_sb = JournalSuperBllockS::from_disk_bytes(&bytes);
+@@ -510,7 +531,7 @@ fn uncommitted_journal_tail_is_discarded_during_recovery() {
+ 
+     let mut remount_dev = new_jbd2_dev(device.clone());
+     let fs = mount(&mut remount_dev).expect("mount should discard uncommitted journal tail");
+-    assert_eq!(
++    assert_ne!(
+         fs.superblock.s_feature_incompat & Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER,
+         0
+     );
+@@ -553,7 +574,7 @@ fn uncommitted_journal_tail_does_not_read_payload_blocks() {
+ 
+     let mut remount_dev = new_jbd2_dev(device.clone());
+     let fs = mount(&mut remount_dev).expect("uncommitted payload should not be read");
+-    assert_eq!(
++    assert_ne!(
+         fs.superblock.s_feature_incompat & Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER,
+         0
+     );
+@@ -666,7 +687,7 @@ fn empty_descriptor_header_is_discarded_during_recovery() {
+ 
+     let mut remount_dev = new_jbd2_dev(device.clone());
+     let fs = mount(&mut remount_dev).expect("mount should discard empty descriptor tail");
+-    assert_eq!(
++    assert_ne!(
+         fs.superblock.s_feature_incompat & Ext4Superblock::EXT4_FEATURE_INCOMPAT_RECOVER,
+         0
+     );
+diff --git a/components/rsext4/tests/linux_image_repro.rs b/components/rsext4/tests/linux_image_repro.rs
+index ea3117a..1fc5632 100644
+--- a/components/rsext4/tests/linux_image_repro.rs
++++ b/components/rsext4/tests/linux_image_repro.rs
+@@ -17,6 +17,7 @@ struct FileBlockDevice {
+     block_size: u32,
+     total_blocks: u64,
+     now: Cell<i64>,
++    writes_left: std::rc::Rc<Cell<Option<usize>>>,
+ }
+ 
+ impl FileBlockDevice {
+@@ -32,6 +33,7 @@ impl FileBlockDevice {
+             block_size: BLOCK_SIZE as u32,
+             total_blocks: len / BLOCK_SIZE as u64,
+             now: Cell::new(1_700_000_000),
++            writes_left: Default::default(),
+         }
+     }
+ }
+@@ -52,6 +54,12 @@ impl BlockDevice for FileBlockDevice {
+     }
+ 
+     fn write(&mut self, buffer: &[u8], block_id: AbsoluteBN, count: u32) -> Ext4Result<()> {
++        if let Some(left) = self.writes_left.get() {
++            if left == 0 {
++                return Err(Ext4Error::io());
++            }
++            self.writes_left.set(Some(left - 1));
++        }
+         let required = self.block_size as usize * count as usize;
+         if buffer.len() < required {
+             return Err(Ext4Error::buffer_too_small(buffer.len(), required));
+@@ -501,6 +509,68 @@ fn e2fsck_clean_after_exact_32768_block_extent() {
+     fs::remove_dir_all(temp_dir).expect("remove temp dir");
+ }
+ 
++#[test]
++#[ignore = "requires the AKA00 ext4 partition in RSEXT4_TEST_IMAGE"]
++fn aka00_crash_boundaries_recover_with_linux_and_rsext4() {
++    use rsext4::bmalloc::InodeNumber;
++
++    let source = PathBuf::from(std::env::var_os("RSEXT4_TEST_IMAGE").unwrap());
++    let temp = std::env::temp_dir().join(format!("aka00-powercut-{}", std::process::id()));
++    fs::create_dir(&temp).unwrap();
++    let image = temp.join("cut.img");
++    let linux = temp.join("linux.img");
++    let numbers = [65, 72, 145].map(|raw| InodeNumber::new(raw).unwrap());
++    for cut in 0..=8 {
++        fs::copy(&source, &image).unwrap();
++        let disk = FileBlockDevice::open(image.clone());
++        let writes_left = disk.writes_left.clone();
++        let mut dev = Jbd2Dev::initial_jbd2dev(0, disk, true);
++        let mut state = mount(&mut dev).unwrap();
++        assert_eq!(state.journal_sb_block_start.unwrap().raw(), 20);
++        let before =
++            numbers.map(|number| state.get_inode_by_num(&mut dev, number).unwrap().i_atime);
++        let after = before.map(|value| value.wrapping_add(97));
++        for (number, value) in numbers.into_iter().zip(after) {
++            state
++                .modify_inode(&mut dev, number, |inode| inode.i_atime = value)
++                .unwrap();
++            state.inodetable_cache.flush(&mut dev, number).unwrap();
++        }
++        writes_left.set(Some(cut));
++        assert_eq!(dev.umount_commit().is_ok(), cut == 8);
++        assert_eq!(writes_left.get(), Some(0));
++        drop(state);
++        drop(dev);
++        fs::copy(&image, &linux).unwrap();
++        let output = Command::new("e2fsck")
++            .args(["-p", "-E", "journal_only"])
++            .arg(&linux)
++            .output()
++            .unwrap();
++        assert!(
++            e2fsck_status_ok(&output, true),
++            "cut={cut} {}",
++            command_text(&output)
++        );
++        e2fsck_readonly_clean(&linux, "Linux recovery");
++        for path in [&linux, &image] {
++            let mut dev = Jbd2Dev::initial_jbd2dev(0, FileBlockDevice::open(path.clone()), true);
++            let mut state = mount(&mut dev).unwrap();
++            let actual =
++                numbers.map(|number| state.get_inode_by_num(&mut dev, number).unwrap().i_atime);
++            assert_eq!(
++                actual,
++                if cut >= 5 { after } else { before },
++                "cut={cut} {path:?}"
++            );
++            umount(state, &mut dev).unwrap();
++            e2fsck_readonly_clean(path, "post-recovery unmount");
++        }
++        eprintln!("cut={cut} recovered by both implementations");
++    }
++    fs::remove_dir_all(temp).unwrap();
++}
++
+ #[test]
+ #[ignore = "requires a Linux-created ext4 rootfs image"]
+ fn repro_linux_image_create_write_rename_then_e2fsck() {
+diff --git a/components/rsext4/tests/metadata_lifecycle.rs b/components/rsext4/tests/metadata_lifecycle.rs
+index f92d563..cf9122b 100644
+--- a/components/rsext4/tests/metadata_lifecycle.rs
++++ b/components/rsext4/tests/metadata_lifecycle.rs
+@@ -159,6 +159,19 @@ fn test_create_delete_and_reallocate_inode_updates_dtime() {
+     assert_eq!(reused_inode.i_dtime, 0);
+ }
+ 
++#[test]
++fn noatime_mount_preserves_timestamps_on_read() {
++    let (mut dev, mut fs) = setup_fs();
++    mkfile(&mut dev, &mut fs, "/rw/file", Some(b"hello"), None).unwrap();
++    dev.set_noatime(true);
++    let before = lookup_inode(&mut dev, &mut fs, "/rw/file");
++    let mut file = open(&mut dev, &mut fs, "/rw/file", false).unwrap();
++    assert_eq!(read_at(&mut dev, &mut fs, &mut file, 5).unwrap(), b"hello");
++    let after = lookup_inode(&mut dev, &mut fs, "/rw/file");
++    assert_eq!(before.atime_ts(INODE_SIZE), after.atime_ts(INODE_SIZE));
++    assert_eq!(before.ctime_ts(INODE_SIZE), after.ctime_ts(INODE_SIZE));
++}
++
+ #[test]
+ fn test_read_write_truncate_and_noatime_update_expected_timestamps() {
+     let (mut dev, mut fs) = setup_fs();
+diff --git a/drivers/ax-driver/src/block/cvsd.rs b/drivers/ax-driver/src/block/cvsd.rs
+index 8a6377e..d49c55e 100644
+--- a/drivers/ax-driver/src/block/cvsd.rs
++++ b/drivers/ax-driver/src/block/cvsd.rs
+@@ -305,16 +305,20 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn cvsd_block_io_uses_fifo_polling_config() {
++    fn cvsd_block_io_uses_irq_driven_multiblock_fifo() {
+         let config = cvsd_block_config(8);
+         let limits = protocol_rdif::queue_limits(&config, config.dma_mask);
+ 
+         assert_eq!(config.name, DEVICE_NAME);
+         assert_eq!(config.capacity_blocks, 8);
+         assert!(!config.uses_dma());
+-        assert!(!config.irq_driven);
+-        assert_eq!(limits.max_blocks_per_request, 1);
+-        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE);
++        assert!(config.irq_driven);
++        let blocks = protocol_rdif::config::FIFO_MAX_BLOCKS_PER_REQUEST;
++        assert_eq!(limits.max_blocks_per_request, blocks);
++        assert_eq!(
++            limits.max_segment_size,
++            protocol_rdif::BLOCK_SIZE * blocks as usize
++        );
+     }
+ 
+     struct TestDma;
+diff --git a/drivers/blk/cv181x-sdhci/src/rdif.rs b/drivers/blk/cv181x-sdhci/src/rdif.rs
+index ef48e00..4b6580b 100644
+--- a/drivers/blk/cv181x-sdhci/src/rdif.rs
++++ b/drivers/blk/cv181x-sdhci/src/rdif.rs
+@@ -1,16 +1,16 @@
+ //! RDIF block-device adapter for [`crate::Cv181xSdhci`].
+ 
++use dma_api::DeviceDma;
+ pub use rdif_block::{
+     BInterface, BIrqHandler, BOwnedQueue, BQueue, BlkError, IQueue, IQueueOwned, Interface,
+     OwnedRequest, PollError, QueueHandle, Request, RequestId as RdifRequestId,
+     RequestPoll as OwnedRequestPoll, RequestStatus, SubmitError,
+ };
++use sdhci_host::{ADMA2_MAX_BLOCKS, ADMA2_MAX_TRANSFER_SIZE};
+ pub use sdmmc_protocol::rdif::{config::BlockConfig, device::BlockDevice, queue::BlockQueue};
+ use sdmmc_protocol::sdio::{card::SdioSdmmc, host2::SdioHost2Adapter};
+ 
+ use crate::Cv181xSdhci;
+-use dma_api::DeviceDma;
+-use sdhci_host::{ADMA2_MAX_BLOCKS, ADMA2_MAX_TRANSFER_SIZE};
+ 
+ pub fn device(
+     card: SdioSdmmc<SdioHost2Adapter<Cv181xSdhci>>,
+@@ -58,7 +58,11 @@ mod tests {
+         assert_eq!(config.capacity_blocks, 16);
+         assert!(config.irq_driven);
+         assert!(!config.uses_dma());
+-        assert_eq!(limits.max_blocks_per_request, 1);
+-        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE);
++        let blocks = protocol_rdif::config::FIFO_MAX_BLOCKS_PER_REQUEST;
++        assert_eq!(limits.max_blocks_per_request, blocks);
++        assert_eq!(
++            limits.max_segment_size,
++            protocol_rdif::BLOCK_SIZE * blocks as usize
++        );
+     }
+ }
+diff --git a/drivers/blk/sdhci-host/src/command.rs b/drivers/blk/sdhci-host/src/command.rs
+index 7a19580..2f10e3e 100644
+--- a/drivers/blk/sdhci-host/src/command.rs
++++ b/drivers/blk/sdhci-host/src/command.rs
+@@ -133,7 +133,7 @@ impl Sdhci {
+         };
+ 
+         let (normal, error) = self.take_command_irq_status();
+-        if normal & NORMAL_INT_CMD_COMPLETE != 0 {
++        if normal & NORMAL_INT_CMD_COMPLETE != 0 && normal & NORMAL_INT_ERROR == 0 && error == 0 {
+             let response = match decode_response(self, cmd.response) {
+                 Ok(r) => r,
+                 Err(err) => {
+@@ -156,7 +156,7 @@ impl Sdhci {
+             }
+             self.command_state = CommandState::Complete { response };
+             Ok(CommandPoll::Complete)
+-        } else if normal & NORMAL_INT_ERROR != 0 {
++        } else if normal & NORMAL_INT_ERROR != 0 || error != 0 {
+             self.log_status("command wait failed", cmd.index);
+             self.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CLEAR_ALL);
+             self.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_CLEAR_ALL);
+@@ -164,7 +164,7 @@ impl Sdhci {
+             if data_line {
+                 let _ = self.reset_dat();
+             }
+-            let err = self.translate_error_bits(error & ERROR_INT_CMD_LINE_MASK, cmd.index);
++            let err = self.translate_error_bits(error, cmd.index);
+             self.command_state = CommandState::Failed { error: err };
+             Err(err)
+         } else {
+@@ -194,7 +194,7 @@ impl Sdhci {
+         polls: u32,
+     ) -> Result<CommandPoll, Error> {
+         let (normal, error) = self.take_command_irq_status();
+-        if normal & NORMAL_INT_ERROR != 0 {
++        if normal & NORMAL_INT_ERROR != 0 || error != 0 {
+             self.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CLEAR_ALL);
+             self.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_CLEAR_ALL);
+             let _ = self.reset_cmd();
+@@ -624,11 +624,15 @@ mod tests {
+     struct FakeRegs([u8; 0x100]);
+ 
+     #[test]
+-    fn multi_block_transfer_mode_leaves_stop_command_to_request_state_machine() {
++    fn multi_block_transfer_mode_uses_auto_stop() {
+         let mode = transfer_mode(DataDirection::Read, 4, false);
+ 
+         assert_ne!(mode & XFER_MODE_MULTI_BLOCK, 0);
+-        assert_eq!(mode & XFER_MODE_AUTO_CMD12, 0);
++        assert_ne!(mode & XFER_MODE_AUTO_CMD12, 0);
++        assert_eq!(
++            transfer_mode(DataDirection::Write, 1, false) & XFER_MODE_AUTO_CMD12,
++            0
++        );
+     }
+ 
+     #[test]
+@@ -690,6 +694,26 @@ mod tests {
+         assert_eq!(host.irq.state.pending_error(), 0);
+     }
+ 
++    #[test]
++    fn simultaneous_command_completion_and_data_crc_fails_request() {
++        let mut regs = FakeRegs([0; 0x100]);
++        let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
++        let mut host = unsafe { Sdhci::new(base) };
++        host.enable_completion_irq();
++        host.command_state = CommandState::Issued {
++            cmd: cmd17(0),
++            data_line: true,
++            polls: 0,
++        };
++        host.irq.state.begin_request();
++        host.irq.state.cache_if_current(
++            host.irq.state.generation(),
++            NORMAL_INT_CMD_COMPLETE | NORMAL_INT_ERROR,
++            ERROR_INT_DATA_CRC,
++        );
++        assert!(matches!(host.poll_command(), Err(Error::Crc(_))));
++    }
++
+     #[test]
+     fn new_command_discards_cached_irq_status_from_previous_request() {
+         let mut regs = FakeRegs([0; 0x100]);
+diff --git a/drivers/blk/sdhci-host/src/dma.rs b/drivers/blk/sdhci-host/src/dma.rs
+index bf082da..141d281 100644
+--- a/drivers/blk/sdhci-host/src/dma.rs
++++ b/drivers/blk/sdhci-host/src/dma.rs
+@@ -634,7 +634,7 @@ impl Sdhci {
+                 cmd_index: cmd.index,
+                 phase: Phase::DataRead,
+                 stage: BlockRequestStage::Command,
+-                stop_after_complete: block_count > 1,
++                stop_after_complete: false,
+                 response: None,
+             },
+         })
+@@ -686,7 +686,7 @@ impl Sdhci {
+                 cmd_index: cmd.index,
+                 phase: Phase::DataWrite,
+                 stage: BlockRequestStage::Command,
+-                stop_after_complete: block_count > 1,
++                stop_after_complete: false,
+                 response: None,
+             },
+         })
+@@ -743,7 +743,7 @@ impl Sdhci {
+                 cmd_index: cmd.index,
+                 phase: Phase::DataRead,
+                 stage: BlockRequestStage::Command,
+-                stop_after_complete: block_count > 1,
++                stop_after_complete: false,
+                 response: None,
+             },
+         })
+@@ -800,7 +800,7 @@ impl Sdhci {
+                 cmd_index: cmd.index,
+                 phase: Phase::DataWrite,
+                 stage: BlockRequestStage::Command,
+-                stop_after_complete: block_count > 1,
++                stop_after_complete: false,
+                 response: None,
+             },
+         })
+@@ -827,7 +827,7 @@ impl Sdhci {
+             block_count,
+             id,
+             DataDirection::Read,
+-            block_count > 1,
++            false,
+         )
+     }
+ 
+@@ -852,7 +852,7 @@ impl Sdhci {
+             block_count,
+             id,
+             DataDirection::Write,
+-            block_count > 1,
++            false,
+         )
+     }
+ 
+@@ -906,6 +906,7 @@ impl Sdhci {
+         direction: DataDirection,
+         stop_after_complete: bool,
+     ) -> Result<BlockRequest, Error> {
++        self.fifo_xfer_complete = false;
+         let block_size_usize = usize::try_from(block_size).map_err(|_| Error::InvalidArgument)?;
+         let block_count_usize = usize::try_from(block_count).map_err(|_| Error::InvalidArgument)?;
+         if block_size_usize == 0
+@@ -1301,10 +1302,7 @@ impl Sdhci {
+         phase: Phase,
+     ) -> Result<BlockPoll, Error> {
+         let (status, err) = self.take_data_irq_status();
+-        if status & NORMAL_INT_XFER_COMPLETE != 0 {
+-            return Ok(BlockPoll::Complete);
+-        }
+-        if status & NORMAL_INT_ERROR != 0 {
++        if status & NORMAL_INT_ERROR != 0 || err != 0 {
+             let ctx = ErrorContext::for_cmd(phase, cmd_index);
+             return Err(if err & ERROR_INT_ADMA != 0 {
+                 Error::Misaligned
+@@ -1318,6 +1316,9 @@ impl Sdhci {
+                 Error::WriteError(ctx)
+             });
+         }
++        if status & NORMAL_INT_XFER_COMPLETE != 0 {
++            return Ok(BlockPoll::Complete);
++        }
+         Ok(BlockPoll::Pending)
+     }
+ 
+@@ -1325,17 +1326,21 @@ impl Sdhci {
+         &mut self,
+         cmd_index: u8,
+         phase: Phase,
+-        write: bool,
++        _write: bool,
+     ) -> Result<BlockPoll, Error> {
+-        match self.poll_data_complete_with_adma(cmd_index, phase)? {
+-            BlockPoll::Pending if !data_line_inhibited(self) => Ok(BlockPoll::Complete),
+-            // Some DWCMSHC instances can miss the polling-visible transfer
+-            // complete bit for PIO writes. Once the FIFO path has pushed the
+-            // last word, DAT0 high is the card-side busy release signal; the
+-            // buffer-write-ready bit is not guaranteed to remain asserted at
+-            // that point.
+-            BlockPoll::Pending if write && fifo_write_not_busy(self) => Ok(BlockPoll::Complete),
+-            poll => Ok(poll),
++        match self.poll_data_complete_with_adma(cmd_index, phase) {
++            Ok(BlockPoll::Complete) => self.fifo_xfer_complete = true,
++            Ok(_) => {}
++            Err(error) => {
++                self.fifo_xfer_complete = false;
++                return Err(error);
++            }
++        }
++        if self.fifo_xfer_complete && !data_line_inhibited(self) {
++            self.fifo_xfer_complete = false;
++            Ok(BlockPoll::Complete)
++        } else {
++            Ok(BlockPoll::Pending)
+         }
+     }
+ }
+@@ -1388,7 +1393,7 @@ fn poll_fifo_read_step(
+ 
+     let (status, error) =
+         host.take_fifo_irq_status(NORMAL_INT_BUFFER_READ_READY | NORMAL_INT_ERROR);
+-    if status & NORMAL_INT_ERROR != 0 {
++    if status & NORMAL_INT_ERROR != 0 || error != 0 {
+         return poll_fifo_status(host, status, error, cmd_index, phase, true);
+     }
+     if status & NORMAL_INT_BUFFER_READ_READY == 0
+@@ -1426,7 +1431,7 @@ fn poll_fifo_write_step(
+ 
+     let (status, error) =
+         host.take_fifo_irq_status(NORMAL_INT_BUFFER_WRITE_READY | NORMAL_INT_ERROR);
+-    if status & NORMAL_INT_ERROR != 0 {
++    if status & NORMAL_INT_ERROR != 0 || error != 0 {
+         return poll_fifo_status(host, status, error, cmd_index, phase, false);
+     }
+     if status & NORMAL_INT_BUFFER_WRITE_READY == 0
+@@ -1456,10 +1461,6 @@ fn data_line_inhibited(host: &Sdhci) -> bool {
+     host.read_u32(REG_PRESENT_STATE) & PRESENT_DAT_INHIBIT != 0
+ }
+ 
+-fn fifo_write_not_busy(host: &Sdhci) -> bool {
+-    host.read_u32(REG_PRESENT_STATE) & PRESENT_DAT0_LINE_SIGNAL_LEVEL != 0
+-}
+-
+ fn poll_fifo_status(
+     host: &mut Sdhci,
+     status: u16,
+@@ -1468,7 +1469,7 @@ fn poll_fifo_status(
+     phase: Phase,
+     read: bool,
+ ) -> Result<BlockPoll, Error> {
+-    if status & NORMAL_INT_ERROR == 0 {
++    if status & NORMAL_INT_ERROR == 0 && error == 0 {
+         return Ok(BlockPoll::Pending);
+     }
+ 
+@@ -1675,6 +1676,7 @@ mod tests {
+         host.command_state = CommandState::Complete {
+             response: Response::Empty,
+         };
++        host.active_data_cmd = 24;
+         host.enable_completion_irq();
+         host.irq.state.begin_request();
+         let generation = host.irq.state.generation();
+@@ -1749,7 +1751,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn fifo_data_complete_accepts_dat_inhibit_clear_without_irq_status() {
++    fn fifo_data_complete_requires_transfer_irq_even_when_dat_is_idle() {
+         let mut regs = FakeRegs([0; 0x100]);
+         let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+         let mut host = unsafe { Sdhci::new(base) };
+@@ -1768,7 +1770,7 @@ mod tests {
+                 17,
+                 Phase::DataRead,
+             ),
+-            Ok(BlockPoll::Complete)
++            Ok(BlockPoll::Pending)
+         );
+     }
+ 
+@@ -1797,7 +1799,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn fifo_write_complete_accepts_dat0_ready_without_xfer_irq_or_write_ready() {
++    fn fifo_write_cannot_complete_on_dat0_alone() {
+         let mut regs = FakeRegs([0; 0x100]);
+         let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
+         let mut host = unsafe { Sdhci::new(base) };
+@@ -1819,7 +1821,72 @@ mod tests {
+                 24,
+                 Phase::DataWrite,
+             ),
++            Ok(BlockPoll::Pending)
++        );
++    }
++
++    #[test]
++    fn fifo_completion_latches_transfer_until_data_line_released() {
++        let mut regs = FakeRegs([0; 0x100]);
++        let mut host = unsafe { Sdhci::new(NonNull::new(regs.0.as_mut_ptr()).unwrap()) };
++        host.write_u32(REG_PRESENT_STATE, PRESENT_DAT_INHIBIT);
++        host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_XFER_COMPLETE);
++        assert_eq!(
++            host.poll_fifo_data_complete(24, Phase::DataWrite, true),
++            Ok(BlockPoll::Pending)
++        );
++        host.write_u16(REG_NORMAL_INT_STATUS, 0);
++        host.write_u32(REG_PRESENT_STATE, 0);
++        assert_eq!(
++            host.poll_fifo_data_complete(24, Phase::DataWrite, true),
+             Ok(BlockPoll::Complete)
+         );
++        assert_eq!(
++            host.poll_fifo_data_complete(24, Phase::DataWrite, true),
++            Ok(BlockPoll::Pending)
++        );
++    }
++
++    #[test]
++    fn fifo_error_takes_precedence_over_simultaneous_completion() {
++        let mut regs = FakeRegs([0; 0x100]);
++        let mut host = unsafe { Sdhci::new(NonNull::new(regs.0.as_mut_ptr()).unwrap()) };
++        host.write_u16(
++            REG_NORMAL_INT_STATUS,
++            NORMAL_INT_XFER_COMPLETE | NORMAL_INT_ERROR,
++        );
++        host.write_u16(REG_ERROR_INT_STATUS, ERROR_INT_DATA_CRC);
++        assert!(matches!(
++            host.poll_fifo_data_complete(24, Phase::DataWrite, true),
++            Err(Error::Crc(_))
++        ));
++    }
++
++    #[test]
++    fn multiblock_fifo_uses_auto_stop_only() {
++        for write in [false, true] {
++            let mut regs = FakeRegs([0; 0x100]);
++            let mut host = unsafe { Sdhci::new(NonNull::new(regs.0.as_mut_ptr()).unwrap()) };
++            let mut bytes = [0u8; BLOCK_SIZE * 2];
++            let ptr = NonNull::new(bytes.as_mut_ptr()).unwrap();
++            let size = NonZeroUsize::new(bytes.len()).unwrap();
++            let id = RequestId::new(1);
++            let request = if write {
++                host.build_fifo_write_request(3, ptr, size, id)
++            } else {
++                host.build_fifo_read_request(3, ptr, size, id)
++            }
++            .unwrap();
++            assert!(matches!(
++                request.inner,
++                BlockRequestKind::FifoRead {
++                    stop_after_complete: false,
++                    ..
++                } | BlockRequestKind::FifoWrite {
++                    stop_after_complete: false,
++                    ..
++                }
++            ));
++        }
+     }
+ }
+diff --git a/drivers/blk/sdhci-host/src/host.rs b/drivers/blk/sdhci-host/src/host.rs
+index ddde97d..87a092a 100644
+--- a/drivers/blk/sdhci-host/src/host.rs
++++ b/drivers/blk/sdhci-host/src/host.rs
+@@ -254,6 +254,7 @@ pub struct Sdhci {
+     pub(crate) dma_mask: u64,
+     pub(crate) dma_poisoned: bool,
+     pub(crate) irq: Arc<IrqCore>,
++    pub(crate) fifo_xfer_complete: bool,
+     pub(crate) host2_next_id: u64,
+     pub(crate) host2_active_id: Option<u64>,
+ }
+@@ -280,6 +281,7 @@ impl Sdhci {
+             dma_mask: u32::MAX as u64,
+             dma_poisoned: false,
+             irq: Arc::new(IrqCore::new(base.as_ptr() as usize)),
++            fifo_xfer_complete: false,
+             host2_next_id: 0,
+             host2_active_id: None,
+         }
+@@ -423,6 +425,7 @@ impl Sdhci {
+ 
+     /// Reset the DAT line state machine.
+     pub fn reset_dat(&mut self) -> Result<(), Error> {
++        self.fifo_xfer_complete = false;
+         self.reset_with_mask(RESET_DAT, Phase::DataRead)
+     }
+ 
+diff --git a/drivers/blk/sdhci-host/src/rdif.rs b/drivers/blk/sdhci-host/src/rdif.rs
+index c3397e3..bef39e9 100644
+--- a/drivers/blk/sdhci-host/src/rdif.rs
++++ b/drivers/blk/sdhci-host/src/rdif.rs
+@@ -44,12 +44,16 @@ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn fifo_config_keeps_one_block_limits() {
++    fn fifo_config_keeps_multiblock_limits() {
+         let config = fifo_config("sdhci", 16, true);
+         let limits = protocol_rdif_config::queue_limits(&config, config.dma_mask);
+ 
+-        assert_eq!(limits.max_blocks_per_request, 1);
+-        assert_eq!(limits.max_segment_size, protocol_rdif_config::BLOCK_SIZE);
++        let blocks = protocol_rdif_config::FIFO_MAX_BLOCKS_PER_REQUEST;
++        assert_eq!(limits.max_blocks_per_request, blocks);
++        assert_eq!(
++            limits.max_segment_size,
++            protocol_rdif_config::BLOCK_SIZE * blocks as usize
++        );
+         assert!(!config.uses_dma());
+     }
+ 
+diff --git a/drivers/blk/sdmmc-protocol/src/rdif/queue.rs b/drivers/blk/sdmmc-protocol/src/rdif/queue.rs
+index 127644c..1172836 100644
+--- a/drivers/blk/sdmmc-protocol/src/rdif/queue.rs
++++ b/drivers/blk/sdmmc-protocol/src/rdif/queue.rs
+@@ -337,6 +337,10 @@ unsafe impl<H> IQueue for BlockQueue<H>
+ where
+     H: BlockHost,
+ {
++    fn uses_dma(&self) -> bool {
++        self.control.config.uses_dma()
++    }
++
+     fn id(&self) -> usize {
+         self.id
+     }
+diff --git a/drivers/blk/sdmmc-protocol/src/rdif/tests.rs b/drivers/blk/sdmmc-protocol/src/rdif/tests.rs
+index 8a24ac1..0eba0d7 100644
+--- a/drivers/blk/sdmmc-protocol/src/rdif/tests.rs
++++ b/drivers/blk/sdmmc-protocol/src/rdif/tests.rs
+@@ -35,13 +35,19 @@ fn block_control(config: BlockConfig) -> Arc<BlockControl<MockHost>> {
+ }
+ 
+ #[test]
+-fn fifo_config_limits_single_block_requests() {
++fn fifo_config_permits_one_multiblock_request() {
+     let config = BlockConfig::fifo("test-sdmmc", 8, true);
+     let limits = queue_limits(&config, DEFAULT_DMA_MASK);
+ 
+     assert_eq!(limits.max_inflight, 1);
+-    assert_eq!(limits.max_blocks_per_request, 1);
+-    assert_eq!(limits.max_segment_size, BLOCK_SIZE);
++    assert_eq!(
++        limits.max_blocks_per_request,
++        config::FIFO_MAX_BLOCKS_PER_REQUEST
++    );
++    assert_eq!(
++        limits.max_segment_size,
++        BLOCK_SIZE * config::FIFO_MAX_BLOCKS_PER_REQUEST as usize
++    );
+     assert!(!limits.supports_flush);
+ }
+ 
+@@ -152,7 +158,7 @@ fn poll_request_only_completes_matching_request_id() {
+ }
+ 
+ #[test]
+-fn fifo_split_wrong_request_id_does_not_advance_child() {
++fn wrong_request_id_does_not_complete_multiblock_fifo() {
+     let control = block_control(
+         BlockConfig::fifo("mock-sd", 16, false)
+             .with_max_blocks_per_request(4)
+@@ -178,7 +184,7 @@ fn fifo_split_wrong_request_id_does_not_advance_child() {
+         rdif_block::IQueue::poll_request(&mut queue, wrong_id),
+         Ok(RequestStatus::Pending)
+     );
+-    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![BLOCK_SIZE]));
++    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![4 * BLOCK_SIZE]));
+ 
+     let mut polls = 0;
+     loop {
+@@ -189,8 +195,8 @@ fn fifo_split_wrong_request_id_does_not_advance_child() {
+             Err(err) => panic!("split read poll failed: {err:?}"),
+         }
+     }
+-    assert_eq!(polls, 4);
+-    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![BLOCK_SIZE; 4]));
++    assert_eq!(polls, 1);
++    raw.with_mut(|raw| assert_eq!(raw.host().read_sizes, alloc::vec![4 * BLOCK_SIZE]));
+ }
+ 
+ #[test]
+@@ -831,7 +837,7 @@ fn prepared_dma(size: usize, direction: dma_api::DmaDirection) -> PreparedDma {
+ }
+ 
+ #[test]
+-fn fifo_read_requests_are_split_to_single_blocks() {
++fn fifo_read_uses_one_multiblock_transfer_without_dma() {
+     let control = block_control(
+         BlockConfig::fifo("mock-sd", 16, false)
+             .with_max_blocks_per_request(8)
+@@ -860,20 +866,17 @@ fn fifo_read_requests_are_split_to_single_blocks() {
+             Err(err) => panic!("split read poll failed: {err:?}"),
+         }
+     }
+-    assert_eq!(polls, 8);
++    assert_eq!(polls, 1);
++    assert!(!queue.uses_dma());
+ 
+     raw.with_mut(|raw| {
+-        assert_eq!(
+-            raw.host().read_sizes,
+-            alloc::vec![BLOCK_SIZE; 8],
+-            "FIFO read should avoid CMD18 multi-block requests on hosts without DMA"
+-        );
++        assert_eq!(raw.host().read_sizes, alloc::vec![8 * BLOCK_SIZE]);
+         assert!(raw.host().write_sizes.is_empty());
+     });
+ }
+ 
+ #[test]
+-fn fifo_write_requests_are_split_to_single_blocks() {
++fn fifo_write_uses_one_multiblock_transfer_without_dma() {
+     let control = block_control(
+         BlockConfig::fifo("mock-sd", 16, false)
+             .with_max_blocks_per_request(8)
+@@ -902,14 +905,11 @@ fn fifo_write_requests_are_split_to_single_blocks() {
+             Err(err) => panic!("split write poll failed: {err:?}"),
+         }
+     }
+-    assert_eq!(polls, 8);
++    assert_eq!(polls, 1);
++    assert!(!queue.uses_dma());
+ 
+     raw.with_mut(|raw| {
+         assert!(raw.host().read_sizes.is_empty());
+-        assert_eq!(
+-            raw.host().write_sizes,
+-            alloc::vec![BLOCK_SIZE; 8],
+-            "FIFO write should avoid CMD25/CMD12 multi-block requests on hosts without DMA"
+-        );
++        assert_eq!(raw.host().write_sizes, alloc::vec![8 * BLOCK_SIZE]);
+     });
+ }
+diff --git a/drivers/interface/rdif-block/src/interface.rs b/drivers/interface/rdif-block/src/interface.rs
+index 2226f95..6ed4624 100644
+--- a/drivers/interface/rdif-block/src/interface.rs
++++ b/drivers/interface/rdif-block/src/interface.rs
+@@ -124,6 +124,10 @@ impl Drop for QueueHandle {
+ /// or after completion/error has been reported, and request IDs must not alias
+ /// two concurrently pending requests in a way that extends this lifetime.
+ pub unsafe trait IQueue: Send + 'static {
++    fn uses_dma(&self) -> bool {
++        true
++    }
++
+     fn id(&self) -> usize;
+ 
+     fn info(&self) -> QueueInfo;
+diff --git a/drivers/interface/rdif-block/src/request.rs b/drivers/interface/rdif-block/src/request.rs
+index f7a16a7..fb7c4c7 100644
+--- a/drivers/interface/rdif-block/src/request.rs
++++ b/drivers/interface/rdif-block/src/request.rs
+@@ -109,6 +109,15 @@ pub struct Segment<'a> {
+ }
+ 
+ impl<'a> Segment<'a> {
++    pub fn from_pio_slice(bytes: &'a mut [u8]) -> Self {
++        Self {
++            virt: bytes.as_mut_ptr(),
++            bus: 0,
++            len: bytes.len(),
++            _marker: PhantomData,
++        }
++    }
++
+     /// Creates a block I/O segment from caller-owned CPU and DMA addresses.
+     ///
+     /// # Safety
+diff --git a/os/arceos/modules/axdma/src/dma.rs b/os/arceos/modules/axdma/src/dma.rs
+index 58c348d..cf5035c 100644
+--- a/os/arceos/modules/axdma/src/dma.rs
++++ b/os/arceos/modules/axdma/src/dma.rs
+@@ -2,7 +2,7 @@ use core::{alloc::Layout, ptr::NonNull};
+ 
+ use ax_alloc::{AllocError, AllocResult, UsageKind, global_allocator};
+ use ax_allocator::{BaseAllocator, ByteAllocator, SlabByteAllocator};
+-use ax_hal::{mem::virt_to_phys, paging::MappingFlags};
++use ax_hal::mem::virt_to_phys;
+ use ax_kspin::SpinNoIrq;
+ use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, va};
+ use log::{debug, error};
+@@ -59,13 +59,11 @@ impl DmaAllocator {
+                 let vaddr_raw =
+                     global_allocator().alloc_pages(num_pages, PAGE_SIZE_4K, UsageKind::Dma)?;
+                 let vaddr = va!(vaddr_raw);
+-                self.update_flags(
+-                    vaddr,
+-                    num_pages,
+-                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED,
+-                )?;
+-                self.add_coherent_memory(vaddr_raw, expand_size)
+-                    .inspect_err(|e| error!("add memory fail: {e:?}"))?;
++                self.prepare_pages(vaddr, num_pages)?;
++                if let Err(error) = self.add_coherent_memory(vaddr_raw, expand_size) {
++                    self.release_pages(vaddr_raw, num_pages);
++                    return Err(error);
++                }
+                 debug!("expand memory @{vaddr:#X}, size: {expand_size:#X} bytes");
+             }
+         }
+@@ -106,11 +104,7 @@ impl DmaAllocator {
+             global_allocator().alloc_pages(num_pages, align, UsageKind::Dma)?
+         };
+         let vaddr = va!(vaddr_raw);
+-        self.update_flags(
+-            vaddr,
+-            num_pages,
+-            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED,
+-        )?;
++        self.prepare_pages(vaddr, num_pages)?;
+         Ok(DMAInfo {
+             cpu_addr: unsafe { NonNull::new_unchecked(vaddr_raw as *mut u8) },
+             bus_addr: virt_to_bus(vaddr),
+@@ -121,16 +115,28 @@ impl DmaAllocator {
+         &mut self,
+         vaddr: VirtAddr,
+         num_pages: usize,
+-        flags: MappingFlags,
++        uncached: bool,
+     ) -> AllocResult<()> {
+-        let expand_size = num_pages * PAGE_SIZE_4K;
+-        ax_mm::kernel_aspace()
+-            .lock()
+-            .protect(vaddr, expand_size, flags)
+-            .map_err(|e| {
+-                error!("change table flag fail: {e:?}");
+-                AllocError::NoMemory
+-            })
++        let expand_size = num_pages
++            .checked_mul(PAGE_SIZE_4K)
++            .ok_or(AllocError::InvalidParam)?;
++        ax_mm::set_dma_cacheability(vaddr, expand_size, uncached).map_err(|e| {
++            error!("change table flag fail: {e:?}");
++            AllocError::NoMemory
++        })
++    }
++
++    fn prepare_pages(&mut self, address: VirtAddr, pages: usize) -> AllocResult<()> {
++        self.update_flags(address, pages, true)
++            .inspect_err(|_| self.release_pages(address.as_usize(), pages))
++    }
++
++    fn release_pages(&mut self, address: usize, pages: usize) {
++        if self.update_flags(va!(address), pages, false).is_ok() {
++            global_allocator().dealloc_pages(address, pages, UsageKind::Dma);
++        } else {
++            error!("DMA page cache restore failed, quarantining {pages} pages at {address:#x}");
++        }
+     }
+ 
+     /// Gives back the allocated region to the byte allocator.
+@@ -138,12 +144,7 @@ impl DmaAllocator {
+         if layout.size() >= PAGE_SIZE_4K || layout.align() > PAGE_SIZE_4K {
+             let num_pages = layout_pages(&layout);
+             let virt_raw = dma.cpu_addr.as_ptr() as usize;
+-            global_allocator().dealloc_pages(virt_raw, num_pages, UsageKind::Dma);
+-            let _ = self.update_flags(
+-                va!(virt_raw),
+-                num_pages,
+-                MappingFlags::READ | MappingFlags::WRITE,
+-            );
++            self.release_pages(virt_raw, num_pages);
+         } else {
+             self.alloc.dealloc(dma.cpu_addr, layout);
+         }
+@@ -154,12 +155,7 @@ impl DmaAllocator {
+     pub(crate) unsafe fn dealloc_coherent_pages(&mut self, dma: DMAInfo, layout: Layout) {
+         let num_pages = layout_pages(&layout);
+         let virt_raw = dma.cpu_addr.as_ptr() as usize;
+-        global_allocator().dealloc_pages(virt_raw, num_pages, UsageKind::Dma);
+-        let _ = self.update_flags(
+-            va!(virt_raw),
+-            num_pages,
+-            MappingFlags::READ | MappingFlags::WRITE,
+-        );
++        self.release_pages(virt_raw, num_pages);
+     }
+ }
+ 
+diff --git a/os/arceos/modules/axfs-ng/src/block_runtime/device.rs b/os/arceos/modules/axfs-ng/src/block_runtime/device.rs
+index 21367e1..f918230 100644
+--- a/os/arceos/modules/axfs-ng/src/block_runtime/device.rs
++++ b/os/arceos/modules/axfs-ng/src/block_runtime/device.rs
+@@ -985,17 +985,21 @@ impl BlockDeviceHandle {
+     ) -> Result<WindowEntry, BlkError> {
+         let chunk_range = chunk.byte_offset..chunk.byte_offset + chunk.byte_len;
+         let src = write_src.map(|src| &src[chunk_range.clone()]);
+-        let dma = runtime_device_dma(info.limits.dma_domain, info.limits.dma_mask)?;
+         let (request_id, buffer) = match &mut queue.queue {
+             RuntimeQueue::Legacy(legacy) => {
+-                let mut guard = DmaBufferGuard::new(
+-                    &dma,
+-                    chunk.byte_len,
+-                    info.limits.dma_alignment.max(1),
+-                    direction,
+-                    chunk,
+-                    src,
+-                )?;
++                let mut guard = if legacy.uses_dma() {
++                    let dma = runtime_device_dma(info.limits.dma_domain, info.limits.dma_mask)?;
++                    DmaBufferGuard::new(
++                        &dma,
++                        chunk.byte_len,
++                        info.limits.dma_alignment.max(1),
++                        direction,
++                        chunk,
++                        src,
++                    )?
++                } else {
++                    DmaBufferGuard::new_pio(direction, chunk, src)?
++                };
+                 let segments = unsafe { guard.segments_for_submit() };
+                 let request = Request {
+                     op,
+@@ -1009,6 +1013,7 @@ impl BlockDeviceHandle {
+                 (request_id, Some(RuntimeDmaBuffer::Legacy(guard)))
+             }
+             RuntimeQueue::Owned(owned) => {
++                let dma = runtime_device_dma(info.limits.dma_domain, info.limits.dma_mask)?;
+                 let buffer = new_owned_dma_buffer(
+                     &dma,
+                     chunk.byte_len,
+@@ -1472,8 +1477,9 @@ fn spawn_block_drain_task(runtime: Arc<BlockRuntime>) {
+             Box::new(move || {
+                 loop {
+                     if !block_drain_has_pending() {
+-                        let notified =
+-                            wait_for_drain_notification_timeout(core::time::Duration::from_millis(10));
++                        let notified = wait_for_drain_notification_timeout(
++                            core::time::Duration::from_millis(10),
++                        );
+                         if !notified {
+                             BLOCK_DRAIN_FULL_SCAN.store(true, Ordering::Release);
+                         }
+diff --git a/os/arceos/modules/axfs-ng/src/block_runtime/dma.rs b/os/arceos/modules/axfs-ng/src/block_runtime/dma.rs
+index adde8a1..c503ece 100644
+--- a/os/arceos/modules/axfs-ng/src/block_runtime/dma.rs
++++ b/os/arceos/modules/axfs-ng/src/block_runtime/dma.rs
+@@ -6,9 +6,14 @@ use dma_api::DmaOp;
+ use dma_api::{CompletedDma, ContiguousArray, CpuDmaBuffer, DeviceDma, DmaDirection};
+ use rdif_block::{BlkError, Segment, TransferChunk};
+ 
++enum TransferBuffer {
++    Dma(ContiguousArray<u8>),
++    Pio(Vec<u8>),
++}
++
+ /// Guard retained in the pending table until the request reaches completion.
+ pub struct DmaBufferGuard {
+-    buffer: ContiguousArray<u8>,
++    buffer: TransferBuffer,
+     direction: DmaDirection,
+     segments: Box<[Segment<'static>]>,
+     len: usize,
+@@ -21,6 +26,46 @@ pub struct DmaBufferGuard {
+ unsafe impl Send for DmaBufferGuard {}
+ 
+ impl DmaBufferGuard {
++    pub fn new_pio(
++        direction: DmaDirection,
++        chunk: TransferChunk,
++        src: Option<&[u8]>,
++    ) -> Result<Self, BlkError> {
++        let len = chunk.byte_len;
++        let mut buffer = Vec::new();
++        buffer
++            .try_reserve_exact(len)
++            .map_err(|_| BlkError::NoMemory)?;
++        if let Some(bytes) = src {
++            if bytes.len() != len {
++                return Err(BlkError::InvalidRequest);
++            }
++            buffer.extend_from_slice(bytes);
++        } else {
++            buffer.resize(len, 0);
++        }
++        let planned = chunk.segments();
++        let mut segments = Vec::with_capacity(planned.len());
++        let mut remaining = unsafe { core::slice::from_raw_parts_mut(buffer.as_mut_ptr(), len) };
++        for segment in planned {
++            if segment.byte_offset != len - remaining.len() || segment.byte_len > remaining.len() {
++                return Err(BlkError::InvalidRequest);
++            }
++            let (part, rest) = remaining.split_at_mut(segment.byte_len);
++            segments.push(Segment::from_pio_slice(part));
++            remaining = rest;
++        }
++        if !remaining.is_empty() {
++            return Err(BlkError::InvalidRequest);
++        }
++        Ok(Self {
++            buffer: TransferBuffer::Pio(buffer),
++            direction,
++            segments: segments.into_boxed_slice(),
++            len,
++        })
++    }
++
+     pub fn new(
+         dma: &DeviceDma,
+         len: usize,
+@@ -56,7 +101,7 @@ impl DmaBufferGuard {
+             segments.push(unsafe { Segment::from_raw_parts(virt, bus, segment.byte_len) });
+         }
+         Ok(Self {
+-            buffer,
++            buffer: TransferBuffer::Dma(buffer),
+             direction,
+             segments: segments.into_boxed_slice(),
+             len,
+@@ -88,7 +133,10 @@ impl DmaBufferGuard {
+             DmaDirection::FromDevice | DmaDirection::Bidirectional
+         ) && let Some(dst) = dst
+         {
+-            self.buffer.copy_from_device_to_slice(dst);
++            match self.buffer {
++                TransferBuffer::Dma(buffer) => buffer.copy_from_device_to_slice(dst),
++                TransferBuffer::Pio(buffer) => dst.copy_from_slice(&buffer),
++            }
+         }
+     }
+ }
+diff --git a/os/arceos/modules/axfs-ng/src/block_runtime/mod.rs b/os/arceos/modules/axfs-ng/src/block_runtime/mod.rs
+index f93a43a..79d74b4 100644
+--- a/os/arceos/modules/axfs-ng/src/block_runtime/mod.rs
++++ b/os/arceos/modules/axfs-ng/src/block_runtime/mod.rs
+@@ -904,6 +904,7 @@ mod tests {
+     }
+ 
+     struct MockQueue {
++        pio: bool,
+         info: QueueInfo,
+         next: usize,
+         storage: Vec<u8>,
+@@ -955,6 +956,7 @@ mod tests {
+                 },
+                 next: 1,
+                 storage: (0..16 * 512).map(|idx| (idx / 512) as u8).collect(),
++                pio: false,
+                 requests: BTreeMap::new(),
+                 submitted: Arc::new(AtomicUsize::new(0)),
+                 submitted_requests: Arc::new(SpinNoIrq::new(Vec::new())),
+@@ -1036,6 +1038,10 @@ mod tests {
+     // SAFETY: The mock copies write data at submit time and only writes read
+     // data into the request segment during poll completion.
+     unsafe impl IQueue for MockQueue {
++        fn uses_dma(&self) -> bool {
++            !self.pio
++        }
++
+         fn id(&self) -> usize {
+             self.info.id
+         }
+@@ -1045,6 +1051,9 @@ mod tests {
+         }
+ 
+         fn submit_request(&mut self, request: Request<'_>) -> Result<RequestId, BlkError> {
++            if self.pio {
++                assert!(request.segments.iter().all(|segment| segment.bus == 0));
++            }
+             if self.retry_submits > 0 {
+                 self.retry_submits -= 1;
+                 return Err(BlkError::Retry);
+@@ -1356,6 +1365,26 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    #[cfg(any(feature = "ext4", feature = "fat"))]
++    fn pio_round_trip_without_a_dma_mapping() {
++        let _guard = test_task_guard();
++        let mut queue = MockQueue::new();
++        queue.pio = true;
++        queue.pending_polls_before_complete = 0;
++        let device = BlockDeviceHandle::new(
++            "pio",
++            [Box::new(queue) as Box<dyn IQueue>],
++            Arc::new(BlockIrqBridge::new()),
++            noop_config(),
++        )
++        .unwrap();
++        let mut data = [0u8; 512];
++        with_blocking_task(|| device.write_blocks(2, &[0x51; 512])).unwrap();
++        with_blocking_task(|| device.read_blocks(2, &mut data)).unwrap();
++        assert_eq!(data, [0x51; 512]);
++    }
++
+     #[test]
+     fn block_device_read_uses_submit_poll_and_wait_token() {
+         let _guard = test_task_guard();
+diff --git a/os/arceos/modules/axfs-ng/src/file/handle.rs b/os/arceos/modules/axfs-ng/src/file/handle.rs
+index 780d05a..3d489b4 100644
+--- a/os/arceos/modules/axfs-ng/src/file/handle.rs
++++ b/os/arceos/modules/axfs-ng/src/file/handle.rs
+@@ -271,7 +271,11 @@ impl File {
+ 
+     /// Writes a number of bytes starting from a given offset.
+     pub fn write_at(&self, src: impl Read + IoBuf, offset: u64) -> VfsResult<usize> {
+-        self.access(FileFlags::WRITE)?.write_at(src, offset)
++        let written = self.access(FileFlags::WRITE)?.write_at(src, offset)?;
++        if written != 0 {
++            self.access_flags.fetch_or(2, Ordering::AcqRel);
++        }
++        Ok(written)
+     }
+ 
+     /// Attempts to sync OS-internal file content and metadata to disk.
+@@ -285,7 +289,9 @@ impl File {
+ 
+     /// Reads data from the current position, advancing the cursor.
+     pub fn read(&self, dst: impl Write + IoBufMut) -> ax_io::Result<usize> {
+-        self.access_flags.fetch_or(1, Ordering::AcqRel);
++        if self.inner.location().filesystem().name() != "ext4" {
++            self.access_flags.fetch_or(1, Ordering::AcqRel);
++        }
+         if let Some(pos) = self.position.as_ref() {
+             let mut pos = pos.lock();
+             self.read_at(dst, *pos).inspect(|n| {
+@@ -298,7 +304,6 @@ impl File {
+ 
+     /// Writes data at the current position (or appends), advancing the cursor.
+     pub fn write(&self, src: impl Read + IoBuf) -> ax_io::Result<usize> {
+-        self.access_flags.fetch_or(3, Ordering::AcqRel);
+         // WRITE bit is mandatory for any write path, regardless of whether
+         // APPEND is set. Otherwise O_RDONLY|O_APPEND fd would silently
+         // succeed writes (since access(APPEND) only checks the APPEND bit).
+@@ -308,6 +313,9 @@ impl File {
+             let mut pos = pos.lock();
+             if let Ok(f) = self.access(FileFlags::APPEND) {
+                 f.append(src).map(|(written, new_size)| {
++                    if written != 0 {
++                        self.access_flags.fetch_or(2, Ordering::AcqRel);
++                    }
+                     *pos = new_size;
+                     written
+                 })
+diff --git a/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs b/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
+index 1839546..175aa8b 100644
+--- a/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
++++ b/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
+@@ -8,9 +8,7 @@ use core::cell::OnceCell;
+ use axfs_ng_vfs::{
+     DirEntry, DirNode, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+ };
+-use rsext4::{
+-    Jbd2Dev, MountOptions, bmalloc::InodeNumber, error::Errno, superblock::Ext4Superblock,
+-};
++use rsext4::{Jbd2Dev, MountOptions, bmalloc::InodeNumber, error::Errno};
+ 
+ use super::{Ext4Disk, Inode, util::into_vfs_err};
+ use crate::{
+@@ -114,7 +112,8 @@ impl Ext4Filesystem {
+     ) -> VfsResult<Filesystem> {
+         let disk = Ext4Disk::new(dev, region);
+         let mut dev = Jbd2Dev::initial_jbd2dev(0, disk, true);
+-        let (fs, dev, readonly) = match rsext4::Ext4FileSystem::device_has_error_state(&mut dev) {
++        let (fs, mut dev, readonly) = match rsext4::Ext4FileSystem::device_has_error_state(&mut dev)
++        {
+             Ok(true) => {
+                 warn!(
+                     "ext4 filesystem is in error state; replaying journal then mounting read-only"
+@@ -142,6 +141,7 @@ impl Ext4Filesystem {
+             Err(err) => return Err(into_vfs_err(err)),
+         };
+ 
++        dev.set_noatime(true);
+         let fs = Arc::new(Self {
+             inner: Mutex::new(Ext4State {
+                 fs,
+@@ -215,13 +215,10 @@ impl Ext4Filesystem {
+         fs.datablock_cache.flush_all(dev).map_err(into_vfs_err)?;
+         fs.bitmap_cache.flush_all(dev).map_err(into_vfs_err)?;
+         fs.inodetable_cache.flush_all(dev).map_err(into_vfs_err)?;
+-        // Mark the filesystem clean before writing the superblock so the
+-        // on-disk state reflects a clean sync / unmount.
+-        fs.superblock.s_state = Ext4Superblock::EXT4_VALID_FS;
+         fs.sync_superblock(dev).map_err(into_vfs_err)?;
+         fs.sync_group_descriptors(dev).map_err(into_vfs_err)?;
+         if dev.is_use_journal() {
+-            dev.umount_commit();
++            dev.umount_commit().map_err(into_vfs_err)?;
+         }
+         dev.cantflush().map_err(into_vfs_err)
+     }
+diff --git a/os/arceos/modules/axfs-ng/src/root.rs b/os/arceos/modules/axfs-ng/src/root.rs
+index 398a2bd..39c0dc0 100644
+--- a/os/arceos/modules/axfs-ng/src/root.rs
++++ b/os/arceos/modules/axfs-ng/src/root.rs
+@@ -1005,6 +1005,16 @@ mod tests {
+     }
+ 
+     impl FsBlockDevice for FlakyMetadataDevice {
++        #[cfg(feature = "ext4")]
++        fn write_block(&mut self, _block_id: u64, _buf: &[u8]) -> AxResult {
++            Err(AxError::Io)
++        }
++
++        #[cfg(feature = "ext4")]
++        fn flush(&mut self) -> AxResult {
++            Ok(())
++        }
++
+         fn name(&self) -> &str {
+             "flaky-metadata"
+         }
+diff --git a/os/arceos/modules/axmm/src/lib.rs b/os/arceos/modules/axmm/src/lib.rs
+index f9af494..db4b16b 100644
+--- a/os/arceos/modules/axmm/src/lib.rs
++++ b/os/arceos/modules/axmm/src/lib.rs
+@@ -22,6 +22,55 @@ pub use self::{aspace::AddrSpace, backend::Backend};
+ 
+ static KERNEL_ASPACE: LazyInit<SpinNoIrq<AddrSpace>> = LazyInit::new();
+ 
++#[inline]
++fn dma_barrier() {
++    #[cfg(target_arch = "riscv64")]
++    ax_hal::asm::dma_barrier();
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("dsb sy", options(nostack))
++    };
++}
++
++pub fn set_dma_cacheability(start: VirtAddr, size: usize, uncached: bool) -> AxResult {
++    if size == 0 {
++        return Ok(());
++    }
++    if !start.is_aligned_4k()
++        || !size.is_multiple_of(4096)
++        || start.as_usize().checked_add(size).is_none()
++    {
++        return Err(AxError::InvalidInput);
++    }
++    let mut space = kernel_aspace().lock();
++    if !space.contains_range(start, size) {
++        return Err(AxError::InvalidInput);
++    }
++    let mut flags = MappingFlags::READ | MappingFlags::WRITE;
++    if uncached {
++        flags |= MappingFlags::UNCACHED;
++        #[cfg(target_arch = "riscv64")]
++        ax_hal::asm::dma_clean_invalidate(start.as_usize(), size);
++        #[cfg(target_arch = "aarch64")]
++        for offset in (0..size).step_by(ax_hal::asm::dcache_line_size_from_ctr()) {
++            unsafe { core::arch::asm!("dc civac, {0:x}", in(reg) start.as_usize() + offset) };
++        }
++    }
++    dma_barrier();
++    let result = space.protect(start, size, flags);
++    ax_hal::asm::flush_tlb(None);
++    #[cfg(target_arch = "riscv64")]
++    if uncached && result.is_ok() {
++        ax_hal::asm::dma_invalidate(start.as_usize(), size);
++    }
++    dma_barrier();
++    #[cfg(target_arch = "aarch64")]
++    unsafe {
++        core::arch::asm!("isb", options(nostack))
++    };
++    result
++}
++
+ fn reg_flag_to_map_flag(f: MemRegionFlags) -> MappingFlags {
+     let mut ret = MappingFlags::empty();
+     if f.contains(MemRegionFlags::READ) {
+diff --git a/os/arceos/modules/axruntime/src/klib.rs b/os/arceos/modules/axruntime/src/klib.rs
+index 0cb28ac..1f0f842 100644
+--- a/os/arceos/modules/axruntime/src/klib.rs
++++ b/os/arceos/modules/axruntime/src/klib.rs
+@@ -45,45 +45,6 @@ fn map_irq_error(err: IrqError) -> AxError {
+     }
+ }
+ 
+-#[cfg(all(feature = "paging", target_arch = "aarch64"))]
+-fn clean_invalidate_dcache_to_poc(addr: VirtAddr, size: usize) {
+-    use core::arch::asm;
+-
+-    if size == 0 {
+-        return;
+-    }
+-
+-    let line_size = ax_hal::asm::dcache_line_size_from_ctr();
+-    let start = addr.as_usize() & !(line_size - 1);
+-    let end = (addr.as_usize() + size + line_size - 1) & !(line_size - 1);
+-    for line in (start..end).step_by(line_size) {
+-        unsafe { asm!("dc civac, {0:x}", in(reg) line) };
+-    }
+-}
+-
+-#[cfg(all(feature = "paging", not(target_arch = "aarch64")))]
+-fn clean_invalidate_dcache_to_poc(_addr: VirtAddr, _size: usize) {}
+-
+-#[cfg(all(feature = "paging", target_arch = "aarch64"))]
+-#[inline]
+-fn dsb_sy() {
+-    unsafe { core::arch::asm!("dsb sy") };
+-}
+-
+-#[cfg(all(feature = "paging", not(target_arch = "aarch64")))]
+-#[inline]
+-fn dsb_sy() {}
+-
+-#[cfg(all(feature = "paging", target_arch = "aarch64"))]
+-#[inline]
+-fn isb_sy() {
+-    unsafe { core::arch::asm!("isb") };
+-}
+-
+-#[cfg(all(feature = "paging", not(target_arch = "aarch64")))]
+-#[inline]
+-fn isb_sy() {}
+-
+ impl_trait! {
+     impl Klib for KlibImpl {
+         /// Map a physical region by delegating to the memory manager (`axmm`).
+@@ -113,20 +74,7 @@ impl_trait! {
+                 let Some((start, size)) = dma_coherent_range(addr, size) else {
+                     return Ok(());
+                 };
+-
+-                clean_invalidate_dcache_to_poc(start, size);
+-                dsb_sy();
+-                ax_mm::kernel_aspace().lock().protect(
+-                    start,
+-                    size,
+-                    ax_hal::paging::MappingFlags::READ
+-                        | ax_hal::paging::MappingFlags::WRITE
+-                        | ax_hal::paging::MappingFlags::UNCACHED,
+-                )?;
+-                ax_hal::asm::flush_tlb(None);
+-                dsb_sy();
+-                isb_sy();
+-                Ok(())
++                ax_mm::set_dma_cacheability(start, size, true)
+             }
+             #[cfg(not(feature = "paging"))]
+             {
+@@ -141,17 +89,7 @@ impl_trait! {
+                 let Some((start, size)) = dma_coherent_range(addr, size) else {
+                     return Ok(());
+                 };
+-
+-                dsb_sy();
+-                ax_mm::kernel_aspace().lock().protect(
+-                    start,
+-                    size,
+-                    ax_hal::paging::MappingFlags::READ | ax_hal::paging::MappingFlags::WRITE,
+-                )?;
+-                ax_hal::asm::flush_tlb(None);
+-                dsb_sy();
+-                isb_sy();
+-                Ok(())
++                ax_mm::set_dma_cacheability(start, size, false)
+             }
+             #[cfg(not(feature = "paging"))]
+             {

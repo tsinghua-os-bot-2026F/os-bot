@@ -1,0 +1,577 @@
+diff --git a/drivers/ax-driver/src/block/cvsd.rs b/drivers/ax-driver/src/block/cvsd.rs
+index d49c55e..5dd23ea 100644
+--- a/drivers/ax-driver/src/block/cvsd.rs
++++ b/drivers/ax-driver/src/block/cvsd.rs
+@@ -8,7 +8,6 @@ use cv181x_sdhci::rdif as cv181x_rdif;
+ use cv181x_sdhci::{
+     CV181X_SYSCON_REQUIRED_SIZE, CV181X_TOP_SYSCON_BASE, Cv181xConfig, Cv181xMmio, Cv181xSdhci,
+ };
+-use dma_api::DeviceDma;
+ #[cfg(not(test))]
+ use log::{info, warn};
+ #[cfg(not(test))]
+@@ -37,7 +36,15 @@ pub const DEVICE_NAME: &str = "cvsd";
+ const DEFAULT_SDMMIF_SIZE: usize = 0x1000;
+ #[cfg(not(test))]
+ const DEFAULT_SYSCON_SIZE: usize = 0x8000;
+-const CVSD_IRQ_DRIVEN: bool = true;
++#[cfg(not(test))]
++struct CvsdTimer;
++
++#[cfg(not(test))]
++impl sdhci_host::HostTimer for CvsdTimer {
++    fn now_ms(&self) -> u64 {
++        axklib::time::monotonic_nanos() / 1_000_000
++    }
++}
+ 
+ #[cfg(not(test))]
+ type CvsdCard = SdioSdmmc<SdioHost2Adapter<Cv181xSdhci>>;
+@@ -94,6 +101,8 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+     );
+ 
+     let mut host = unsafe { Cv181xSdhci::new(Cv181xMmio::new(core, syscon), config) };
++    host.inner_mut().set_timer(&CvsdTimer);
++    host.inner_mut().enable_fifo_write_readback();
+     // PIO mode: no ADMA2, no IRQ. Uses FIFO polling for data transfer.
+     // This avoids DMA bounce-buffer overhead and IRQ completion complexity.
+     let mut card = SdioSdmmc::new_host2(host);
+@@ -124,7 +133,10 @@ fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
+         cvsd_block_config(card_info.capacity_blocks.unwrap_or(0)),
+     );
+     let irq = probe.register_block(dev)?;
+-    info!("cvsd block device registered irq={:?}", irq);
++    info!(
++        "cvsd block device registered mode=poll-single irq={:?}",
++        irq
++    );
+     Ok(())
+ }
+ 
+@@ -209,7 +221,9 @@ fn fdt_u32(info: &FdtInfo<'_>, name: &str, default: u32) -> u32 {
+ }
+ 
+ fn cvsd_block_config(capacity_blocks: u64) -> cv181x_rdif::BlockConfig {
+-    cv181x_rdif::fifo_config(DEVICE_NAME, capacity_blocks, CVSD_IRQ_DRIVEN)
++    cv181x_rdif::fifo_config(DEVICE_NAME, capacity_blocks, false)
++        .with_max_blocks_per_request(1)
++        .with_max_segment_size(sdmmc_protocol::rdif::BLOCK_SIZE)
+ }
+ 
+ #[cfg(not(test))]
+@@ -283,9 +297,6 @@ fn is_absent_card_init_error(err: Error) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use core::{num::NonZeroUsize, ptr::NonNull};
+-
+-    use dma_api::{DmaAllocHandle, DmaConstraints, DmaDirection, DmaMapHandle, DmaOp};
+     use sdmmc_protocol::{error::ErrorContext, rdif as protocol_rdif};
+ 
+     use super::*;
+@@ -305,60 +316,15 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn cvsd_block_io_uses_irq_driven_multiblock_fifo() {
++    fn cvsd_block_io_polls_one_sector_at_a_time() {
+         let config = cvsd_block_config(8);
+         let limits = protocol_rdif::queue_limits(&config, config.dma_mask);
+ 
+         assert_eq!(config.name, DEVICE_NAME);
+         assert_eq!(config.capacity_blocks, 8);
+         assert!(!config.uses_dma());
+-        assert!(config.irq_driven);
+-        let blocks = protocol_rdif::config::FIFO_MAX_BLOCKS_PER_REQUEST;
+-        assert_eq!(limits.max_blocks_per_request, blocks);
+-        assert_eq!(
+-            limits.max_segment_size,
+-            protocol_rdif::BLOCK_SIZE * blocks as usize
+-        );
+-    }
+-
+-    struct TestDma;
+-    static TEST_DMA: TestDma = TestDma;
+-
+-    impl DmaOp for TestDma {
+-        fn page_size(&self) -> usize {
+-            protocol_rdif::BLOCK_SIZE
+-        }
+-
+-        unsafe fn alloc_contiguous(
+-            &self,
+-            _constraints: DmaConstraints,
+-            _layout: core::alloc::Layout,
+-        ) -> Option<DmaAllocHandle> {
+-            None
+-        }
+-
+-        unsafe fn dealloc_contiguous(&self, _handle: DmaAllocHandle) {}
+-
+-        unsafe fn alloc_coherent(
+-            &self,
+-            _constraints: DmaConstraints,
+-            _layout: core::alloc::Layout,
+-        ) -> Option<DmaAllocHandle> {
+-            None
+-        }
+-
+-        unsafe fn dealloc_coherent(&self, _handle: DmaAllocHandle) {}
+-
+-        unsafe fn map_streaming(
+-            &self,
+-            _constraints: DmaConstraints,
+-            _addr: NonNull<u8>,
+-            _size: NonZeroUsize,
+-            _direction: DmaDirection,
+-        ) -> Result<DmaMapHandle, dma_api::DmaError> {
+-            Err(dma_api::DmaError::NoMemory)
+-        }
+-
+-        unsafe fn unmap_streaming(&self, _handle: DmaMapHandle) {}
++        assert!(!config.irq_driven);
++        assert_eq!(limits.max_blocks_per_request, 1);
++        assert_eq!(limits.max_segment_size, protocol_rdif::BLOCK_SIZE);
+     }
+ }
+diff --git a/drivers/blk/sdhci-host/src/dma.rs b/drivers/blk/sdhci-host/src/dma.rs
+index 141d281..ad394ee 100644
+--- a/drivers/blk/sdhci-host/src/dma.rs
++++ b/drivers/blk/sdhci-host/src/dma.rs
+@@ -141,6 +141,7 @@ enum BlockRequestKind {
+     },
+     FifoWrite {
+         id: RequestId,
++        argument: u32,
+         buffer: NonNull<u8>,
+         len: usize,
+         block_size: usize,
+@@ -221,10 +222,17 @@ impl DmaRequestBuffer {
+     }
+ }
+ 
++const FIFO_TIMEOUT_MS: u64 = 3_000;
++const FIFO_VERIFY_AFTER_MS: u64 = 50;
++const FIFO_POLL_LIMIT: u32 = 10_000_000;
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum BlockRequestStage {
+     Command,
+     Data,
++    VerifyCommand,
++    VerifyData,
++    VerifyComplete,
+     Stop,
+ }
+ 
+@@ -511,7 +519,44 @@ impl Sdhci {
+             active.inner,
+             BlockRequestKind::FifoRead { .. } | BlockRequestKind::FifoWrite { .. }
+         ) {
+-            return self.poll_fifo_request(request, id, slot);
++            let result = self.poll_fifo_request(request, id, slot)?;
++            if matches!(result, DataCommandPoll::Pending) && self.fifo_expired() {
++                let active = request.as_ref().ok_or(Error::InvalidArgument)?;
++                let (cmd_index, phase, stage, offset, len) = match &active.inner {
++                    BlockRequestKind::FifoRead {
++                        cmd_index,
++                        phase,
++                        stage,
++                        offset,
++                        len,
++                        ..
++                    }
++                    | BlockRequestKind::FifoWrite {
++                        cmd_index,
++                        phase,
++                        stage,
++                        offset,
++                        len,
++                        ..
++                    } => (*cmd_index, *phase, *stage, *offset, *len),
++                    _ => return Err(Error::InvalidArgument),
++                };
++                log::error!(
++                    "SDHCI FIFO timeout cmd={cmd_index} arg={:#x} stage={stage:?} \
++                     bytes={offset}/{len} xfer={} present={:#x} normal={:#x} err={:#x} polls={}",
++                    self.read_u32(REG_ARGUMENT),
++                    self.fifo_xfer_complete,
++                    self.read_u32(REG_PRESENT_STATE),
++                    self.read_u16(REG_NORMAL_INT_STATUS),
++                    self.read_u16(REG_ERROR_INT_STATUS),
++                    self.fifo_poll_count
++                );
++                if let Err(error) = self.abort_block_request(request, id, slot) {
++                    log::error!("SDHCI FIFO recovery failed: {error:?}");
++                }
++                return Err(Error::Timeout(ErrorContext::for_cmd(phase, cmd_index)));
++            }
++            return Ok(result);
+         }
+ 
+         let (cmd_index, phase, stage) = match &active.inner {
+@@ -929,6 +974,8 @@ impl Sdhci {
+         });
+         self.use_dma = false;
+         self.submit_command(cmd)?;
++        self.fifo_started_ms = self.timer.map(|timer| timer.now_ms());
++        self.fifo_poll_count = 0;
+         let inner = match direction {
+             DataDirection::Read => BlockRequestKind::FifoRead {
+                 id,
+@@ -944,6 +991,7 @@ impl Sdhci {
+             },
+             DataDirection::Write => BlockRequestKind::FifoWrite {
+                 id,
++                argument: cmd.argument,
+                 buffer,
+                 len,
+                 block_size: block_size_usize,
+@@ -1117,6 +1165,20 @@ impl Sdhci {
+         }
+     }
+ 
++    fn fifo_elapsed_ms(&self) -> Option<u64> {
++        self.fifo_started_ms
++            .zip(self.timer)
++            .map(|(start, timer)| timer.now_ms().wrapping_sub(start))
++    }
++
++    fn fifo_expired(&mut self) -> bool {
++        self.fifo_poll_count = self.fifo_poll_count.saturating_add(1);
++        self.fifo_poll_count >= FIFO_POLL_LIMIT
++            || self
++                .fifo_elapsed_ms()
++                .is_some_and(|elapsed| elapsed >= FIFO_TIMEOUT_MS)
++    }
++
+     fn poll_fifo_request(
+         &mut self,
+         request: &mut Option<BlockRequest>,
+@@ -1212,12 +1274,123 @@ impl Sdhci {
+                 len,
+                 block_size,
+                 offset,
++                argument,
++                stage,
++                response,
+                 ..
+-            } => poll_fifo_write_step(self, *buffer, *len, *block_size, offset, cmd_index, phase),
++            } => {
++                if *stage != BlockRequestStage::Data {
++                    return self.poll_write_readback(stage, *buffer);
++                }
++                let drained = *offset == *len;
++                let progress = poll_fifo_write_step(
++                    self,
++                    *buffer,
++                    *len,
++                    *block_size,
++                    offset,
++                    cmd_index,
++                    phase,
++                )?;
++                if drained
++                    && matches!(progress, BlockPoll::Pending)
++                    && cmd_index == 24
++                    && *len == BLOCK_SIZE
++                    && *block_size == BLOCK_SIZE
++                    && self.write_needs_readback()
++                {
++                    let Some(Response::R1(status)) = response else {
++                        return Err(Error::BadResponse(ErrorContext::for_cmd(phase, cmd_index)));
++                    };
++                    sdmmc_protocol::response::R1Response::from_native_raw(status.raw)?;
++                    log::warn!(
++                        "SDHCI missing CMD24 completion, verifying sector arg={argument:#x}"
++                    );
++                    self.pending_data = Some(PendingData {
++                        direction: DataDirection::Read,
++                        block_size: BLOCK_SIZE as u32,
++                        block_count: 1,
++                    });
++                    self.submit_command(&cmd17(*argument))?;
++                    *stage = BlockRequestStage::VerifyCommand;
++                }
++                Ok(progress)
++            }
+             _ => Err(Error::InvalidArgument),
+         }
+     }
+ 
++    fn write_needs_readback(&self) -> bool {
++        if !self.fifo_write_readback
++            || self.fifo_xfer_complete
++            || self.completion_irq_enabled()
++            || !self
++                .fifo_elapsed_ms()
++                .is_some_and(|elapsed| (FIFO_VERIFY_AFTER_MS..FIFO_TIMEOUT_MS).contains(&elapsed))
++        {
++            return false;
++        }
++        let present = self.read_u32(REG_PRESENT_STATE);
++        present & (PRESENT_CMD_INHIBIT | PRESENT_DAT_INHIBIT | PRESENT_DAT0_LINE_SIGNAL_LEVEL)
++            == PRESENT_DAT0_LINE_SIGNAL_LEVEL
++            && self.read_u16(REG_BLOCK_COUNT) == 0
++            && self.read_u16(REG_NORMAL_INT_STATUS) & (NORMAL_INT_ERROR | NORMAL_INT_XFER_COMPLETE)
++                == 0
++            && self.read_u16(REG_ERROR_INT_STATUS) == 0
++    }
++
++    fn poll_write_readback(
++        &mut self,
++        stage: &mut BlockRequestStage,
++        source: NonNull<u8>,
++    ) -> Result<BlockPoll, Error> {
++        if *stage == BlockRequestStage::VerifyCommand {
++            if !matches!(self.poll_command()?, CommandPoll::Complete) {
++                return Ok(BlockPoll::Pending);
++            }
++            let Response::R1(status) = self.take_command_response()? else {
++                return Err(Error::BadResponse(ErrorContext::for_cmd(
++                    Phase::ResponseWait,
++                    17,
++                )));
++            };
++            sdmmc_protocol::response::R1Response::from_native_raw(status.raw)?;
++            *stage = BlockRequestStage::VerifyData;
++        }
++        if *stage == BlockRequestStage::VerifyData {
++            let mut readback = [0u8; BLOCK_SIZE];
++            let mut offset = 0;
++            poll_fifo_read_step(
++                self,
++                NonNull::from(&mut readback).cast(),
++                BLOCK_SIZE,
++                BLOCK_SIZE,
++                &mut offset,
++                17,
++                Phase::DataRead,
++            )?;
++            if offset != BLOCK_SIZE {
++                return Ok(BlockPoll::Pending);
++            }
++            if readback != unsafe { core::slice::from_raw_parts(source.as_ptr(), BLOCK_SIZE) } {
++                log::error!(
++                    "SDHCI CMD24 readback mismatch arg={:#x}",
++                    self.read_u32(REG_ARGUMENT)
++                );
++                return Err(Error::WriteError(ErrorContext::for_cmd(
++                    Phase::DataWrite,
++                    24,
++                )));
++            }
++            *stage = BlockRequestStage::VerifyComplete;
++            return Ok(BlockPoll::Pending);
++        }
++        if *stage != BlockRequestStage::VerifyComplete {
++            return Err(Error::InvalidArgument);
++        }
++        self.poll_fifo_data_complete(17, Phase::DataRead, false)
++    }
++
+     fn finish_fifo_data(
+         &mut self,
+         request: &mut Option<BlockRequest>,
+@@ -1649,6 +1822,158 @@ mod tests {
+         assert_send::<BlockRequestSlot>();
+     }
+ 
++    #[test]
++    fn lost_write_completion_requires_matching_readback_before_deadline() {
++        use core::sync::atomic::{AtomicU64, Ordering};
++
++        struct ReadbackTimer(AtomicU64);
++        impl crate::HostTimer for ReadbackTimer {
++            fn now_ms(&self) -> u64 {
++                self.0.load(Ordering::Relaxed)
++            }
++        }
++        static CLOCK: ReadbackTimer = ReadbackTimer(AtomicU64::new(0));
++        for (read_word, stalled) in [(0x5a5a5a5a, false), (0x5a5a5a00, false), (0, true)] {
++            CLOCK.0.store(0, Ordering::Relaxed);
++            let mut regs = FakeRegs([0; 0x100]);
++            let mut host = unsafe { Sdhci::new(NonNull::from(&mut regs.0).cast()) };
++            host.set_timer(&CLOCK);
++            host.enable_fifo_write_readback();
++            let mut slot = BlockRequestSlot::default();
++            let mut data = [0x5au8; BLOCK_SIZE];
++            let active = host
++                .submit_fifo_data_request(
++                    &cmd24(1234),
++                    NonNull::from(&mut data).cast(),
++                    BLOCK_SIZE,
++                    BLOCK_SIZE as u32,
++                    1,
++                    DataDirection::Write,
++                    &mut slot,
++                )
++                .unwrap();
++            let id = active.id();
++            let mut request = Some(active);
++            host.write_u16(
++                REG_NORMAL_INT_STATUS,
++                NORMAL_INT_CMD_COMPLETE | NORMAL_INT_BUFFER_WRITE_READY,
++            );
++            host.write_u32(REG_PRESENT_STATE, PRESENT_BUFFER_WRITE_ENABLE);
++            host.write_u16(REG_ERROR_INT_STATUS, 0);
++            assert_eq!(
++                host.poll_block_request(&mut request, id, &mut slot),
++                Ok(BlockPoll::Pending)
++            );
++            host.write_u16(REG_NORMAL_INT_STATUS, 0);
++            host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
++            CLOCK.0.store(75, Ordering::Relaxed);
++            assert_eq!(
++                host.poll_block_request(&mut request, id, &mut slot),
++                Ok(BlockPoll::Pending)
++            );
++            assert_eq!(host.read_u16(REG_COMMAND) >> 8, 24);
++            host.write_u16(REG_BLOCK_COUNT, 0);
++            assert_eq!(
++                host.poll_block_request(&mut request, id, &mut slot),
++                Ok(BlockPoll::Pending)
++            );
++            assert_eq!(host.read_u16(REG_COMMAND) >> 8, 17);
++            assert_eq!(host.read_u32(REG_ARGUMENT), 1234);
++            host.write_u16(REG_NORMAL_INT_STATUS, 0);
++            host.write_u16(REG_ERROR_INT_STATUS, 0);
++            if stalled {
++                CLOCK.0.store(FIFO_TIMEOUT_MS, Ordering::Relaxed);
++                assert!(matches!(
++                    host.poll_block_request(&mut request, id, &mut slot),
++                    Err(Error::Timeout(_))
++                ));
++            } else {
++                host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_CMD_COMPLETE);
++                host.write_u32(REG_PRESENT_STATE, PRESENT_BUFFER_READ_ENABLE);
++                host.write_u32(REG_BUFFER_DATA_PORT, read_word);
++                let result = host.poll_block_request(&mut request, id, &mut slot);
++                if read_word == 0x5a5a5a5a {
++                    assert_eq!(result, Ok(BlockPoll::Pending));
++                    host.write_u32(REG_PRESENT_STATE, PRESENT_DAT0_LINE_SIGNAL_LEVEL);
++                    host.write_u16(REG_NORMAL_INT_STATUS, NORMAL_INT_XFER_COMPLETE);
++                    assert_eq!(
++                        host.poll_block_request(&mut request, id, &mut slot),
++                        Ok(BlockPoll::Complete)
++                    );
++                } else {
++                    assert!(matches!(result, Err(Error::WriteError(_))));
++                }
++            }
++            assert!(request.is_none());
++            assert!(matches!(slot.state(), BlockTransferState::Idle));
++            assert_eq!(data, [0x5a; BLOCK_SIZE]);
++        }
++    }
++
++    #[test]
++    fn fifo_stalled_write_times_out_and_releases_slot() {
++        use core::sync::atomic::{AtomicU64, Ordering};
++
++        struct TestClock(AtomicU64);
++        impl crate::HostTimer for TestClock {
++            fn now_ms(&self) -> u64 {
++                self.0.load(Ordering::Relaxed)
++            }
++        }
++        static CLOCK: TestClock = TestClock(AtomicU64::new(0));
++        for (offset, status, present) in [
++            (0, 0, 0),
++            (BLOCK_SIZE, 0, 1 << 20),
++            (BLOCK_SIZE, NORMAL_INT_XFER_COMPLETE, PRESENT_DAT_INHIBIT),
++        ] {
++            let mut regs = FakeRegs([0; 0x100]);
++            let base = NonNull::new(regs.0.as_mut_ptr()).unwrap();
++            let mut host = unsafe { Sdhci::new(base) };
++            host.set_timer(&CLOCK);
++            let mut slot = BlockRequestSlot::default();
++            let id = slot
++                .start(BlockTransferMode::Fifo, BlockTransferDirection::Write)
++                .unwrap();
++            let mut data = [0u8; BLOCK_SIZE];
++            let mut active = host
++                .build_fifo_data_request(
++                    &sdmmc_protocol::cmd::cmd24(1),
++                    NonNull::from(&mut data).cast(),
++                    BLOCK_SIZE,
++                    BLOCK_SIZE as u32,
++                    1,
++                    id,
++                    DataDirection::Write,
++                    false,
++                )
++                .unwrap();
++            if let BlockRequestKind::FifoWrite {
++                offset: current, ..
++            } = &mut active.inner
++            {
++                *current = offset;
++            }
++            host.command_state = CommandState::Complete {
++                response: Response::Empty,
++            };
++            host.write_u16(REG_NORMAL_INT_STATUS, status);
++            host.write_u16(REG_ERROR_INT_STATUS, 0);
++            host.write_u32(REG_PRESENT_STATE, present);
++            let mut request = Some(active);
++            assert_eq!(
++                host.poll_block_request(&mut request, id, &mut slot),
++                Ok(BlockPoll::Pending)
++            );
++            CLOCK.0.fetch_add(10_000, Ordering::Relaxed);
++            assert!(matches!(
++                host.poll_block_request(&mut request, id, &mut slot),
++                Err(Error::Timeout(_))
++            ));
++            assert!(request.is_none());
++            assert!(matches!(slot.state(), BlockTransferState::Idle));
++        }
++    }
++
+     #[test]
+     fn block_poll_consumes_data_complete_cached_with_command_complete() {
+         let mut regs = FakeRegs([0; 0x100]);
+@@ -1662,6 +1987,7 @@ mod tests {
+         let mut request = Some(BlockRequest {
+             inner: BlockRequestKind::FifoWrite {
+                 id,
++                argument: 0,
+                 buffer,
+                 len: 0,
+                 block_size: BLOCK_SIZE,
+diff --git a/drivers/blk/sdhci-host/src/host.rs b/drivers/blk/sdhci-host/src/host.rs
+index 87a092a..1b73a5a 100644
+--- a/drivers/blk/sdhci-host/src/host.rs
++++ b/drivers/blk/sdhci-host/src/host.rs
+@@ -255,6 +255,9 @@ pub struct Sdhci {
+     pub(crate) dma_poisoned: bool,
+     pub(crate) irq: Arc<IrqCore>,
+     pub(crate) fifo_xfer_complete: bool,
++    pub(crate) fifo_started_ms: Option<u64>,
++    pub(crate) fifo_poll_count: u32,
++    pub(crate) fifo_write_readback: bool,
+     pub(crate) host2_next_id: u64,
+     pub(crate) host2_active_id: Option<u64>,
+ }
+@@ -282,6 +285,9 @@ impl Sdhci {
+             dma_poisoned: false,
+             irq: Arc::new(IrqCore::new(base.as_ptr() as usize)),
+             fifo_xfer_complete: false,
++            fifo_started_ms: None,
++            fifo_poll_count: 0,
++            fifo_write_readback: false,
+             host2_next_id: 0,
+             host2_active_id: None,
+         }
+@@ -377,6 +383,10 @@ impl Sdhci {
+         self.timer = Some(timer);
+     }
+ 
++    pub fn enable_fifo_write_readback(&mut self) {
++        self.fifo_write_readback = true;
++    }
++
+     /// Declare that the platform can switch the SD/eMMC IO rail to 1.8 V.
+     ///
+     /// Until this is called, [`SdioHost::switch_voltage`] refuses

@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+umask 077
+pidfile=/run/aka00-wired.pid
+log=/root/wired.log
+if [ -s "$pidfile" ]; then
+    pid=$(cat "$pidfile")
+    case "$pid" in
+        ''|*[!0-9]*) ;;
+        *) [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" != /usr/sbin/dropbear ] || exit 0 ;;
+    esac
+fi
+if [ -s "$log" ]; then mv -f "$log" /root/wired.prev.log; fi
+exec >"$log" 2>&1
+echo '[wired12] eth0 192.168.50.1/24 TCP 22, DHCP peer 192.168.50.2, manual standby'
+stage=boot
+trap 'result=$?; echo "[wired12] stage=$stage exit=$result"; sync' EXIT
+report() {
+    cat /proc/uptime
+    if [ -r /proc/aka00_eth ]; then cat /proc/aka00_eth; fi
+    cat /proc/net/dev
+}
+report || true
+sync
+(
+    for delay in 3 7 20 30 60; do
+        sleep "$delay"
+        report || true
+        if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then echo 'dropbear running'; fi
+        sync
+    done
+) </dev/null &
+stage=entropy
+seed=/etc/dropbear/seed
+test -s "$seed"
+cat "$seed" >/dev/urandom
+dd if=/dev/urandom of="$seed.next" bs=32 count=1 2>/dev/null
+test "$(wc -c < "$seed.next")" -eq 32
+mv -f "$seed.next" "$seed"
+stage=interface
+grep -q 'eth0:' /proc/net/dev || exit 1
+stage=dropbear
+echo '[wired12] starting SSH'
+sync
+exec /usr/sbin/dropbear -F -m -T 3 -P "$pidfile" -p 192.168.50.1:22 -r /etc/dropbear/host_ed25519

@@ -4,7 +4,7 @@
 
 ## 第二轮上车入口
 
-备用 TF 卡使用 `akars/target/round2/candidate/aka00-round2-test-card.img`。保留原卡，首次启动先架空车轮。完整操作、模型对拍、参数开关与实车验收见 [第二轮交接](akars/RACE-ROUND2.md)。第一轮回退快照在 `akars/target/round2/baseline/`。
+第二轮历史镜像已归档到 `E:\OSBACKUP\history\akars\target\round2\candidate\aka00-round2-test-card.img`。第一轮回退快照在 `E:\OSBACKUP\history\akars\target\round2\baseline`。保留原卡，首次启动先架空车轮。旧版操作和模型对拍见 [第二轮交接](akars/RACE-ROUND2.md)。当前部署与备份位置见 [刷卡说明](刷卡说明.md)。
 
 ## 比赛怎样判定成功
 
@@ -23,15 +23,15 @@
 
 ## 原车启动和文件位置
 
-1. TF 卡第 1 分区为 60 MiB FAT32，在这台 Windows 电脑上曾显示为 `F:`。目录中的 `fip.bin` 是早期启动固件，`boot_cmd.txt` 保存 U-Boot 加载命令，`starryos.uimg` 是 FIT 内核镜像，`aka-00-sg2002.dtb` 是设备树。这四个文件已与原卡逐一校验一致。设备树指定 `root=/dev/mmcblk0p2` 和 `console=ttyS0,115200`。
+1. TF 卡第 1 分区为 60 MiB FAT32。当前使用 v0.6 `fip.bin`，实际从 `boot.sd` 加载内核和设备树。写卡脚本根据 `starryos.uimg` 与 `aka-00-sg2002.dtb` 生成该文件。设备树指定 `root=/dev/mmcblk0p2` 和 `console=ttyS0,115200`。
 2. 第 2 分区为 100 MiB ext4，本目录的 `aka00-rootfs.img` 只包含这个分区。Windows 可用 7-Zip 打开它，选中文本文件按 F3 阅读。7-Zip 中提取出的副本适合查看和比对，要让修改上车需另行部署到测试卡。制作完整启动卡时使用整卡备份或官方 `chenlongos.img`。
-3. 开机钩子 `/usr/bin/starry-run-case-tests` 指向 `/usr/bin/chenlongos-init`。在本车启用的脚本末尾，`/root/run.sh &` 启动 `/root/akars /root/yolov8n_tennis_v4.cvimodel --motor /dev/ttyS1 --arm /dev/ttyS2 $1`。运行参数来自 `/root/akars.toml`。虽然卡上还存有 `/root/AKA-00/aka-capp`，实际开机运行的是 `akars`。
-4. `/run/akars.log` 的历史记录显示相机 `/dev/cvi-usb-camera0` 以 640×360 打开，底盘 ESP32 对初始化命令返回 ACK，随后出现过丢球向左搜索。此记录解释了开机自行移动的现象。初次上电排查时先架空车轮。需要静止调试时，在测试卡备份脚本后，注释 `/usr/bin/chenlongos-init` 最后的 `/root/run.sh &`。正式测试按赛事公布的方式启动一次任务。
+3. 开机钩子 `/usr/bin/starry-run-case-tests` 指向 `/usr/bin/chenlongos-init`。当前离线版上电待机。通过调试串口执行 `sh /root/run.sh` 后，`/etc/init.d/chenlongos-akars` 启动找球任务，读取 `/root/akars.toml` 和 `/root/active.cvimodel`。
+4. 查看本次任务日志用 `/root/akars-boot.log`，上次日志为 `/root/akars-boot.prev.log`。首次运行先架空车轮，避开机械臂。正式测试按赛事公布的方式启动一次任务。
 
 ## 调试连接与部署
 
 - **接口**。本车底盘命令用 `/dev/ttyS1`，机械臂用 `/dev/ttyS2`。Windows 曾枚举的 `COM3` 是乐鑫 USB JTAG/串口，`COM4` 是 CH340，插线时板上可见 `ZLink V1.0.3`。两者都没有确认是主控登录口。主控控制台的设备树设置为 `ttyS0`，对照接线后可用 115200、8N1、无流控查看启动日志。COM 编号随电脑和插口变化。
-- **网络**。原卡有 `/usr/bin/wifi_switch`，但实际启动脚本未启用热点。系统分区未发现 `sshd`、Dropbear 或 SFTP 服务端。现成的部署路径是离线读写 ext4。若开发中加网络调试，分别验证 Wi‑Fi 关联、IP 可达、登录和文件写入。比赛任务的执行应独立于调试电脑。
+- **离线部署**。使用读卡器获取日志、修改配置和更新系统。启动方式和刷写步骤见[刷卡说明](刷卡说明.md)。
 - **构建应用**。在 Linux 开发环境中按 `race` 分支 README 准备玄铁工具链和 SG200x TPU SDK。以下命令以新建源码目录为例，产物为 `target/riscv64gc-unknown-linux-musl/release/akars`。原卡包含链接配置指定的 `/lib/ld-musl-riscv64v0p7_xthead.so.1` 以及 TPU 运行库。[固定版本构建说明](https://github.com/chenlongos/akars/blob/20822289a4219abc180f47902d0ca7c0d5698614/README.md)
 
 ```sh

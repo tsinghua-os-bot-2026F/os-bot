@@ -3,6 +3,7 @@ import hashlib
 import os
 import shutil
 import struct
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -15,10 +16,24 @@ def digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def install_boot(image: Path, mbr: bytes, boot_dir: Path, root_offset: int):
+    start, sectors = struct.unpack_from('<II', mbr, 454)
+    if not start or not sectors or (start + sectors) * 512 > root_offset:
+        raise ValueError('boot partition geometry mismatch')
+    drive = f'{image}@@{start * 512}'
+    for name in ('starryos.uimg.orig', 'starryos.uimg'):
+        subprocess.run(['mcopy', '-o', '-i', drive, boot_dir / name, f'::/{name}'], check=True)
+    for name in ('starryos.uimg', 'starryos.uimg.orig', 'boot_cmd.txt', 'fip.bin', 'aka-00-sg2002.dtb'):
+        data = subprocess.check_output(['mtype', '-i', drive, f'::/{name}'])
+        if hashlib.sha256(data).hexdigest() != digest(boot_dir / name):
+            raise ValueError(f'boot file readback mismatch: {name}')
+
+
 def main():
     akars_root = Path(__file__).resolve().parents[1]
     base = akars_root / 'target/round2/original/chenlongos-0.1.0.img'
-    out = akars_root / 'target/round4/candidate'
+    out = Path(os.environ.get('AKARS_OUTPUT_DIR', akars_root / 'target/round4/candidate'))
+    boot_dir = os.environ.get('AKARS_BOOT_DIR')
     partition = out / 'aka00-round4-p2.ext4'
     if digest(base) != 'fa6af9e723714eda1065e06be6feff5455d02f45f9b90f082987564723098640':
         raise ValueError('official image digest mismatch')
@@ -34,12 +49,16 @@ def main():
         path = Path(handle.name)
     try:
         shutil.copyfile(base, path)
+        if boot_dir:
+            install_boot(path, mbr, Path(boot_dir), offset)
         with path.open('r+b') as output, partition.open('rb') as body:
             output.seek(offset)
             shutil.copyfileobj(body, output)
         with path.open('rb') as candidate, base.open('rb') as original:
-            if candidate.read(offset) != original.read(offset):
+            prefix_size = struct.unpack_from('<I', mbr, 454)[0] * 512 if boot_dir else offset
+            if candidate.read(prefix_size) != original.read(prefix_size):
                 raise ValueError('boot area mismatch')
+            candidate.seek(offset)
             h = hashlib.sha256()
             remaining = size
             while remaining > 0:
@@ -64,6 +83,7 @@ def main():
             out / 'tennis512-raw.cvimodel',
             out / 'switch-mode.sh',
             out / 'chenlongos-akars',
+            out / 'chenlongos-init',
             partition,
             destination,
         ]

@@ -1,0 +1,5 @@
+#!/bin/sh
+echo '[wired12] Ethernet standby, manual akars start only'
+if [ ! -e /root/disable-ssh ]; then
+    setsid nohup /bin/sh /etc/init.d/aka00-wired </dev/null >/dev/null 2>&1 &
+fi

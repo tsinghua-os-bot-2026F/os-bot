@@ -1,0 +1,2 @@
+#!/bin/sh
+echo '[boot] Offline standby. Start akars manually.'

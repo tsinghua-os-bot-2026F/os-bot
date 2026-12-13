@@ -52,6 +52,7 @@ pub struct Motor {
     speed_scale: i32,
     min_speed: i32,
     last_drive: Option<(i16, i16, Instant)>,
+    logged_drive: bool,
     commanding_motion: bool,
     enc_fail_streak: u8,
     enc_backoff_until: Option<Instant>,
@@ -73,14 +74,14 @@ impl Motor {
             speed_scale: config.speed_scale,
             min_speed: config.min_speed,
             last_drive: None,
+            logged_drive: false,
             commanding_motion: false,
             enc_fail_streak: 0,
             enc_backoff_until: None,
         };
-        motor.cmd_init();
+        motor.cmd_init()?;
         eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
-        motor.cmd_config(config.ppr, config.pwm_freq);
-        eprintln!("[dbg][motor] CMD_CONFIG done");
+        motor.cmd_config(config.ppr, config.pwm_freq)?;
         Ok(motor)
     }
 
@@ -93,6 +94,7 @@ impl Motor {
             speed_scale: MotorConfig::default().speed_scale,
             min_speed: 0,
             last_drive: None,
+            logged_drive: false,
             commanding_motion: false,
             enc_fail_streak: 0,
             enc_backoff_until: None,
@@ -248,28 +250,41 @@ impl Motor {
         }
     }
 
-    fn cmd_init(&mut self) {
-        self.send_frame(CMD_INIT, &[]);
-        match self.recv_frame(Duration::from_millis(500)) {
-            Ok(Some((RSP_ACK, _, _))) => {
-                eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding")
+    fn cmd_init(&mut self) -> io::Result<()> {
+        for attempt in 1..=3 {
+            self.send_frame(CMD_INIT, &[])?;
+            match self.recv_frame(Duration::from_millis(500))? {
+                Some((RSP_ACK, _, _)) => {
+                    eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding");
+                    return Ok(());
+                }
+                Some((cmd, _, _)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("CMD_INIT: expected ACK, got 0x{cmd:02X}"),
+                    ));
+                }
+                None => eprintln!("[motor] CMD_INIT: timeout {attempt}/3"),
             }
-            Ok(Some((cmd, _, _))) => {
-                eprintln!("[motor] CMD_INIT: unexpected reply 0x{cmd:02X} (not ACK)")
-            }
-            Ok(None) => eprintln!(
-                "[motor] CMD_INIT: NO REPLY (timeout) — ESP32 not talking on this port/wiring"
-            ),
-            Err(err) => eprintln!("[motor] CMD_INIT: serial read error: {err}"),
         }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "CMD_INIT: no ACK from ESP32 after 3 attempts",
+        ))
     }
 
-    fn cmd_config(&mut self, ppr: u16, pwm_freq: u16) {
+    fn cmd_config(&mut self, ppr: u16, pwm_freq: u16) -> io::Result<()> {
         let mut payload = [0u8; 4];
         put_be16(&mut payload[0..2], ppr);
         put_be16(&mut payload[2..4], pwm_freq);
-        self.send_frame(CMD_CONFIG, &payload);
-        let _ = self.recv_frame(Duration::from_millis(500));
+        self.send_frame(CMD_CONFIG, &payload)?;
+        match self.recv_frame(Duration::from_millis(500))? {
+            Some((RSP_ACK, _, _)) => eprintln!("[motor] CMD_CONFIG: got ACK"),
+            Some((RSP_NACK, _, _)) => return Err(io::Error::other("CMD_CONFIG: NACK")),
+            Some((cmd, _, _)) => eprintln!("[motor] CMD_CONFIG: unexpected reply 0x{cmd:02X}"),
+            None => eprintln!("[motor] CMD_CONFIG: no reply, configuration unconfirmed"),
+        }
+        Ok(())
     }
 
     fn send_paired_single_byte(&mut self, cmd: u8) {
@@ -333,7 +348,12 @@ impl Motor {
         if let Some(port) = &mut self.port {
             if let Err(err) = port.write_all(&packet) {
                 eprintln!("[motor] paired write failed: {err}");
+                self.last_drive = None;
                 return;
+            }
+            if !self.logged_drive && (left_pwm != 0 || right_pwm != 0) {
+                self.logged_drive = true;
+                eprintln!("[motor] first drive sent left_pwm={left_pwm} right_pwm={right_pwm}");
             }
         }
         self.last_drive = Some((left_pwm, right_pwm, now));
@@ -398,13 +418,11 @@ impl Motor {
         Self::read_encoder_reply_with_ack_skip(port, Duration::from_millis(200))
     }
 
-    fn send_frame(&mut self, cmd: u8, payload: &[u8]) {
+    fn send_frame(&mut self, cmd: u8, payload: &[u8]) -> io::Result<()> {
         #[cfg(test)]
         crate::commands::record(crate::commands::Event::Motor(cmd, payload.to_vec()));
-        if payload.len() > u8::MAX as usize {
-            return;
-        }
-        let len = payload.len() as u8;
+        let len = u8::try_from(payload.len())
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         let mut frame = Vec::with_capacity(payload.len() + 5);
         frame.push(FRAME_SOF0);
         frame.push(FRAME_SOF1);
@@ -414,10 +432,9 @@ impl Motor {
         frame.push(checksum(cmd, len, payload));
 
         if let Some(port) = &mut self.port {
-            if let Err(err) = port.write_all_drain(&frame) {
-                eprintln!("[motor] write failed: {err}");
-            }
+            port.write_all_drain(&frame)?;
         }
+        Ok(())
     }
 
     fn recv_frame(&mut self, timeout: Duration) -> io::Result<Option<(u8, [u8; 64], usize)>> {
@@ -504,7 +521,9 @@ impl Motor {
 
 impl Drop for Motor {
     fn drop(&mut self) {
-        self.send_frame(CMD_RESET, &[]);
+        if let Err(err) = self.send_frame(CMD_RESET, &[]) {
+            eprintln!("[motor] CMD_RESET write failed: {err}");
+        }
     }
 }
 

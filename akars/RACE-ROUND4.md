@@ -1,5 +1,9 @@
 # Round 4 竞速交付与部署手册 (`akars`)
 
+> 旧整卡、分区镜像和校验清单已归档到 `E:\OSBACKUP\history\akars\target\round4` 各版本目录。下文保留原构建路径。
+
+> 2026-12-12 实车静止故障修复：请先看 [复测说明](MOTION-FIX.md)。本页原 `candidate` 目录、成绩和校验值是历史记录，复测请使用 `target/round4/motion-fix/aka00-round4-test-card.img`。上电会自动运行，务必先架空车轮、清空机械臂活动范围。
+
 ## 1. 迭代定位与核心突破
 
 Round 4 在 Round 3（512×288 原生 6 头模型、异步 TPU、LUT 桶检测、里程计框架）的基础上，进行了**硬件总线安全修复、控制闭环重构、次 1 GMAC 极速视觉管线、零堆分配与实车一键切换运维体系**六大维度的全面升级，严格仅针对 `akars`（及 Round 4 根文件系统启动脚本），**不修改 StarryOS 内核**，不修改任何原始镜像或 Round 2 / Round 3 产线目录。
@@ -58,13 +62,13 @@ Round 4 在 Round 3（512×288 原生 6 头模型、异步 TPU、LUT 桶检测�
 
 ## 4. 板端部署与比赛操作手册
 
-Round 4 刷卡镜像 `target/round4/candidate/aka00-round4-test-card.img` 默认以**安全基线**开机（`/root/akars.toml = 01-safe-baseline.toml`，`/root/active.cvimodel -> yolov8n_tennis_v4.cvimodel`），卡内剩余可用空间 **32.0 MB**。
+修复版整卡镜像 `target/round4/motion-fix/aka00-round4-test-card.img` 默认以**同步安全基线**开机（`/root/akars.toml = 01-safe-baseline.toml`，`/root/active.cvimodel -> yolov8n_tennis_v4.cvimodel`）。
 
 ### 第一步：赛前架空自检（推荐每次上场前跑一遍，耗时 < 5 秒）
 ```sh
 /etc/init.d/chenlongos-akars stop
 # 基础硬件/帧率/模型/舵机 PRAD 自检（不转轮）
-/root/akars selfcheck /root/tennis384-raw.cvimodel
+/root/akars selfcheck /root/active.cvimodel
 
 # 【仅在架空车轮时执行】自动标定编码器左右极性（输出可直接粘贴进 akars.toml 的符号）
 /root/akars selfcheck /root/tennis384-raw.cvimodel --move-cal

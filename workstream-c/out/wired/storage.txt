@@ -1,0 +1,2 @@
+SG2002 .text 3901650 {'cva': 28, 'iva': 22, 'civa': 1, 'sync.s': 42, 'fence': 44, 'ciall': 0}
+Storage checks passed

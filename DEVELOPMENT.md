@@ -24,6 +24,8 @@ SG2002 指南的分区布局是第一分区 FAT 放启动文件，第二分区 e
 
 ## 先确认车上运行的应用
 
+本项目当前的离线镜像使用 `akars`，上电待机。启动、停止和读写卡步骤见[刷卡说明](刷卡说明.md)。以下识别方法适用于核对原厂镜像。
+
 用原卡开机，通过调试串口连接（Windows 选对应 COM 口，115200、8N1、无流控）。先记录 U-Boot 和 StarryOS 的启动输出。进入板上的 shell 后执行以下只读命令。如果应用未加入 PATH，还可从进程列表或实际安装目录确认它的名字。
 
 ```sh
@@ -54,7 +56,7 @@ akars capture --out /tmp/first.jpg
 ls -l /tmp/first.jpg
 ```
 
-**部署自己的修改**时，先在 Linux 开发机上进入 `akars` 仓库，运行 `./scripts/setup.sh` 准备工具链，再运行 `./scripts/build.sh`。要用板载 TPU 做识别，构建时改用 `AKARS_LINK_SG2002=1 ./scripts/build.sh`，并在板上准备匹配的推理运行库。目标程序位于 `target/riscv64gc-unknown-linux-musl/release/akars`。通过已配置的 SSH 把它传到板上单独的路径，例如 `/root/akars-dev`，从该路径运行 `capture` 即可验证自己的版本。[构建脚本](https://github.com/BattiestStone4/akars/blob/master/scripts/build.sh) · [TPU 链接开关](https://github.com/BattiestStone4/akars/blob/master/build.rs)
+**部署自己的修改**时，先在 Linux 开发机上进入 `akars` 仓库，运行 `./scripts/setup.sh` 准备工具链，再运行 `./scripts/build.sh`。要用板载 TPU 做识别，构建时改用 `AKARS_LINK_SG2002=1 ./scripts/build.sh`，并在板上准备匹配的推理运行库。目标程序位于 `target/riscv64gc-unknown-linux-musl/release/akars`。用读卡器离线部署，具体步骤见[刷卡说明](刷卡说明.md)。[构建脚本](https://github.com/BattiestStone4/akars/blob/master/scripts/build.sh) · [TPU 链接开关](https://github.com/BattiestStone4/akars/blob/master/build.rs)
 
 若程序文件存在且有执行权限，启动仍报 `not found`，在开发机上用 `readelf -l <程序路径>` 查看解释器，在板上与 `ls /lib/ld-musl*` 对照。`akars` 的配置指定 `/lib/ld-musl-riscv64v0p7_xthead.so.1`，部分 StarryOS rootfs 提供的名称为 `/lib/ld-musl-riscv64.so.1`。按实物 rootfs 配置交叉链接器。[akars 链接配置](https://github.com/BattiestStone4/akars/blob/master/.cargo/config.toml) · [TGOSKits 指南 §3.2](https://rcore-os.cn/tgoskits/docs/runtime/proj4/getting-started)
 

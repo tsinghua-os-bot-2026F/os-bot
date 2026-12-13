@@ -23,3 +23,21 @@ Thumbs.db
 
 # Local handoff files (patch, Git bundle, optional board binaries)
 /delivery/
+
+/card-backups/
+/card-boot/
+/card-root/
+/card-logs/
+/card-tools/backup-dir.txt
+/.card-pull-*/
+/boot.sd
+/starryos.uimg.orig
+/akars/.gitmodules
+/workstream-c/out/**/*.log
+/workstream-c/out/**/verification/
+/workstream-c/out/wired-qemu/
+/workstream-c/out/**/starryos.elf*
+/workstream-c/out/**/boot.sd*
+/workstream-c/out/**/boot.txt
+**/.ssh/
+**/.ruff_cache/

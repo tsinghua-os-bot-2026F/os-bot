@@ -1,0 +1,43 @@
+diff --git a/components/rsext4/src/metadata/inode.rs b/components/rsext4/src/metadata/inode.rs
+index a25ff33..d9ba479 100644
+--- a/components/rsext4/src/metadata/inode.rs
++++ b/components/rsext4/src/metadata/inode.rs
+@@ -11,6 +11,25 @@ use crate::{
+     ext4::Ext4FileSystem,
+ };
+ 
++fn deletion_time(seconds: i64, inode_count: u32, last_write: u32) -> u32 {
++    let current = u32::try_from(seconds).unwrap_or(0);
++    if current < inode_count && last_write >= inode_count {
++        return last_write;
++    }
++    current
++}
++
++#[test]
++fn deletion_time_avoids_orphan_numbers_on_a_clockless_board() {
++    let last_write = 1_797_132_645;
++    for seconds in [-1, 0, 14, 25_599] {
++        assert_eq!(deletion_time(seconds, 25_600, last_write), last_write);
++    }
++    assert_eq!(deletion_time(25_600, 25_600, last_write), 25_600);
++    assert_eq!(deletion_time(1_800_000_000, 25_600, 0), 1_800_000_000);
++    assert_eq!(deletion_time(14, 25_600, 0), 14);
++}
++
+ impl Ext4FileSystem {
+     pub(crate) fn inode_disk_size(&self) -> u16 {
+         match self.superblock.s_inode_size {
+@@ -150,7 +169,11 @@ impl Ext4FileSystem {
+             Ext4DtimeUpdate::Clear => inode.i_dtime = 0,
+             Ext4DtimeUpdate::SetNow => {
+                 let now = get_now(device, &mut now_cache)?;
+-                inode.i_dtime = if now.sec <= 0 { 0 } else { now.sec as u32 };
++                inode.i_dtime = deletion_time(
++                    now.sec,
++                    self.superblock.s_inodes_count,
++                    self.superblock.s_wtime,
++                );
+             }
+         }
+ 

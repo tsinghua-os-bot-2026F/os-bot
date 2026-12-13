@@ -1,0 +1,701 @@
+diff --git a/src/ethernet/desc.rs b/src/ethernet/desc.rs
+index 0a33991..67ec49c 100644
+--- a/src/ethernet/desc.rs
++++ b/src/ethernet/desc.rs
+@@ -40,6 +40,7 @@ pub const RDES0_OWN:      u32 = 1 << 31;
+ pub const RDES0_FL_MASK:  u32 = 0x3FFF << 16; // Frame Length (含 4 字节 FCS)
+ pub const RDES0_FL_SHIFT: u32 = 16;
+ pub const RDES0_ES:       u32 = 1 << 15;      // Error Summary
++pub const RDES0_FRAME: u32 = (1 << 9) | (1 << 8);
+ 
+ // ===== RDES1 =====
+ pub const RDES1_RBS1_MASK: u32 = 0x7FF;       // Receive Buffer 1 size
+diff --git a/src/ethernet/mdio.rs b/src/ethernet/mdio.rs
+index 923df9d..f255ad0 100644
+--- a/src/ethernet/mdio.rs
++++ b/src/ethernet/mdio.rs
+@@ -13,32 +13,33 @@ use super::regs::{Dwc3GmacRegs, MII_CLK_CSR_60_100M_DIV42, MiiAddr};
+ const MDIO_POLL_LIMIT: u32 = 100_000;
+ 
+ #[inline]
+-fn mdio_wait(gmac: &Dwc3GmacRegs) {
++fn mdio_wait(gmac: &Dwc3GmacRegs) -> Option<()> {
+     let mut t = MDIO_POLL_LIMIT;
+     while gmac.mii_addr.is_set(MiiAddr::MII_BUSY) {
+         t = t.wrapping_sub(1);
+         if t == 0 {
+-            break;
++            return None;
+         }
+     }
++    Some(())
+ }
+ 
+ /// MDIO clause 22 读：返回 PHY 寄存器的低 16 bit。
+-pub fn mdio_read(gmac: &Dwc3GmacRegs, phy: u32, reg: u32) -> u16 {
+-    mdio_wait(gmac);
++pub fn mdio_read(gmac: &Dwc3GmacRegs, phy: u32, reg: u32) -> Option<u16> {
++    mdio_wait(gmac)?;
+     gmac.mii_addr.write(
+         MiiAddr::MII_PHY.val(phy)
+             + MiiAddr::MII_REG.val(reg)
+             + MiiAddr::MII_CLK_CSR.val(MII_CLK_CSR_60_100M_DIV42)
+             + MiiAddr::MII_BUSY::SET,
+     );
+-    mdio_wait(gmac);
+-    gmac.mii_data.get() as u16
++    mdio_wait(gmac)?;
++    Some(gmac.mii_data.get() as u16)
+ }
+ 
+ /// MDIO clause 22 写。
+-pub fn mdio_write(gmac: &Dwc3GmacRegs, phy: u32, reg: u32, data: u16) {
+-    mdio_wait(gmac);
++pub fn mdio_write(gmac: &Dwc3GmacRegs, phy: u32, reg: u32, data: u16) -> Option<()> {
++    mdio_wait(gmac)?;
+     gmac.mii_data.set(data as u32);
+     gmac.mii_addr.write(
+         MiiAddr::MII_PHY.val(phy)
+@@ -47,5 +48,5 @@ pub fn mdio_write(gmac: &Dwc3GmacRegs, phy: u32, reg: u32, data: u16) {
+             + MiiAddr::MII_WRITE::SET
+             + MiiAddr::MII_BUSY::SET,
+     );
+-    mdio_wait(gmac);
++    mdio_wait(gmac)
+ }
+diff --git a/src/ethernet/nic.rs b/src/ethernet/nic.rs
+index 861a92f..aad6a08 100644
+--- a/src/ethernet/nic.rs
++++ b/src/ethernet/nic.rs
+@@ -22,27 +22,23 @@ use core::sync::atomic::{Ordering, fence};
+ use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+ 
+ use super::desc::{
+-    BUF_SIZE, DmaDesc, RDES0_ES, RDES0_FL_MASK, RDES0_FL_SHIFT, RDES0_OWN, RDES1_RBS1_MASK,
+-    RDES1_RER, RX_RING_SIZE, TDES0_OWN, TDES1_FS, TDES1_IC, TDES1_LS, TDES1_TBS1_MASK, TDES1_TER,
+-    TX_RING_SIZE,
++    BUF_SIZE, DmaDesc, RDES0_ES, RDES0_FL_MASK, RDES0_FL_SHIFT, RDES0_FRAME, RDES0_OWN,
++    RDES1_RBS1_MASK, RDES1_RER, RX_RING_SIZE, TDES0_OWN, TDES1_FS, TDES1_IC, TDES1_LS,
++    TDES1_TBS1_MASK, TDES1_TER, TX_RING_SIZE,
+ };
+ use super::mdio::{mdio_read, mdio_write};
+ use super::regs::{
+-    Addr0High, DmaBusMode, DmaOperation, DmaStatus, Dwc3DmaRegs, Dwc3GmacRegs, FrameFilter,
++    Addr0High, ClockEnable, DmaBusMode, DmaOperation, DmaStatus, Dwc3DmaRegs, Dwc3GmacRegs,
+     MacControl, dma_regs, gmac_regs,
+ };
+ use crate::utils::cache::{dcache_clean_range, dcache_invalidate_range};
+ 
+ pub use crate::soc::ETH_BASE;
+ 
+-use crate::soc::CLKGEN_BASE;
++use crate::soc::{CLKGEN_BASE, RSTC_BASE};
+ 
+ /// 默认 PHY 地址（PHY0 直接挂在内部 EPHY MDIO 总线上）。
+ const PHY_ADDR: u32 = 0;
+-/// `REG_CLK_EN_0` 偏移（参考 Linux `clk-cv181x.c`）。
+-const REG_CLK_EN_0: usize = 0x000;
+-/// CLKGEN bit25：clk_axi4_eth0；bit26：clk_eth0_500m（参考板级 U-Boot `cvitek_eth.c`）。
+-const CLKEN0_ETH_MASK: u32 = (1 << 25) | (1 << 26);
+ 
+ /// `RstcRegisters::soft_rstn_3` bit0/1：内部 EPHY 复位；写 1 解除复位。
+ const SOFT_RSTN3_EPHY_MASK: u32 = (1 << 0) | (1 << 1);
+@@ -59,6 +55,10 @@ pub enum EthError {
+     NoMemory,
+     /// 输入 packet 过大或非法。
+     BadParam,
++    DmaResetTimeout,
++    TxFlushTimeout,
++    MdioTimeout,
++    InvalidPhy,
+ }
+ 
+ /// `Result<T, EthError>` 的别名，方便上层 wrapper 引用。
+@@ -96,18 +96,43 @@ pub struct CvitekEthNic {
+     rx_cur: usize,
+     rx_count: u32,
+     tx_count: u32,
++    link: Option<(bool, bool)>,
+ }
+ 
+ unsafe impl Send for CvitekEthNic {}
+ unsafe impl Sync for CvitekEthNic {}
+ 
++fn bus_address(address: usize, length: usize, translate: fn(usize) -> usize) -> EthResult<u32> {
++    let end = address
++        .checked_add(length.checked_sub(1).ok_or(EthError::BadParam)?)
++        .ok_or(EthError::BadParam)?;
++    let first = translate(address);
++    let last = translate(end);
++    if first & 63 != 0 || last > u32::MAX as usize || first.checked_add(length - 1) != Some(last) {
++        return Err(EthError::BadParam);
++    }
++    u32::try_from(first).map_err(|_| EthError::BadParam)
++}
++
++fn negotiated(common: u16) -> Option<(bool, bool)> {
++    [
++        (8, true, true),
++        (7, true, false),
++        (6, false, true),
++        (5, false, false),
++    ]
++    .into_iter()
++    .find(|(bit, _, _)| common & (1 << bit) != 0)
++    .map(|(_, fast, full)| (fast, full))
++}
++
+ impl CvitekEthNic {
+     /// 软件视角的 TX 队列容量（== 描述符环深度）。
+     pub const TX_QUEUE_SIZE: usize = TX_RING_SIZE;
+     /// 软件视角的 RX 队列容量（== 描述符环深度）。
+     pub const RX_QUEUE_SIZE: usize = RX_RING_SIZE;
+     /// 单帧最大字节数（含 FCS 之前），等同于 DMA buffer 长度。
+-    pub const MAX_FRAME_LEN: usize = BUF_SIZE;
++    pub const MAX_FRAME_LEN: usize = TDES1_TBS1_MASK as usize;
+ 
+     #[inline]
+     fn gmac(&self) -> &Dwc3GmacRegs {
+@@ -119,7 +144,7 @@ impl CvitekEthNic {
+         unsafe { dma_regs(self.base) }
+     }
+ 
+-    fn dma_reset(&self) {
++    fn dma_reset(&self) -> EthResult<()> {
+         let dma = self.dma();
+         dma.bus_mode.modify(DmaBusMode::SWR::SET);
+         let mut t = 100_000u32;
+@@ -127,9 +152,10 @@ impl CvitekEthNic {
+             t = t.wrapping_sub(1);
+             if t == 0 {
+                 log::warn!("cvitek-eth: DMA reset timeout");
+-                break;
++                return Err(EthError::DmaResetTimeout);
+             }
+         }
++        Ok(())
+     }
+ 
+     fn read_mac_from_hw(&self) -> [u8; 6] {
+@@ -147,10 +173,8 @@ impl CvitekEthNic {
+     }
+ 
+     fn set_mac_hw(&self, m: &[u8; 6]) {
+-        let lo = (m[0] as u32)
+-            | ((m[1] as u32) << 8)
+-            | ((m[2] as u32) << 16)
+-            | ((m[3] as u32) << 24);
++        let lo =
++            (m[0] as u32) | ((m[1] as u32) << 8) | ((m[2] as u32) << 16) | ((m[3] as u32) << 24);
+         let hi_field = (m[4] as u32) | ((m[5] as u32) << 8);
+         self.gmac().addr0_low.set(lo);
+         self.gmac()
+@@ -159,16 +183,22 @@ impl CvitekEthNic {
+     }
+ 
+     fn flush_desc(desc: &DmaDesc) {
+-        dcache_clean_range(desc as *const DmaDesc as usize, core::mem::size_of::<DmaDesc>());
++        dcache_clean_range(
++            desc as *const DmaDesc as usize,
++            core::mem::size_of::<DmaDesc>(),
++        );
+     }
+ 
+     fn invalidate_desc(desc: &DmaDesc) {
+-        dcache_invalidate_range(desc as *const DmaDesc as usize, core::mem::size_of::<DmaDesc>());
++        dcache_invalidate_range(
++            desc as *const DmaDesc as usize,
++            core::mem::size_of::<DmaDesc>(),
++        );
+     }
+ 
+-    fn setup_tx_ring(&mut self) {
++    fn setup_tx_ring(&mut self, translate: fn(usize) -> usize) -> EthResult<()> {
+         for i in 0..TX_RING_SIZE {
+-            let buf_pa = self.tx_bufs[i].0.as_ptr() as u32;
++            let buf_pa = bus_address(self.tx_bufs[i].0.as_ptr() as usize, BUF_SIZE, translate)?;
+             let d = &mut self.tx_descs[i];
+             d.des0 = 0;
+             d.des1 = if i == TX_RING_SIZE - 1 { TDES1_TER } else { 0 };
+@@ -176,11 +206,15 @@ impl CvitekEthNic {
+             d.des3 = 0;
+             Self::flush_desc(d);
+         }
++        Ok(())
+     }
+ 
+-    fn setup_rx_ring(&mut self) {
++    fn setup_rx_ring(&mut self, translate: fn(usize) -> usize) -> EthResult<()> {
+         for i in 0..RX_RING_SIZE {
+-            let data_pa = self.rx_bufs[i].0.as_ptr() as u32;
++            let address = self.rx_bufs[i].0.as_ptr() as usize;
++            let data_pa = bus_address(address, BUF_SIZE, translate)?;
++            dcache_clean_range(address, BUF_SIZE);
++            dcache_invalidate_range(address, BUF_SIZE);
+ 
+             let d = &mut self.rx_descs[i];
+             d.des2 = data_pa;
+@@ -196,6 +230,7 @@ impl CvitekEthNic {
+             d.des0 = RDES0_OWN;
+             Self::flush_desc(d);
+         }
++        Ok(())
+     }
+ 
+     /// 时钟门 + ETH/EPHY 软复位释放（CLKGEN + RSTC）。
+@@ -207,18 +242,16 @@ impl CvitekEthNic {
+     ///
+     /// # Safety
+     /// 仅应在 BSP 初始化路径中调用一次。
+-    unsafe fn enable_clocks_and_release_resets() {
+-        unsafe {
+-            let clk_en0 = (CLKGEN_BASE + REG_CLK_EN_0) as *mut u32;
+-            let v = core::ptr::read_volatile(clk_en0);
+-            core::ptr::write_volatile(clk_en0, v | CLKEN0_ETH_MASK);
+-        }
+-
+-        let rstc = unsafe { crate::rstc::Rstc::new(crate::rstc::RSTC_BASE) };
++    unsafe fn enable_clocks_and_release_resets(clock: usize, reset: usize) {
++        let clocks = unsafe {
++            &*(clock as *const tock_registers::registers::ReadWrite<u32, ClockEnable::Register>)
++        };
++        clocks.modify(ClockEnable::ETH_AXI::SET + ClockEnable::ETH_500M::SET);
++        let rstc = unsafe { crate::rstc::Rstc::new(reset) };
+         let regs = rstc.regs();
+ 
+-        let v0 = regs.soft_rstn_0.get();
+-        regs.soft_rstn_0.set(v0 | (1 << 12));
++        regs.soft_rstn_0
++            .modify(crate::rstc::SOFT_RSTN_0::REG_SOFT_RESET_X_ETH0::SET);
+ 
+         let v3 = regs.soft_rstn_3.get();
+         regs.soft_rstn_3.set(v3 | SOFT_RSTN3_EPHY_MASK);
+@@ -229,7 +262,21 @@ impl CvitekEthNic {
+     }
+ 
+     /// 完整 bring-up：时钟/复位 → DMA 软复位 → 描述符环 → MAC 配置 → PHY 协商 → 启动 TX/RX。
+-    pub fn init(base: usize) -> EthResult<Self> {
++    #[doc = "# Safety"]
++    #[doc = "The caller owns the controller and must identity-map clocks, resets and DMA memory. The GMAC mapping must span at least 0x2000 bytes."]
++    pub unsafe fn init(base: usize) -> EthResult<Self> {
++        unsafe { Self::init_mapped(base, CLKGEN_BASE, RSTC_BASE, core::convert::identity) }
++    }
++
++    #[doc = "# Safety"]
++    #[doc = "The caller owns the controller. Keep GMAC (0x2000), clock and reset (0x1000 each) mappings valid and translate heap addresses to stable DMA addresses until DMA stops."]
++    pub unsafe fn init_mapped(
++        base: usize,
++        clock: usize,
++        reset: usize,
++        translate: fn(usize) -> usize,
++    ) -> EthResult<Self> {
++        unsafe { Self::enable_clocks_and_release_resets(clock, reset) };
+         let mut tx_descs = Vec::with_capacity(TX_RING_SIZE);
+         let mut rx_descs = Vec::with_capacity(RX_RING_SIZE);
+         for _ in 0..TX_RING_SIZE {
+@@ -260,29 +307,29 @@ impl CvitekEthNic {
+             rx_cur: 0,
+             rx_count: 0,
+             tx_count: 0,
++            link: None,
+         };
+ 
+         let ver = nic.gmac().version.get();
+         log::info!("cvitek-eth: DWMAC version {:#x}", ver);
+ 
+         nic.mac_addr = nic.read_mac_from_hw();
+-        if nic.mac_addr == [0; 6] || nic.mac_addr == [0xFF; 6] {
+-            nic.mac_addr = [0x00, 0x50, 0x43, 0x02, 0x02, 0x02];
++        if nic.mac_addr == [0; 6] || nic.mac_addr[0] & 1 != 0 {
++            nic.mac_addr = [0x02, 0x41, 0x4b, 0x41, 0x00, 0x12];
+         }
+         log::info!(
+             "cvitek-eth: MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+-            nic.mac_addr[0], nic.mac_addr[1], nic.mac_addr[2],
+-            nic.mac_addr[3], nic.mac_addr[4], nic.mac_addr[5],
++            nic.mac_addr[0],
++            nic.mac_addr[1],
++            nic.mac_addr[2],
++            nic.mac_addr[3],
++            nic.mac_addr[4],
++            nic.mac_addr[5],
+         );
+ 
+-        unsafe {
+-            Self::enable_clocks_and_release_resets();
+-        }
+-
+-        nic.dma_reset();
+-
+-        nic.setup_tx_ring();
+-        nic.setup_rx_ring();
++        nic.dma_reset()?;
++        nic.setup_tx_ring(translate)?;
++        nic.setup_rx_ring(translate)?;
+ 
+         // DMA bus mode：PBL=8（突发 8 word）、DSL=12（描述符 stride 64 字节）、
+         // FB=1 + AAL=1（固定突发 + 地址对齐，避免 EPHY DMA 桥跨 4K 拆包）。
+@@ -293,8 +340,16 @@ impl CvitekEthNic {
+                 + DmaBusMode::AAL::SET,
+         );
+ 
+-        nic.dma().tx_base.set(nic.tx_descs.as_ptr() as u32);
+-        nic.dma().rx_base.set(nic.rx_descs.as_ptr() as u32);
++        nic.dma().tx_base.set(bus_address(
++            nic.tx_descs.as_ptr() as usize,
++            core::mem::size_of_val(nic.tx_descs.as_slice()),
++            translate,
++        )?);
++        nic.dma().rx_base.set(bus_address(
++            nic.rx_descs.as_ptr() as usize,
++            core::mem::size_of_val(nic.rx_descs.as_slice()),
++            translate,
++        )?);
+ 
+         // 关 GMAC 中断（PMT/MMC 等）+ 关 DMA 中断（轮询模式）。
+         nic.gmac().int_mask.set(0x60F);
+@@ -302,104 +357,17 @@ impl CvitekEthNic {
+ 
+         nic.set_mac_hw(&nic.mac_addr);
+ 
+-        // FrameFilter：促 promiscuous + receive-all + multicast hash 全开，
+-        // 让上层协议栈自行过滤；硬件层只做 CRC。
+-        nic.gmac()
+-            .frame_filter
+-            .write(FrameFilter::PR::SET + FrameFilter::RA::SET);
+-        nic.gmac().hash_high.set(0xFFFF_FFFF);
+-        nic.gmac().hash_low.set(0xFFFF_FFFF);
+-
+-        // PHY init：BMCR.RESET → 等清零 → BMCR=0x3300（自协商使能 + 100M FD）。
+-        mdio_write(nic.gmac(), PHY_ADDR, 0, 0x8000);
+-        for _ in 0..1_000_000u32 {
+-            core::hint::spin_loop();
+-        }
+-        for _ in 0..100u32 {
+-            if mdio_read(nic.gmac(), PHY_ADDR, 0) & 0x8000 == 0 {
+-                break;
+-            }
+-            for _ in 0..100_000u32 {
+-                core::hint::spin_loop();
+-            }
+-        }
+-        mdio_write(nic.gmac(), PHY_ADDR, 0, 0x3300);
+-
+-        // BMSR bit2 = link status；BMSR 是 latch-low，连读两次拿当前态。
+-        // 自协商完整等到 ~5s，避免 host 立即 ARP 时还在协商。
+-        let mut link_up = false;
+-        let mut bmcr = 0u16;
+-        // 0u16 仅作占位：for 循环里中途 break 或后续 if !link_up 路径都会重新赋值，
+-        // 但编译器流分析无法识别，所以这里的初值在某些路径下是被覆盖前不读 ——
+-        // 显式标注 unused_assignments 以避免 warning 噪声。
+-        #[allow(unused_assignments)]
+-        let mut bmsr = 0u16;
+-        let mut lpa = 0u16;
+-        for i in 0..2500u32 {
+-            let _ = mdio_read(nic.gmac(), PHY_ADDR, 1);
+-            bmsr = mdio_read(nic.gmac(), PHY_ADDR, 1);
+-            if bmsr & 4 != 0 {
+-                bmcr = mdio_read(nic.gmac(), PHY_ADDR, 0);
+-                lpa = mdio_read(nic.gmac(), PHY_ADDR, 5);
+-                log::info!(
+-                    "cvitek-eth: link UP after {} polls bmcr=0x{:04x} bmsr=0x{:04x} lpa=0x{:04x}",
+-                    i, bmcr, bmsr, lpa
+-                );
+-                link_up = true;
+-                break;
+-            }
+-            for _ in 0..200_000u32 {
+-                core::hint::spin_loop();
+-            }
++        nic.gmac().frame_filter.set(0);
++        nic.phy_read(1)?;
++        let status = nic.phy_read(1)?;
++        if status == 0 || status == u16::MAX {
++            return Err(EthError::InvalidPhy);
+         }
+-        if !link_up {
+-            bmcr = mdio_read(nic.gmac(), PHY_ADDR, 0);
+-            bmsr = mdio_read(nic.gmac(), PHY_ADDR, 1);
+-            lpa = mdio_read(nic.gmac(), PHY_ADDR, 5);
+-            log::warn!(
+-                "cvitek-eth: link still DOWN after autoneg timeout, continuing (bmcr=0x{:04x} bmsr=0x{:04x} lpa=0x{:04x})",
+-                bmcr, bmsr, lpa
+-            );
++        if status & 0x24 != 0x24 || nic.phy_read(0)? & 0x1000 == 0 {
++            mdio_write(nic.gmac(), PHY_ADDR, 0, 0x3300).ok_or(EthError::MdioTimeout)?;
+         }
+-
+-        // U-Boot 留下的 mac_control 速度/双工很可能不对（实测 10M HD），必须根据 PHY 协商结果显式重写：
+-        // ANAR (reg 4) 是本端能力，LPA (reg 5) 是对端能力，按优先级 100M FD > 100M HD > 10M FD > 10M HD 取最高。
+-        let anar = mdio_read(nic.gmac(), PHY_ADDR, 4);
+-        let common = anar & lpa;
+-        // 速度/双工选择：高位优先（100MFD > 100MHD > 10MFD > 10MHD）。
+-        // 默认按 PHY 配置 100M FD，避免 link 没起来时配错。
+-        let (speed_100m, full_duplex) = if common & (1 << 8) != 0 {
+-            (true, true)
+-        } else if common & (1 << 7) != 0 {
+-            (true, false)
+-        } else if common & (1 << 6) != 0 {
+-            (false, true)
+-        } else if common & (1 << 5) != 0 {
+-            (false, false)
+-        } else {
+-            // 链路 DOWN 或自协商未完成：按 PHY 我们写入的 100M FD 默认值
+-            (
+-                bmcr & (1 << 13) != 0 || true,
+-                bmcr & (1 << 8) != 0 || true,
+-            )
+-        };
+-        log::info!(
+-            "cvitek-eth: link mode = {} {} (anar=0x{:04x} lpa=0x{:04x})",
+-            if speed_100m { "100M" } else { "10M" },
+-            if full_duplex { "FD" } else { "HD" },
+-            anar, lpa
+-        );
+-
+-        // GMAC mac_control: PS=1(MII), FES=speed, DM=duplex, TE/RE=enable。
+-        // 直接 write 整字，丢弃 U-Boot 不可信的旧值。
+-        let mut mc = MacControl::PS::SET + MacControl::TE::SET + MacControl::RE::SET;
+-        if speed_100m {
+-            mc += MacControl::FES::SET;
+-        }
+-        if full_duplex {
+-            mc += MacControl::DM::SET;
+-        }
+-        nic.gmac().mac_control.write(mc);
++        nic.set_mode(true, true);
++        nic.refresh_link()?;
+ 
+         // 复位 MMC 计数器（写 1 自清）。
+         nic.gmac().mmc_cntrl.set(0x01);
+@@ -415,7 +383,8 @@ impl CvitekEthNic {
+         while nic.dma().operation.is_set(DmaOperation::FTF) {
+             t = t.wrapping_sub(1);
+             if t == 0 {
+-                break;
++                log::error!("cvitek-eth: TX FIFO flush timeout");
++                return Err(EthError::TxFlushTimeout);
+             }
+         }
+         nic.dma()
+@@ -427,18 +396,66 @@ impl CvitekEthNic {
+         let d = nic.dma();
+         log::debug!(
+             "cvitek-eth: DUMP mac_ctl=0x{:08x} frame_filter=0x{:08x} addr0_hi=0x{:08x} addr0_lo=0x{:08x}",
+-            g.mac_control.get(), g.frame_filter.get(), g.addr0_high.get(), g.addr0_low.get()
++            g.mac_control.get(),
++            g.frame_filter.get(),
++            g.addr0_high.get(),
++            g.addr0_low.get()
+         );
+         log::debug!(
+             "cvitek-eth: DUMP dma_bus=0x{:08x} dma_op=0x{:08x} dma_status=0x{:08x} tx_base=0x{:08x} rx_base=0x{:08x}",
+-            d.bus_mode.get(), d.operation.get(), d.status.get(), d.tx_base.get(), d.rx_base.get()
++            d.bus_mode.get(),
++            d.operation.get(),
++            d.status.get(),
++            d.tx_base.get(),
++            d.rx_base.get()
+         );
+ 
+         log::info!("cvitek-eth: initialized OK");
+         Ok(nic)
+     }
+ 
+-    /// 当前驱动持有的 MAC 地址（自协商前从硬件读出，全 0/0xff 时回退到固定值）。
++    fn phy_read(&self, register: u32) -> EthResult<u16> {
++        mdio_read(self.gmac(), PHY_ADDR, register).ok_or(EthError::MdioTimeout)
++    }
++
++    fn set_mode(&self, fast: bool, full: bool) {
++        let mut mode = MacControl::PS::SET + MacControl::TE::SET + MacControl::RE::SET;
++        if fast {
++            mode += MacControl::FES::SET;
++        }
++        if full {
++            mode += MacControl::DM::SET;
++        }
++        self.gmac().mac_control.write(mode);
++    }
++
++    pub fn refresh_link(&mut self) -> EthResult<Option<(bool, bool)>> {
++        self.phy_read(1)?;
++        let status = self.phy_read(1)?;
++        if status == u16::MAX || status == 0 {
++            return Err(EthError::InvalidPhy);
++        }
++        let mode = if status & 0x24 == 0x24 {
++            negotiated(self.phy_read(4)? & self.phy_read(5)?)
++        } else {
++            None
++        };
++        if mode != self.link {
++            self.link = mode;
++            if let Some((fast, full)) = mode {
++                self.set_mode(fast, full);
++                self.dma().rx_poll.set(1);
++                self.dma().tx_poll.set(1);
++            }
++            log::info!("cvitek-eth: link {mode:?} bmsr={status:#06x}");
++        }
++        Ok(mode)
++    }
++
++    pub fn dma_status(&self) -> u32 {
++        self.dma().status.get()
++    }
++
+     pub fn mac_address(&self) -> [u8; 6] {
+         self.mac_addr
+     }
+@@ -476,7 +493,7 @@ impl CvitekEthNic {
+     /// - `packet.len() > MAX_FRAME_LEN` 返回 [`EthError::BadParam`]。
+     /// - 没空闲描述符返回 [`EthError::Again`]。
+     pub fn transmit(&mut self, packet: &[u8]) -> EthResult<()> {
+-        if packet.len() > Self::MAX_FRAME_LEN {
++        if packet.is_empty() || packet.len() > Self::MAX_FRAME_LEN {
+             return Err(EthError::BadParam);
+         }
+ 
+@@ -510,22 +527,22 @@ impl CvitekEthNic {
+         }
+ 
+         unsafe {
+-            core::ptr::write_volatile(&mut d.des2, data_pa as u32);
+             core::ptr::write_volatile(&mut d.des1, tdes1);
+         }
+ 
+         fence(Ordering::Release);
+         unsafe { core::ptr::write_volatile(&mut d.des0, TDES0_OWN) };
+         Self::flush_desc(d);
+-        // 数据 buffer 再 clean 一次：上面 mut 写 desc 可能 evict 了同 cache line 的数据。
+-        dcache_clean_range(data_pa, len);
+ 
+         self.tx_count = self.tx_count.wrapping_add(1);
+         if log::log_enabled!(log::Level::Trace) {
+             let n = packet.len().min(20);
+             log::trace!(
+                 "cvitek-eth: TX#{} idx={} len={} hdr={:02x?}",
+-                self.tx_count, idx, len, &packet[..n]
++                self.tx_count,
++                idx,
++                len,
++                &packet[..n]
+             );
+         }
+ 
+@@ -553,17 +570,18 @@ impl CvitekEthNic {
+             return Err(EthError::Again);
+         }
+ 
+-        if des0 & RDES0_ES != 0 {
++        let frame_len = ((des0 & RDES0_FL_MASK) >> RDES0_FL_SHIFT) as usize;
++        if des0 & (RDES0_ES | RDES0_FRAME) != RDES0_FRAME
++            || !(18..=RDES1_RBS1_MASK as usize).contains(&frame_len)
++        {
+             // 错误帧：还回 DMA，跳过。
+             self.requeue_rx(idx);
+             self.rx_cur = (self.rx_cur + 1) % RX_RING_SIZE;
+             return Err(EthError::Again);
+         }
+ 
+-        let frame_len = ((des0 & RDES0_FL_MASK) >> RDES0_FL_SHIFT) as usize;
+         // RDES0.FL 含 4 字节 FCS（CRC），交付上层时去掉。
+-        let frame_len = if frame_len >= 4 { frame_len - 4 } else { frame_len }
+-            .min(BUF_SIZE);
++        let frame_len = frame_len - 4;
+ 
+         // DMA 写完的数据：在交给调用方读之前 invalidate 自己的 buffer。
+         let buf_va = self.rx_bufs[idx].0.as_ptr() as usize;
+@@ -576,7 +594,10 @@ impl CvitekEthNic {
+             let n = frame_len.min(20);
+             log::trace!(
+                 "cvitek-eth: RX#{} idx={} len={} hdr={:02x?}",
+-                self.rx_count, idx, frame_len, &raw[..n]
++                self.rx_count,
++                idx,
++                frame_len,
++                &raw[..n]
+             );
+         }
+ 
+@@ -589,10 +610,8 @@ impl CvitekEthNic {
+ 
+     /// 把 RX desc 重新交给 DMA，让它在下一轮继续接收。
+     fn requeue_rx(&mut self, slot: usize) {
+-        let pa = self.rx_bufs[slot].0.as_ptr() as u32;
+         let d = &mut self.rx_descs[slot];
+         unsafe {
+-            core::ptr::write_volatile(&mut d.des2, pa);
+             let mut rdes1 = (BUF_SIZE as u32).min(RDES1_RBS1_MASK);
+             if slot == RX_RING_SIZE - 1 {
+                 rdes1 |= RDES1_RER;
+@@ -605,7 +624,7 @@ impl CvitekEthNic {
+         Self::flush_desc(d);
+         self.dma()
+             .status
+-            .write(DmaStatus::RI::SET + DmaStatus::NIS::SET);
++            .write(DmaStatus::RI::SET + DmaStatus::RU::SET + DmaStatus::NIS::SET);
+         self.dma().rx_poll.set(1);
+     }
+ }
+@@ -647,3 +666,36 @@ impl<'a> Drop for RxToken<'a> {
+         self.nic.requeue_rx(slot);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn negotiation_prioritizes_speed_then_duplex() {
++        assert_eq!(negotiated(0x1e0), Some((true, true)));
++        assert_eq!(negotiated(0xe0), Some((true, false)));
++        assert_eq!(negotiated(0x60), Some((false, true)));
++        assert_eq!(negotiated(0x20), Some((false, false)));
++        assert_eq!(negotiated(0x401), None);
++    }
++
++    #[test]
++    fn dma_rejects_crossing_a_mapping_or_address_limit() {
++        assert_eq!(
++            bus_address(0x1000, 2048, |addr| addr + 0x80000000),
++            Ok(0x80001000)
++        );
++        assert!(
++            bus_address(0x2000, 2048, |addr| if addr > 0x2000 {
++                addr + 4096
++            } else {
++                addr
++            })
++            .is_err()
++        );
++        assert!(bus_address(0xffff_ffc0, 128, core::convert::identity).is_err());
++        assert!(bus_address(0x2001, 64, core::convert::identity).is_err());
++        assert_eq!(core::mem::size_of::<DmaDesc>(), 64);
++    }
++}
+diff --git a/src/ethernet/regs.rs b/src/ethernet/regs.rs
+index e89e547..f1f0f7d 100644
+--- a/src/ethernet/regs.rs
++++ b/src/ethernet/regs.rs
+@@ -15,6 +15,10 @@ use tock_registers::{register_bitfields, register_structs};
+ use tock_registers::registers::ReadWrite;
+ 
+ register_bitfields![u32,
++    pub ClockEnable [
++        ETH_AXI OFFSET(25) NUMBITS(1) [],
++        ETH_500M OFFSET(26) NUMBITS(1) [],
++    ],
+     /// GMAC_CONTROL @ 0x0000：MAC 总开关。
+     pub MacControl [
+         /// Receiver Enable.
+@@ -83,6 +87,7 @@ register_bitfields![u32,
+         TI  OFFSET(0)  NUMBITS(1) [],
+         /// Receive Interrupt。
+         RI  OFFSET(6)  NUMBITS(1) [],
++        RU  OFFSET(7)  NUMBITS(1) [],
+         /// Normal Interrupt Summary。
+         NIS OFFSET(16) NUMBITS(1) [],
+     ],

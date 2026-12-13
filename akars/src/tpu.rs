@@ -5,6 +5,17 @@ use std::fmt;
 use std::path::Path;
 
 #[cfg(any(test, target_arch = "riscv64"))]
+fn check_forward_wait(status: i32) -> Result<(), TpuError> {
+    // The bundled CVI runtime returns Program::forward's bool here, not CVI_RC_SUCCESS.
+    match status {
+        1 => Ok(()),
+        _ => Err(TpuError::new(format!(
+            "CVI_NN_ForwardWait failed: {status} (expected 1)"
+        ))),
+    }
+}
+
+#[cfg(any(test, target_arch = "riscv64"))]
 fn infer_classes(shapes: &[[i32; 4]]) -> Option<i32> {
     if shapes.len() == 1 {
         let [_, channels, _, _] = shapes[0];
@@ -471,6 +482,9 @@ mod imp {
             if rc != CVI_RC_SUCCESS {
                 return Err(TpuError::new(format!("CVI_NN_ForwardAsync failed: {rc}")));
             }
+            if task.is_null() {
+                return Err(TpuError::new("CVI_NN_ForwardAsync returned a null task"));
+            }
             Ok(AsyncForward {
                 model: self.model,
                 task,
@@ -499,12 +513,14 @@ mod imp {
             mut timing: Option<&mut InferTiming>,
             out: &mut Vec<Detection>,
         ) -> Result<(), TpuError> {
+            out.clear();
+            if job.model != self.model {
+                return Err(TpuError::new("async task belongs to another model"));
+            }
             let task = std::mem::replace(&mut job.task, ptr::null_mut());
             let rc = unsafe { CVI_NN_ForwardWait(self.model, task) };
             let forward_us = job.started.elapsed().as_micros() as i64;
-            if rc != CVI_RC_SUCCESS {
-                return Err(TpuError::new(format!("CVI_NN_ForwardWait failed: {rc}")));
-            }
+            super::check_forward_wait(rc)?;
             let post_start = Instant::now();
             self.get_detections_into(config, out)?;
             nms(out, config.iou_threshold);
@@ -1047,6 +1063,14 @@ pub fn open_model(path: impl AsRef<Path>) -> Result<YoloModel, TpuError> {
 
 #[cfg(test)]
 mod class_tests {
+    #[test]
+    fn bundled_async_wait_uses_boolean_success_not_submit_status() {
+        assert!(super::check_forward_wait(1).is_ok());
+        for status in [0, -1, 2, i32::MIN] {
+            assert!(super::check_forward_wait(status).is_err());
+        }
+    }
+
     #[test]
     fn shapes_override_cli_and_reject_ambiguous_heads() {
         for (shapes, expected) in [
