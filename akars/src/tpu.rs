@@ -247,6 +247,14 @@ mod imp {
 
     impl YoloModel {
         pub fn open(path: &Path) -> Result<Self, TpuError> {
+            // The vendor SDK aborts in device_init when the node is missing.
+            // Return an ordinary error so selfcheck can finish its other probes.
+            if !Path::new("/dev/cvi-tpu0")
+                .try_exists()
+                .map_err(|err| TpuError::new(format!("cannot inspect /dev/cvi-tpu0: {err}")))?
+            {
+                return Err(TpuError::new("TPU device /dev/cvi-tpu0 is missing"));
+            }
             let c_path = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| TpuError::new("model path contains NUL byte"))?;
             let mut model: CviModelHandle = ptr::null_mut();

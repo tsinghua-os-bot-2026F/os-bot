@@ -1,3 +1,5 @@
+mod startup;
+
 use akars::arm::Arm;
 use akars::camera::UsbCamera;
 use akars::config::{self, DEFAULT_CONFIG_PATH};
@@ -690,28 +692,10 @@ fn print_motortest_usage() {
 
 fn run_hunt(cli: Cli) {
     config::init(config::load(&cli.config));
-    let camera = match UsbCamera::open(&cli.camera) {
-        Ok(camera) => {
-            let info = camera.info();
-            eprintln!(
-                "[camera] opened {}: {}x{} format={} connected={}",
-                cli.camera, info.width, info.height, info.format, info.connected
-            );
-            camera
-        }
-        Err(err) => {
-            eprintln!("[camera] failed to open {}: {err}", cli.camera);
-            std::process::exit(1);
-        }
-    };
-
-    let model = match open_model(&cli.model) {
-        Ok(model) => model,
-        Err(err) => {
-            eprintln!("[tpu] failed to open model {}: {err}", cli.model.display());
-            std::process::exit(1);
-        }
-    };
+    let (camera, model) = startup::open_vision(&cli.camera, &cli.model).unwrap_or_else(|err| {
+        eprintln!("{err}");
+        std::process::exit(1);
+    });
     eprintln!("[dbg] model opened, opening motor {} ...", cli.motor);
 
     let motor_file = config::get().motor;

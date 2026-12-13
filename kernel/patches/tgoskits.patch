@@ -97,6 +97,15 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
  }
  
  fn ep0_dma_virt_to_phys(p: *const u8) -> u32 {
+@@ -168,7 +179,7 @@ impl UsbCameraState {
+         }
+         pinmux_usb_vbus_det_gpio_output_prep();
+         enable_usb_vbus_gpio();
+-        ax_task::sleep(Duration::from_micros(2_000_000));
++        // UvcSession::open waits for root-port connection after DWC2 host init.
+ 
+         usb::set_dwc2_base_virt(iomap_usize(DWC2_BASE, REG_MMIO_SIZE));
+         usb::set_cv182x_phy_base_virt(iomap_usize(CV182X_USB2_PHY_BASE, REG_MMIO_SIZE));
 @@ -300,10 +311,22 @@
          Ok(self.jpu.as_mut().unwrap())
      }
