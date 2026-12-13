@@ -1,0 +1,144 @@
+[r3-workspace.log]
+Verified 21 modified files in tgoskits-88d98bd140358a947dc5baab2d6feb69e27b8e72
+Verified 7 modified files in vendor/sg200x-bsp
+Verified 1 modified files in vendor/starry-fatfs
+
+[orig-ext4.log]
+test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[r3-reference.log]
+test blockdev::journal::tests::export_v3_for_e2fsck ... ignored, requires a temporary image created by check-storage.sh
+test blockdev::journal::tests::auto_commit_invalidates_stale_block_cache ... ok
+test blockdev::journal::tests::damaged_csum_v3_transaction_never_updates_home_blocks ... FAILED
+test blockdev::journal::tests::journal_round_trip_after_commit_before_checkpoint ... FAILED
+test blockdev::journal::tests::full_queue_follows_fragmented_journal_inode ... FAILED
+test blockdev::journal::tests::unsupported_journal_never_receives_legacy_tags ... FAILED
+test blockdev::journal::tests::two_inode_updates_in_one_table_block_survive_checkpoint ... FAILED
+test blockdev::journal::tests::mixed_reads_merge_pending_blocks_in_disk_order ... FAILED
+test result: FAILED. 1 passed; 6 failed; 1 ignored; 0 measured; 75 filtered out; finished in 0.00s
+
+[r3-storage.log]
+test bad_ranges_do_not_change_page_attributes ... ok
+test ordinary_and_dma32_pages_restore_the_entire_mapping_before_free ... ok
+test restore_failure_keeps_pages_out_of_the_allocator ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test blockdev::journal::tests::auto_commit_invalidates_stale_block_cache ... ok
+test blockdev::journal::tests::export_v3_for_e2fsck ... ignored, requires a temporary image created by check-storage.sh
+test blockdev::journal::tests::mixed_reads_merge_pending_blocks_in_disk_order ... ok
+test blockdev::journal::tests::two_inode_updates_in_one_table_block_survive_checkpoint ... ok
+test blockdev::journal::tests::journal_round_trip_after_commit_before_checkpoint ... ok
+test blockdev::journal::tests::full_queue_follows_fragmented_journal_inode ... ok
+test blockdev::journal::tests::damaged_csum_v3_transaction_never_updates_home_blocks ... ok
+test blockdev::journal::tests::unsupported_journal_never_receives_legacy_tags ... ok
+test result: ok. 82 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test blockdev::journal::tests::export_v3_for_e2fsck ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.00s
+e2fsck 1.47.2 (1-Jan-2025)
+empty.ext4: recovering journal
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+empty.ext4: 13/8192 files (7.7% non-contiguous), 1583/8192 blocks
+e2fsck replayed the two rsext4 blocks, including the escaped payload.
+
+[r3-build.log]
+    Finished `release` profile [optimized] target(s) in 15.41s
+46a1e10c144d2daef8ec9fa6b774f1725a6468600a0f2e49cb81505f097b0e88  starryos-sd-export-jpu-v3-r3.uimg
+    Finished `release` profile [optimized] target(s) in 13.81s
+fb965b115bb700bbd4fa27d600acb03b1b18565915b2ccf64347a7b35bfb772a  starryos-jpu-v3-r3.uimg
+
+[r3-fit.log]
+[out/starryos-sd-export-jpu-v3-r3.uimg]
+  Data Size:    13361056 Bytes = 13047.91 KiB = 12.74 MiB
+  Architecture: RISC-V
+  Load Address: 0x80200000
+  Entry Point:  0x80200000
+  Hash algo:    sha256
+  Hash value:   08bf98feeae38d3f2c856c73b6a8a96c0fdff8ac315fe69f551fb634b7c02a36
+FIT SHA-256 verified
+  0x02b5000b found 1 time(s)
+  0x02a5000b found 1 time(s)
+  0x0190000b found 1 time(s)
+[out/starryos-jpu-v3-r3.uimg]
+  Data Size:    13266848 Bytes = 12955.91 KiB = 12.65 MiB
+  Architecture: RISC-V
+  Load Address: 0x80200000
+  Entry Point:  0x80200000
+  Hash algo:    sha256
+  Hash value:   01062f719c0f9196030f7e1dec7c94873c18005d0d9a0dbcec7552869f44e85d
+FIT SHA-256 verified
+  0x02b5000b found 1 time(s)
+  0x02a5000b found 1 time(s)
+  0x0190000b found 1 time(s)
+Test BOOT kernel comparison PASS
+AKA-00-SG2002 camera jpu-v3-r3
+
+[r3-pack.log]
+aad0e070d29c9b7a42bad3d8fa5659237cb4b685a997ef8bb44ab436db17b33e  chenlongos-camera-autotest-v3-r3.img
+
+[r3-host.log]
+Ran 15 tests in 0.101s
+OK
+virtual clock: legacy=2000000 us, v3=16000 us
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+cvi-camera jpu-v3-r3: jpeg=2 aligned_256=1 retries=1 recovered=1 jpeg_bytes=8219 same_fid=3 uvc_err=2
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[r3-mmio.log]
+test jpu::decoder::mmio_tests::busy_prefetch_blocks_start_and_quarantines_dma_until_reset ... ok
+test jpu::decoder::mmio_tests::read_ahead_programs_the_bbc_and_reuses_the_frame ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[r3-lint.log]
+warning: `sg200x-bsp` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p sg200x-bsp -- --no-deps` to apply 2 suggestions)
+    Finished `release` profile [optimized] target(s) in 7.15s
+warning: `ax-driver` (lib) generated 2 warnings (run `cargo clippy --fix --lib -p ax-driver -- --no-deps` to apply 2 suggestions)
+warning: `ax-fs-ng` (lib) generated 1 warning (run `cargo clippy --fix --lib -p ax-fs-ng -- --no-deps` to apply 1 suggestion)
+warning: `starry-kernel` (lib) generated 1 warning
+    Finished `release` profile [optimized] target(s) in 16.38s
+
+[r3-qemu.log]
+camera=/dev/cvi-usb-camera0 size=4x4 expected_i422=32 warmup=256 attempts=1024
+success=409/1024 warmup_errors=153/256
+variant=jpu-v3-r3
+result=COMPLETE_WITH_ERRORS
+bench_exit=0
+csv_rows=1024
+csv_check_exit=0
+boot_log_exit=0
+kernel_log_exit=0
+export_exit=0
+variant=jpu-v3-r3
+variant=jpu-v3-r3
+boot.fat: 15 files, 27006/120958 clusters
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+autotest-qemu.fat: 23 files, 27030/120958 clusters
+Verified FAT output survives shutdown and two boots keep separate run directories.
+
+[r3-factory.log]
+image out/chenlongos-jpu-v3-r3-akars.img  171966464 bytes  sha256 87d718b3725394bd78af551e9e16d8b013c0264f6385e37655020bb8df529826
+  ok   both FAT copies are identical
+  ok   starryos.uimg is starryos-jpu-v3-r3.uimg (13268416 bytes)
+  ok   starryos.uimg is a FIT image
+  ok   FIT totalsize matches file size
+  ok   FIT loads StarryOS kernel at 0x80200000
+  ok   /root/akars: original bytes unchanged
+  ok   /root/akars.toml: original bytes unchanged
+  ok   /root/yolov8n_tennis_v4.cvimodel: original bytes unchanged
+  ok   /root/AKA-00/aka-capp: original bytes unchanged
+  ok   /etc/init.d/starry-akars: original bytes unchanged
+  ok   /usr/bin/starry-run-case-tests: original bytes unchanged
+rootfs partition sha256 85bc9f79b07c92f4f1e801140a788635c4c0dc7e0d5947f8b2f4aa7680720d66
+  ok   rootfs partition is byte-identical to the official release
+RESULT: PASS

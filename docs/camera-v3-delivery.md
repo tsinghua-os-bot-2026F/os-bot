@@ -2,7 +2,7 @@
 
 2026-12-12 · AKA-00 / SG2002 · StarryOS
 
-**拿到整包后请先解压到单独目录。** 本地已有本轮提交的开发者直接阅读 `HANDOFF.md`。板端测试人员只需 v3 整卡镜像和备用 TF 卡。维护者可选择 Git 补丁或 Git bundle 中的一种，将变更导入已有的 `os-bot` 仓库。
+**本文记录初版 v3 离线交付包。** 收到整包后请解压到单独目录。当前仓库请从[内核指南](../kernel/README.md)和[实车记录](../kernel/camera-board-test/README.md)开始。板端测试人员只需对应版本的整卡镜像和备用 TF 卡。维护者可选择 Git 补丁或 Git bundle 中的一种，将变更导入已有的 `os-bot` 仓库。
 
 ## 交付清单
 
@@ -10,7 +10,6 @@
 |---|---|
 | `os-bot-camera-v3.patch` | 邮件格式的 Git 补丁序列，含内核源码变更、实车记录、测试工具和交接文档，用 `git am` 导入 |
 | `os-bot-camera-v3.bundle` | 同一批提交的离线增量包，保留原提交 ID，依赖下方列出的基点 |
-| `HANDOFF.md` | 新对话、开发者与测试人员的交接入口，含已知结论、上车步骤和后续验收标准 |
 | `kernel/README.md` | 上游版本、补丁、编译依赖、镜像生成、主机和 QEMU 测试入口 |
 | `kernel/camera-board-test/README.md` | 实车数据口径、异常分析与下一次测试方案 |
 | `kernel/camera-board-test/results/` | v1、三轮 v2 的 28 个原始文件，以及汇总、失败、JPU 超时三张 CSV |
@@ -68,6 +67,6 @@ Get-FileHash -Algorithm SHA256 .\kernel\camera-board-test\chenlongos-camera-auto
 
 本轮 v3 整卡镜像 SHA-256 为 `ec093fa73351175d4477c739b42e2ebba39da65fc805a8710cbf75e866a82295`。
 
-使用备用 TF 卡整卡写入 `.img`，写入会覆盖目标卡。断电插卡后开机，自动测试完成后再断电取卡。无法判断关机状态时，通电满 5 分钟再取卡。Windows 打开 BOOT 中最新的 `RUNxxxx`，检查 `variant=jpu-v3` 和 `csv_rows=1024`。按 `HANDOFF.md` 导入结果、复测对照组并记录异常。
+使用备用 TF 卡整卡写入 `.img`，写入会覆盖目标卡。断电插卡后开机，自动测试完成后再断电取卡。无法判断关机状态时，通电满 5 分钟再取卡。Windows 打开 BOOT 中最新的 `RUNxxxx`，检查 `variant=jpu-v3` 和 `csv_rows=1024`。按[板端测试说明](../kernel/camera-board-test/README.md)导入结果并记录异常。
 
 v3 尚未获得实车成绩。测试卡开机后自动执行取帧，比赛运行请换回比赛卡。手工替换 `.uimg` 不会同时安装测试脚本和版本标记。此次交付仅在本地完成，未发布到远端。

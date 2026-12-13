@@ -22,4 +22,4 @@ env "BINDGEN_EXTRA_CLANG_ARGS_riscv64gc-unknown-linux-musl=$bindgen_args" \
     cargo clippy --offline --no-deps --config tmp/axbuild/std/config-riscv64gc-unknown-linux-musl-dynamic.toml \
     -p starryos -p starry-kernel --lib --bin starryos --target scripts/targets/std/pie/riscv64gc-unknown-linux-musl.json \
     -Z unstable-options -Z json-target-spec --release \
-    --features ax-driver/cvsd,ax-driver/serial,ax-std/smp,ax-std/std-compat,axplat-dyn/thead-mae,starryos/smp,starry-kernel/sg2002-camera-jpu-v3-r2,starry-kernel/sg2002-camera-sd-export
+    --features ax-driver/cvsd,ax-driver/serial,ax-std/smp,ax-std/std-compat,axplat-dyn/thead-mae,starryos/smp,starry-kernel/sg2002-camera-jpu-v3-r3,starry-kernel/sg2002-camera-sd-export

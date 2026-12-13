@@ -16,7 +16,7 @@ for mount in /boot /partition; do
         marker=$(tr -d '\r' < "$mount/AUTOTEST.TAG")
         variant=${marker#AKA-00-SG2002 camera }
         case "$variant" in
-            profile-baseline|dma-reuse|uvc-eoi|jpu-v3|jpu-v3-r2)
+            profile-baseline|dma-reuse|uvc-eoi|jpu-v3|jpu-v3-r2|jpu-v3-r3)
                 boot=$mount
                 break
                 ;;

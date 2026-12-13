@@ -24,6 +24,9 @@ SOURCES = {
             "camera/profile.rs": f"{CAMERA}/profile.rs",
             "camera/recovery.rs": f"{CAMERA}/recovery.rs",
             "kernel_log.rs": "os/arceos/modules/axlog/src/kernel_log.rs",
+            "storage/dma_pages.rs": "os/arceos/modules/axmm/src/dma_pages.rs",
+            "storage/journal_format.rs": "components/rsext4/src/jbd2/journal_format.rs",
+            "storage/journal_tests.rs": "components/rsext4/src/blockdev/journal_tests.rs",
         },
     ),
     "sg200x-bsp": (

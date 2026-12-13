@@ -6,6 +6,7 @@
 /*.tar.gz
 /aka-00-sg2002/
 /sg2002-camera-builds/
+/chenlongos-diag-*-kernel.uimg
 /sg2002-camera-profile.patch
 /camera-board-test/capture-bench
 /camera-board-test/*.partial

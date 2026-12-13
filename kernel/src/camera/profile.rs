@@ -125,14 +125,25 @@ impl FrameProfile {
         #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
         {
             let (same_fid, uvc_err) = sg200x_bsp::usb::class::uvc::take_uvc_counts();
+            let revision = if cfg!(feature = "sg2002-camera-jpu-v3-r3") {
+                "r3"
+            } else {
+                "r2"
+            };
             info!(
-                "cvi-camera jpu-v3-r2: jpeg={} aligned_256={} retries={} recovered={} \
+                "cvi-camera jpu-v3-{revision}: jpeg={} aligned_256={} retries={} recovered={} \
                  jpeg_bytes={} same_fid={same_fid} uvc_err={uvc_err}",
-                self.jpeg_counts[0], self.jpeg_counts[1], self.retries, self.recovered,
+                self.jpeg_counts[0],
+                self.jpeg_counts[1],
+                self.retries,
+                self.recovered,
                 self.jpeg_bytes,
             );
         }
-        #[cfg(all(feature = "sg2002-camera-jpu-v3", not(feature = "sg2002-camera-jpu-v3-r2")))]
+        #[cfg(all(
+            feature = "sg2002-camera-jpu-v3",
+            not(feature = "sg2002-camera-jpu-v3-r2")
+        ))]
         info!(
             "cvi-camera jpu-v3: jpeg={} aligned_256={} retries={} recovered={}",
             self.jpeg_counts[0], self.jpeg_counts[1], self.retries, self.recovered,

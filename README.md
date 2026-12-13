@@ -2,8 +2,6 @@
 
 2026「AI原点杯」全国高校机器人网球抓取大赛（SG2002 + StarryOS / ChenLongOS + Rust `akars`）代码、内核补丁与全轮次优化文档仓库。
 
-**接手相机内核工作请先读 [HANDOFF.md](HANDOFF.md)**。其中列出了实车验证进度、当前交付文件和下一次插卡后的操作。维护者可按 [本地交付说明](docs/camera-v3-delivery.md) 导入 Git 变更。
-
 ## 仓库目录结构
 
 - `akars/` — SG2002 RISC-V 网球抓取主控 Rust 程序（工作流 A 运动/抓取控制、工作流 B 视觉/混合追桶、工作流 C 相机控制与零拷贝消费、TPU 异步推理、6 头原生 INT8 DFL 解码、selfcheck 自检）

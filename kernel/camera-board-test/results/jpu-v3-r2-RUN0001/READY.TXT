@@ -1,0 +1,8 @@
+variant=jpu-v3-r2
+result=COMPLETE
+bench_exit=0
+csv_rows=1024
+csv_check_exit=0
+boot_log_exit=0
+kernel_log_exit=0
+export_exit=0

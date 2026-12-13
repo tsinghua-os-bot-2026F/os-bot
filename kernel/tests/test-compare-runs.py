@@ -110,6 +110,17 @@ class CompareTests(unittest.TestCase):
         self.assertIn("mean_jpeg_bytes=5000.0 same_fid_starts=12 uvc_error_packets=8", report)
         self.assertEqual(report.count("jpu_timeouts=1 retries=1 recovered=1"), 2)
 
+        for name in ("START.TXT", "READY.TXT"):
+            self.replace(name, "jpu-v3-r2", "jpu-v3-r3")
+        with self.assertRaisesRegex(ValueError, "kernel vs BOOT variant"):
+            compare.archive(self.src)
+        self.replace_both("jpu-v3-r2:", "jpu-v3-r3:")
+        fixed = compare.archive(self.src)
+        self.assertEqual(fixed.name, "jpu-v3-r3-RUN0001")
+        report = compare.pooled_report([new.name, fixed.name])
+        self.assertIn("[jpu-v3-r3] ", report)
+        self.assertEqual(report.count("same_fid_starts=12 uvc_error_packets=8"), 2)
+
     def test_v3_rejects_duplicate_timeout_for_one_decode_pass(self):
         self.make_v3()
 

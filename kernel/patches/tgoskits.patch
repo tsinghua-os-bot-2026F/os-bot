@@ -39,7 +39,15 @@ diff --git a/Cargo.toml b/Cargo.toml
 diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
 --- a/os/StarryOS/kernel/Cargo.toml
 +++ b/os/StarryOS/kernel/Cargo.toml
-@@ -40,6 +40,13 @@
+@@ -30,6 +30,7 @@
+ vsock = ["ax-runtime/vsock"]
+ dynamic_debug = ["ipi"]
+ sg2002 = [
++    "ax-mm/sg2002-dma",
+     "ax-runtime/irq",
+     "ax-driver/usb",
+     "dep:ax-dma",
+@@ -40,6 +41,14 @@
      "dep:sg200x-bsp",
      "dep:tock-registers",
  ]
@@ -50,6 +58,7 @@ diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
 +sg2002-camera-uvc-eoi = ["sg2002-camera-profile", "sg200x-bsp/uvc-eoi-on-boundary"]
 +sg2002-camera-jpu-v3 = ["sg2002-camera-profile", "sg200x-bsp/jpu-bounded-wait"]
 +sg2002-camera-jpu-v3-r2 = ["sg2002-camera-jpu-v3", "sg200x-bsp/jpu-stream-guard", "sg200x-bsp/uvc-soi-resync"]
++sg2002-camera-jpu-v3-r3 = ["sg2002-camera-jpu-v3-r2"]
  stack-guard-page = ["ax-runtime/stack-guard-page"]
  stack-protector = ["ax-runtime/stack-protector"]
  axtest = []
@@ -392,3 +401,626 @@ diff --git a/os/arceos/modules/axlog/src/lib.rs b/os/arceos/modules/axlog/src/li
 +    kernel_log::append(buf.as_str().as_bytes());
      write_fmt_locked(format_args!("{}", buf.as_str())).unwrap();
  }
+diff --git a/os/arceos/modules/axmm/Cargo.toml b/os/arceos/modules/axmm/Cargo.toml
+--- a/os/arceos/modules/axmm/Cargo.toml
++++ b/os/arceos/modules/axmm/Cargo.toml
+@@ -8,6 +8,7 @@
+ license.workspace = true
+ 
+ [features]
++sg2002-dma = ["ax-hal/xuantie-c9xx"]
+ copy = ["ax-page-table-multiarch/copy-from"]
+ 
+ [dependencies]
+diff --git a/os/arceos/modules/axmm/src/lib.rs b/os/arceos/modules/axmm/src/lib.rs
+--- a/os/arceos/modules/axmm/src/lib.rs
++++ b/os/arceos/modules/axmm/src/lib.rs
+@@ -8,6 +8,9 @@
+ 
+ mod aspace;
+ mod backend;
++mod dma_pages;
++
++pub use dma_pages::remap_dma_pages;
+ 
+ use ax_errno::{AxError, AxResult};
+ use ax_hal::{
+diff --git a/os/arceos/modules/axdma/src/dma.rs b/os/arceos/modules/axdma/src/dma.rs
+--- a/os/arceos/modules/axdma/src/dma.rs
++++ b/os/arceos/modules/axdma/src/dma.rs
+@@ -2,7 +2,7 @@
+ 
+ use ax_alloc::{AllocError, AllocResult, UsageKind, global_allocator};
+ use ax_allocator::{BaseAllocator, ByteAllocator, SlabByteAllocator};
+-use ax_hal::{mem::virt_to_phys, paging::MappingFlags};
++use ax_hal::mem::virt_to_phys;
+ use ax_kspin::SpinNoIrq;
+ use ax_memory_addr::{PAGE_SIZE_4K, VirtAddr, va};
+ use log::{debug, error};
+@@ -59,11 +59,7 @@
+                 let vaddr_raw =
+                     global_allocator().alloc_pages(num_pages, PAGE_SIZE_4K, UsageKind::Dma)?;
+                 let vaddr = va!(vaddr_raw);
+-                self.update_flags(
+-                    vaddr,
+-                    num_pages,
+-                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED,
+-                )?;
++                Self::set_cacheability(vaddr, num_pages, true)?;
+                 self.add_coherent_memory(vaddr_raw, expand_size)
+                     .inspect_err(|e| error!("add memory fail: {e:?}"))?;
+                 debug!("expand memory @{vaddr:#X}, size: {expand_size:#X} bytes");
+@@ -106,44 +102,37 @@
+             global_allocator().alloc_pages(num_pages, align, UsageKind::Dma)?
+         };
+         let vaddr = va!(vaddr_raw);
+-        self.update_flags(
+-            vaddr,
+-            num_pages,
+-            MappingFlags::READ | MappingFlags::WRITE | MappingFlags::UNCACHED,
+-        )?;
++        Self::set_cacheability(vaddr, num_pages, true)?;
+         Ok(DMAInfo {
+             cpu_addr: unsafe { NonNull::new_unchecked(vaddr_raw as *mut u8) },
+             bus_addr: virt_to_bus(vaddr),
+         })
+     }
+ 
+-    fn update_flags(
+-        &mut self,
+-        vaddr: VirtAddr,
+-        num_pages: usize,
+-        flags: MappingFlags,
+-    ) -> AllocResult<()> {
+-        let expand_size = num_pages * PAGE_SIZE_4K;
+-        ax_mm::kernel_aspace()
+-            .lock()
+-            .protect(vaddr, expand_size, flags)
+-            .map_err(|e| {
+-                error!("change table flag fail: {e:?}");
+-                AllocError::NoMemory
+-            })
++    fn set_cacheability(addr: VirtAddr, num_pages: usize, uncached: bool) -> AllocResult<()> {
++        let size = num_pages
++            .checked_mul(PAGE_SIZE_4K)
++            .ok_or(AllocError::NoMemory)?;
++        ax_mm::remap_dma_pages(addr, size, uncached).map_err(|e| {
++            error!("DMA remap failed at {addr:#x} ({num_pages} pages, uncached={uncached}): {e:?}");
++            AllocError::NoMemory
++        })
++    }
++
++    // Until the mapping is cached again, these pages must not be observable
++    // through the global allocator. Keep them reserved on remap failure.
++    fn release_pages(dma: DMAInfo, layout: Layout) {
++        let addr = dma.cpu_addr.as_ptr() as usize;
++        let num_pages = layout_pages(&layout);
++        if Self::set_cacheability(va!(addr), num_pages, false).is_ok() {
++            global_allocator().dealloc_pages(addr, num_pages, UsageKind::Dma);
++        }
+     }
+ 
+     /// Gives back the allocated region to the byte allocator.
+     pub unsafe fn dealloc_coherent(&mut self, dma: DMAInfo, layout: Layout) {
+         if layout.size() >= PAGE_SIZE_4K || layout.align() > PAGE_SIZE_4K {
+-            let num_pages = layout_pages(&layout);
+-            let virt_raw = dma.cpu_addr.as_ptr() as usize;
+-            global_allocator().dealloc_pages(virt_raw, num_pages, UsageKind::Dma);
+-            let _ = self.update_flags(
+-                va!(virt_raw),
+-                num_pages,
+-                MappingFlags::READ | MappingFlags::WRITE,
+-            );
++            Self::release_pages(dma, layout);
+         } else {
+             self.alloc.dealloc(dma.cpu_addr, layout);
+         }
+@@ -152,14 +141,7 @@
+     /// Releases pages previously allocated via [`alloc_coherent_pages`], bypassing
+     /// the slab routing. Always uses the page-allocator path regardless of layout size.
+     pub(crate) unsafe fn dealloc_coherent_pages(&mut self, dma: DMAInfo, layout: Layout) {
+-        let num_pages = layout_pages(&layout);
+-        let virt_raw = dma.cpu_addr.as_ptr() as usize;
+-        global_allocator().dealloc_pages(virt_raw, num_pages, UsageKind::Dma);
+-        let _ = self.update_flags(
+-            va!(virt_raw),
+-            num_pages,
+-            MappingFlags::READ | MappingFlags::WRITE,
+-        );
++        Self::release_pages(dma, layout);
+     }
+ }
+ 
+diff --git a/os/arceos/modules/axruntime/src/klib.rs b/os/arceos/modules/axruntime/src/klib.rs
+--- a/os/arceos/modules/axruntime/src/klib.rs
++++ b/os/arceos/modules/axruntime/src/klib.rs
+@@ -61,9 +61,6 @@
+     }
+ }
+ 
+-#[cfg(all(feature = "paging", not(target_arch = "aarch64")))]
+-fn clean_invalidate_dcache_to_poc(_addr: VirtAddr, _size: usize) {}
+-
+ #[cfg(all(feature = "paging", target_arch = "aarch64"))]
+ #[inline]
+ fn dsb_sy() {
+@@ -114,15 +111,10 @@
+                     return Ok(());
+                 };
+ 
++                #[cfg(target_arch = "aarch64")]
+                 clean_invalidate_dcache_to_poc(start, size);
+                 dsb_sy();
+-                ax_mm::kernel_aspace().lock().protect(
+-                    start,
+-                    size,
+-                    ax_hal::paging::MappingFlags::READ
+-                        | ax_hal::paging::MappingFlags::WRITE
+-                        | ax_hal::paging::MappingFlags::UNCACHED,
+-                )?;
++                ax_mm::remap_dma_pages(start, size, true)?;
+                 ax_hal::asm::flush_tlb(None);
+                 dsb_sy();
+                 isb_sy();
+@@ -143,11 +135,7 @@
+                 };
+ 
+                 dsb_sy();
+-                ax_mm::kernel_aspace().lock().protect(
+-                    start,
+-                    size,
+-                    ax_hal::paging::MappingFlags::READ | ax_hal::paging::MappingFlags::WRITE,
+-                )?;
++                ax_mm::remap_dma_pages(start, size, false)?;
+                 ax_hal::asm::flush_tlb(None);
+                 dsb_sy();
+                 isb_sy();
+diff --git a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/blockdev/journal.rs
+--- a/components/rsext4/src/blockdev/journal.rs
++++ b/components/rsext4/src/blockdev/journal.rs
+@@ -30,12 +30,14 @@
+ 
+     struct MemBlockDev {
+         data: Vec<u8>,
++        stop_before: Option<AbsoluteBN>,
+     }
+ 
+     impl MemBlockDev {
+         fn new(blocks: usize) -> Self {
+             Self {
+                 data: vec![0; blocks * BLOCK_SIZE],
++                stop_before: None,
+             }
+         }
+     }
+@@ -49,6 +51,9 @@
+         }
+ 
+         fn write(&mut self, buffer: &[u8], block_id: AbsoluteBN, _count: u32) -> Ext4Result<()> {
++            if self.stop_before == Some(block_id) {
++                return Err(Ext4Error::read_only());
++            }
+             let start = block_id.as_usize()? * BLOCK_SIZE;
+             let end = start + buffer.len();
+             self.data[start..end].copy_from_slice(buffer);
+@@ -75,6 +80,8 @@
+             Ok(Ext4Timestamp::new(0, 0))
+         }
+     }
++
++    include!("journal_tests.rs");
+ 
+     #[test]
+     fn auto_commit_invalidates_stale_block_cache() {
+@@ -114,6 +121,7 @@
+     fn enqueue_journal_update(
+         system: &mut JBD2DEVSYSTEM,
+         raw_dev: &mut B,
++        journal_blocks: &[AbsoluteBN],
+         update: Jbd2Update,
+     ) -> Ext4Result<bool> {
+         if let Some(existing) = system
+@@ -127,7 +135,7 @@
+ 
+         let mut committed = false;
+         if system.commit_queue.len() >= JBD2_BUFFER_MAX {
+-            system.commit_transaction(raw_dev)?;
++            system.commit_transaction_with_mapping(raw_dev, journal_blocks)?;
+             committed = true;
+         }
+ 
+@@ -225,6 +233,7 @@
+         super_block: JournalSuperBllockS,
+         journal_blocks: Vec<AbsoluteBN>,
+     ) -> Ext4Result<()> {
++        super_block.check_disk_format()?;
+         let Some(&journal_start_block) = journal_blocks.first() else {
+             self.journal_blocks.clear();
+             self.system = None;
+@@ -306,7 +315,8 @@
+         };
+         let raw_dev = self.inner.device_mut();
+ 
+-        let committed = Self::enqueue_journal_update(system, raw_dev, updates)?;
++        let committed =
++            Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         if committed {
+             let _ = self.inner.invalidate_cache();
+         }
+@@ -340,14 +350,48 @@
+         self.inner.buffer_mut()
+     }
+ 
+-    /// Reads multiple blocks directly.
++    /// Read pending metadata first, batching contiguous gaps on the device.
+     pub fn read_blocks(
+         &mut self,
+         buf: &mut [u8],
+         block_id: AbsoluteBN,
+         count: u32,
+     ) -> Ext4Result<()> {
+-        self.inner.read_blocks(buf, block_id, count)
++        let Some(system) = self.system.as_ref().filter(|_| self.journal_use) else {
++            return self.inner.read_blocks(buf, block_id, count);
++        };
++        if count == 0 || system.commit_queue.is_empty() {
++            return self.inner.read_blocks(buf, block_id, count);
++        }
++        let required = (count as usize)
++            .checked_mul(BLOCK_SIZE)
++            .ok_or_else(Ext4Error::invalid_input)?;
++        if buf.len() < required {
++            return Err(Ext4Error::buffer_too_small(buf.len(), required));
++        }
++        let last = block_id.checked_add(count - 1)?;
++        let mut pos = 0u32;
++        while pos < count {
++            let first = block_id.checked_add(pos)?;
++            let pending = system
++                .commit_queue
++                .iter()
++                .filter(|u| first <= u.0 && u.0 <= last)
++                .min_by_key(|u| u.0);
++            let next = pending.map_or(count, |u| (u.0.raw() - block_id.raw()) as u32);
++            let offset = next as usize * BLOCK_SIZE;
++            if next > pos {
++                self.inner.read_blocks(
++                    &mut buf[pos as usize * BLOCK_SIZE..offset],
++                    first,
++                    next - pos,
++                )?;
++            }
++            let Some(update) = pending else { break };
++            buf[offset..offset + BLOCK_SIZE].copy_from_slice(&update.1[..]);
++            pos = next + 1;
++        }
++        Ok(())
+     }
+ 
+     /// Writes multiple blocks, optionally journaling metadata buffers.
+@@ -382,7 +426,8 @@
+             boxbuf[..].copy_from_slice(&buf[off..off + BLOCK_SIZE]);
+             let updates = Jbd2Update(block_id.checked_add(i)?, boxbuf);
+ 
+-            committed_any |= Self::enqueue_journal_update(system, raw_dev, updates)?;
++            committed_any |=
++                Self::enqueue_journal_update(system, raw_dev, &self.journal_blocks, updates)?;
+         }
+         if committed_any {
+             let _ = self.inner.invalidate_cache();
+diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd2.rs
+--- a/components/rsext4/src/jbd2/jbd2.rs
++++ b/components/rsext4/src/jbd2/jbd2.rs
+@@ -3,6 +3,8 @@
+ use alloc::{collections::BTreeSet, vec, vec::Vec};
+ 
+ use log::{debug, info, warn};
++
++use super::journal_format::{COMMIT_CRC, TAIL, payload_crc, seal, verify};
+ 
+ use crate::{
+     blockdev::*,
+@@ -48,6 +50,7 @@
+ struct ReplayTag {
+     block: AbsoluteBN,
+     flags: u32,
++    checksum: Option<u32>,
+ }
+ 
+ #[derive(Debug, Clone, Copy)]
+@@ -180,9 +183,10 @@
+         let mut off = JBD2_DESCRIPTOR_HEADER_SIZE;
+         let mut tag_idx = 0usize;
+ 
+-        while off < BLOCK_SIZE {
++        let end = if has_csum_v3 { TAIL } else { BLOCK_SIZE };
++        while off < end {
+             let parsed = if has_csum_v3 {
+-                if off + JBD2_TAG3_SIZE > BLOCK_SIZE {
++                if off + JBD2_TAG3_SIZE > end {
+                     debug!("[JBD2 replay] descriptor tag3 truncated: tid={tid} tag_idx={tag_idx}");
+                     return None;
+                 }
+@@ -193,7 +197,10 @@
+                     && tag.t_blocknr_high == 0
+                     && tag.t_checksum == 0;
+                 off += JBD2_TAG3_SIZE;
+-                (block, tag.t_flags, all_zero)
++                if !has_64bit && tag.t_blocknr_high != 0 {
++                    return None;
++                }
++                (block, tag.t_flags, all_zero, Some(tag.t_checksum))
+             } else {
+                 if off + JBD2_TAG_SIZE > BLOCK_SIZE {
+                     debug!("[JBD2 replay] descriptor tag truncated: tid={tid} tag_idx={tag_idx}");
+@@ -224,12 +231,12 @@
+                     && tag.t_checksum == 0
+                     && tag.t_flags == 0
+                     && block_high == 0;
+-                (block, u32::from(tag.t_flags), all_zero)
++                (block, u32::from(tag.t_flags), all_zero, None)
+             };
+ 
+-            let (block, flags, all_zero) = parsed;
+-            if all_zero && desc_buf[off..].iter().all(|b| *b == 0) {
+-                break;
++            let (block, flags, all_zero, checksum) = parsed;
++            if all_zero && desc_buf[off..end].iter().all(|b| *b == 0) {
++                return None;
+             }
+ 
+             debug!(
+@@ -242,10 +249,11 @@
+             tags.push(ReplayTag {
+                 block: AbsoluteBN::new(block),
+                 flags,
++                checksum,
+             });
+ 
+             if !same_uuid {
+-                if off + JBD2_UUID_SIZE > BLOCK_SIZE {
++                if off + JBD2_UUID_SIZE > end {
+                     debug!(
+                         "[JBD2 replay] descriptor uuid truncated: tid={} tag_idx={}",
+                         tid, tag_idx
+@@ -257,11 +265,11 @@
+             tag_idx += 1;
+ 
+             if last {
+-                break;
+-            }
+-        }
+-
+-        Some(tags)
++                return Some(tags);
++            }
++        }
++
++        None
+     }
+ 
+     fn parse_revoke_blocks(
+@@ -271,7 +279,12 @@
+     ) -> Option<Vec<AbsoluteBN>> {
+         let revoke = Jbd2JournalRevokeHeadS::from_disk_bytes(&revoke_buf[0..16]);
+         let count = usize::try_from(revoke.r_count).ok()?;
+-        if !(16..=BLOCK_SIZE).contains(&count) {
++        let end = if self.jbd2_super_block.v3_seed().is_some() {
++            TAIL
++        } else {
++            BLOCK_SIZE
++        };
++        if !(16..=end).contains(&count) {
+             debug!("[JBD2 replay] revoke block has invalid count: tid={tid} count={count}");
+             return None;
+         }
+@@ -413,73 +426,33 @@
+         };
+         new_jbd_header.to_disk_bytes(&mut desc_buffer[0..JournalHeaderS::disk_size()]);
+ 
+-        let mut current_offset = JBD2_DESCRIPTOR_HEADER_SIZE;
+-        let mut first_tag = true;
+-        // Emit one tag per metadata block queued for this transaction.
+-        for (idx, update) in self.commit_queue.iter().enumerate() {
+-            // Metadata blocks that begin with the journal magic must be escaped
+-            // so replay never mistakes them for journal headers.
+-            let mut tag = JournalBlockTagS {
+-                t_blocknr: update.0.to_u32()?,
+-                t_checksum: 0,
+-                t_flags: 0,
+-            };
+-            let magic: u32 = u32::from_le_bytes(update.1[0..4].try_into().unwrap());
+-            if magic == JBD2_MAGIC {
+-                tag.t_flags |= JOURNAL_ESCAPE;
+-                debug!("[JBD2 commit] escaping metadata block that begins with journal magic");
+-            }
+-
+-            if idx == self.commit_queue.len() - 1 {
+-                tag.t_flags |= JBD2_FLAG_LAST_TAG;
+-            }
+-
+-            if !first_tag {
+-                tag.t_flags |= JBD2_FLAG_SAME_UUID;
+-            }
+-
+-            debug!(
+-                "[JBD2 commit] tid={} tag_idx={} t_blocknr={} t_flags=0x{:x}",
+-                tid, idx, tag.t_blocknr, tag.t_flags,
+-            );
+-            tag.to_disk_bytes(&mut desc_buffer[current_offset..current_offset + JBD2_TAG_SIZE]);
+-            current_offset += JBD2_TAG_SIZE;
+-
+-            if first_tag {
+-                desc_buffer[current_offset..current_offset + JBD2_UUID_SIZE]
+-                    .copy_from_slice(&self.jbd2_super_block.s_uuid);
+-                current_offset += JBD2_UUID_SIZE;
+-                first_tag = false;
+-            }
+-        }
++        self.encode_tags(&mut desc_buffer, tid)?;
++        let last = self
++            .last_logical_block(journal_blocks)
++            .ok_or_else(Ext4Error::corrupted)?;
++        let capacity = last + 1 - self.jbd2_super_block.s_first;
++        if self.commit_queue.len() + 2 > capacity as usize {
++            return Err(Ext4Error::no_space());
++        }
++        let seed = self.jbd2_super_block.v3_seed();
+ 
+         // Persist the descriptor first.
+         let block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+         debug!("[JBD2 commit] tid={tid} descriptor_block_id={block_id} (absolute)");
+         block_dev.write(&desc_buffer, block_id, 1)?;
+ 
+-        let mut no_escape: Vec<(AbsoluteBN, [u8; BLOCK_SIZE])> = Vec::new();
+-        for update in self.commit_queue.iter() {
+-            let mut check_data: [u8; BLOCK_SIZE] = [0; BLOCK_SIZE];
+-            check_data.copy_from_slice(&*update.1);
+-            let magic = u32::from_le_bytes(check_data[0..4].try_into().unwrap());
+-            if magic == JBD2_MAGIC {
+-                debug!("[JBD2 commit] zero escaped journal magic in payload copy");
+-                check_data[0..4].fill(0);
+-            }
+-            no_escape.push((update.0, check_data));
+-        }
+-
+-        // Then write the journaled metadata payload blocks.
+-        for (idx, up) in no_escape.iter().enumerate() {
+-            let metadata_journal_block_id =
+-                self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+-            debug!(
+-                "[JBD2 commit] tid={} meta_idx={} journal_block_id={} (absolute) \
+-                 target_phys_block={}",
+-                tid, idx, metadata_journal_block_id, up.0
+-            );
+-            block_dev.write(&up.1, metadata_journal_block_id, 1)?;
++        // Only escaped blocks need a private copy. Keep the original bytes for
++        // the home block, and checksum exactly what is stored in the journal.
++        for idx in 0..self.commit_queue.len() {
++            let dst = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
++            let data = &self.commit_queue[idx].1[..];
++            if data.starts_with(&JBD2_MAGIC.to_be_bytes()) {
++                let mut escaped = data.to_vec();
++                escaped[..4].fill(0);
++                block_dev.write(&escaped, dst, 1)?;
++            } else {
++                block_dev.write(data, dst, 1)?;
++            }
+         }
+ 
+         block_dev.flush()?;
+@@ -504,11 +477,14 @@
+         };
+ 
+         commit_block.to_disk_bytes(&mut commit_buffer);
++        if let Some(seed) = seed {
++            seal(seed, &mut commit_buffer, COMMIT_CRC);
++        }
+         let commit_block_id = self.set_next_log_block_with_mapping(block_dev, journal_blocks)?;
+         debug!("[JBD2 commit] tid={tid} commit_block_id={commit_block_id} (absolute)");
+         block_dev.write(&commit_buffer, commit_block_id, 1)?;
+         block_dev.flush()?;
+-        self.sequence += 1;
++        self.sequence = self.sequence.wrapping_add(1);
+ 
+         // Checkpoint: write metadata back to home blocks now that the commit
+         // record is safely on disk. If the system crashes here the journal
+@@ -542,6 +518,7 @@
+         start_rel: u32,
+         expect_seq: u32,
+     ) -> ReplayScan {
++        let seed = self.jbd2_super_block.v3_seed();
+         let mut record_rel = start_rel;
+         let mut payloads: Vec<ReplayPayload> = Vec::new();
+         let mut revoked_blocks = BTreeSet::new();
+@@ -580,6 +557,21 @@
+ 
+             if hdr.h_magic != JBD2_MAGIC || hdr.h_sequence != expect_seq {
+                 return ReplayScan::CleanEnd { records };
++            }
++
++            if let Some(seed) = seed {
++                let offset = if hdr.h_blocktype == JBD2_BLOCKTYPE_COMMIT {
++                    COMMIT_CRC
++                } else {
++                    TAIL
++                };
++                if !verify(seed, &record_buf, offset) {
++                    warn!("[JBD2] metadata checksum mismatch, transaction {expect_seq}");
++                    return ReplayScan::Incomplete {
++                        restart_rel: start_rel,
++                        records,
++                    };
++                }
+             }
+ 
+             match hdr.h_blocktype {
+@@ -636,7 +628,10 @@
+                     let mut applied_payloads = 0usize;
+                     let mut journal_read_ops = 0usize;
+                     let mut home_write_ops = 0usize;
++                    // Verify every active CSUM_V3 payload before changing any home
++                    // block, including when the journal inode is fragmented.
+                     let mut pos = 0usize;
++                    let mut verified = Vec::new();
+                     while pos < committed.len() {
+                         let run_start = pos;
+                         let mut run_end = pos + 1;
+@@ -663,6 +658,30 @@
+                         }
+                         journal_read_ops = journal_read_ops.saturating_add(1);
+ 
++                        if let Some(seed) = seed {
++                            for (block, (_, payload, _)) in data
++                                .chunks_exact(BLOCK_SIZE)
++                                .zip(&committed[run_start..run_end])
++                            {
++                                if payload.tag.checksum
++                                    != Some(payload_crc(seed, expect_seq, block))
++                                {
++                                    warn!(
++                                        "[JBD2] payload checksum mismatch, transaction {expect_seq}"
++                                    );
++                                    return ReplayScan::Incomplete {
++                                        restart_rel: start_rel,
++                                        records,
++                                    };
++                                }
++                            }
++                        }
++                        verified.push((run_start, run_end, data));
++                        pos = run_end;
++                    }
++
++                    for (run_start, run_end, mut data) in verified {
++                        let run_len = run_end - run_start;
+                         let mut write_start = 0usize;
+                         while write_start < run_len {
+                             let first = run_start + write_start;
+@@ -715,8 +734,6 @@
+                             applied_payloads = applied_payloads.saturating_add(write_count);
+                             write_start = write_end;
+                         }
+-
+-                        pos = run_end;
+                     }
+ 
+                     let mut next_rel = record_rel;
+@@ -763,6 +780,9 @@
+         block_dev: &mut B,
+         journal_blocks: &[AbsoluteBN],
+     ) -> ReplayStatus {
++        if self.jbd2_super_block.check_disk_format().is_err() {
++            return ReplayStatus::Incomplete;
++        }
+         let mut journal_rel = self.jbd2_super_block.s_start;
+         if journal_rel == 0 {
+             return ReplayStatus::Complete;
+diff --git a/components/rsext4/src/jbd2/mod.rs b/components/rsext4/src/jbd2/mod.rs
+--- a/components/rsext4/src/jbd2/mod.rs
++++ b/components/rsext4/src/jbd2/mod.rs
+@@ -4,3 +4,4 @@
+ pub mod jbd2;
+ /// Journal implementation data structures.
+ pub mod jbdstruct;
++mod journal_format;

@@ -11,12 +11,13 @@ from typing import NamedTuple
 
 RESULTS = Path(__file__).resolve().parent / "results"
 FILES = ("START.TXT", "READY.TXT", "TEST.TXT", "FRAMES.CSV", "KBOOT.LOG", "KERNEL.LOG", "CAMERA.LOG")
+EXTENDED_PROFILE = {"jpu-v3-r2", "jpu-v3-r3"}
+V3_VARIANTS = {"jpu-v3"} | EXTENDED_PROFILE
 PREFIX = {"profile-baseline": "baseline-v2", "dma-reuse": "dma-reuse-v2",
-          "uvc-eoi": "uvc-eoi-v2", "jpu-v3": "jpu-v3", "jpu-v3-r2": "jpu-v3-r2"}
-V3_VARIANTS = {"jpu-v3", "jpu-v3-r2"}
+          "uvc-eoi": "uvc-eoi-v2", **{v: v for v in V3_VARIANTS}}
 PROFILE = re.compile(r"cvi-camera profile: requests=(\d+) failed=(\d+) upper_us=(\[.*?\]) "
                      r"stages=\[(.*?)\] counts=(\[\[.*\]\])")
-RECOVERY = re.compile(r"cvi-camera (jpu-v3(?:-r2)?): jpeg=(\d+) aligned_256=(\d+) retries=(\d+) "
+RECOVERY = re.compile(r"cvi-camera (jpu-v3(?:-r[23])?): jpeg=(\d+) aligned_256=(\d+) retries=(\d+) "
                       r"recovered=(\d+)(?: jpeg_bytes=(\d+) same_fid=(\d+) uvc_err=(\d+))?$")
 TIMEOUT = re.compile(r"\[JPU\] Timeout! status=(0x[0-9a-fA-F]+), polls=(\d+)(.*)$")
 EVENT_KEYS = ("run", "phase", "window", "attempt", "match", "pass", "status", "polls",
@@ -128,7 +129,7 @@ def load_run(path):
             continue
         if rec := RECOVERY.search(line):
             check(is_v3 and counters is None, "unexpected recovery summary")
-            check(rec[1] == variant and (rec[6] is not None) == (variant == "jpu-v3-r2"),
+            check(rec[1] == variant and (rec[6] is not None) == (variant in EXTENDED_PROFILE),
                   "kernel vs BOOT variant mismatch")
             counters = tuple(map(int, rec.groups()[1:5]))
             if rec[6] is not None:
@@ -291,7 +292,7 @@ def pooled_report(names):
                        for run in runs for event in run.events)
             lines.append(f"  timeouts_per_jpeg aligned_256={rate(hits, aligned)} "
                          f"unaligned={rate(total('jpu_timeouts') - hits, total('jpeg_inputs') - aligned)}")
-        if variant == "jpu-v3-r2":
+        if variant in EXTENDED_PROFILE:
             count = total("jpeg_inputs")
             average = f"{sum(run.jpeg_bytes for run in runs) / count:.1f}" if count else "n/a"
             lines.append(f"  mean_jpeg_bytes={average} same_fid_starts={sum(run.same_fid for run in runs)} "

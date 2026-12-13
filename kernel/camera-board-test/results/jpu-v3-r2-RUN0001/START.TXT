@@ -1,0 +1,4 @@
+variant=jpu-v3-r2
+attempts=1024
+warmup=256
+timeout_seconds=180
