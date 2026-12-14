@@ -1,8 +1,12 @@
+#[cfg(feature = "imaging")]
 use image::codecs::jpeg::JpegEncoder;
+#[cfg(feature = "imaging")]
 use image::{DynamicImage, ExtendedColorType, ImageFormat, Rgb, RgbImage};
 use std::error::Error;
 use std::fmt;
+#[cfg(feature = "imaging")]
 use std::fs::File;
+#[cfg(feature = "imaging")]
 use std::path::Path;
 use std::time::Instant;
 use zune_core::bytestream::ZCursor;
@@ -24,7 +28,9 @@ pub struct ImagePreprocessTiming {
 pub enum ImageBridgeError {
     InvalidInput(&'static str),
     JpegDecode(zune_jpeg::errors::DecodeErrors),
+    #[cfg(feature = "imaging")]
     ImageDecode(image::ImageError),
+    #[cfg(feature = "imaging")]
     Save(image::ImageError),
     Io(std::io::Error),
 }
@@ -34,7 +40,9 @@ impl fmt::Display for ImageBridgeError {
         match self {
             Self::InvalidInput(message) => f.write_str(message),
             Self::JpegDecode(err) => write!(f, "JPEG decode failed: {err}"),
+            #[cfg(feature = "imaging")]
             Self::ImageDecode(err) => write!(f, "image decode failed: {err}"),
+            #[cfg(feature = "imaging")]
             Self::Save(err) => write!(f, "image save failed: {err}"),
             Self::Io(err) => write!(f, "image I/O failed: {err}"),
         }
@@ -171,6 +179,7 @@ impl ImagePreprocessor {
         Ok(())
     }
 
+    #[cfg(feature = "imaging")]
     pub fn image_to_tensor(
         &mut self,
         image: &[u8],
@@ -181,6 +190,7 @@ impl ImagePreprocessor {
         self.image_to_tensor_aligned(image, dst, dims, format, false)
     }
 
+    #[cfg(feature = "imaging")]
     pub fn image_to_tensor_aligned(
         &mut self,
         image: &[u8],
@@ -1290,6 +1300,7 @@ fn yuv422p_to_rgb_planar_scalar(
 
 /// Convert an I422 frame to RGB and save it as an image (format inferred from
 /// the output path extension). Handy for inspecting the raw YUV camera path.
+#[cfg(feature = "imaging")]
 pub fn save_yuv422p(
     yuv: &[u8],
     width: i32,
@@ -1320,6 +1331,7 @@ fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+#[cfg(feature = "imaging")]
 pub fn draw_detections(
     image: &[u8],
     detections: &[crate::detector::Detection],
@@ -1567,6 +1579,7 @@ fn interpolate_channel(
     ((value + 32_768) >> 16) as u8
 }
 
+#[cfg(feature = "imaging")]
 fn draw_detection(image: &mut RgbImage, detection: &crate::detector::Detection) {
     let cx = detection.bbox.x;
     let cy = detection.bbox.y;
@@ -1594,6 +1607,7 @@ fn draw_detection(image: &mut RgbImage, detection: &crate::detector::Detection) 
     draw_text(image, x1 + 1, label_top + 1, &label, Rgb([0, 0, 0]), 2);
 }
 
+#[cfg(feature = "imaging")]
 fn draw_hollow_rect(
     image: &mut RgbImage,
     x1: i32,
@@ -1614,6 +1628,7 @@ fn draw_hollow_rect(
     }
 }
 
+#[cfg(feature = "imaging")]
 fn draw_horizontal_line(image: &mut RgbImage, x1: i32, x2: i32, y: i32, color: Rgb<u8>) {
     if y < 0 || y >= image.height() as i32 {
         return;
@@ -1628,6 +1643,7 @@ fn draw_horizontal_line(image: &mut RgbImage, x1: i32, x2: i32, y: i32, color: R
     }
 }
 
+#[cfg(feature = "imaging")]
 fn draw_vertical_line(image: &mut RgbImage, x: i32, y1: i32, y2: i32, color: Rgb<u8>) {
     if x < 0 || x >= image.width() as i32 {
         return;
@@ -1642,6 +1658,7 @@ fn draw_vertical_line(image: &mut RgbImage, x: i32, y1: i32, y2: i32, color: Rgb
     }
 }
 
+#[cfg(feature = "imaging")]
 fn draw_filled_rect(image: &mut RgbImage, x1: i32, y1: i32, x2: i32, y2: i32, color: Rgb<u8>) {
     let x_start = x1.max(0) as u32;
     let y_start = y1.max(0) as u32;
@@ -1657,12 +1674,14 @@ fn draw_filled_rect(image: &mut RgbImage, x1: i32, y1: i32, x2: i32, y2: i32, co
     }
 }
 
+#[cfg(feature = "imaging")]
 fn text_size(text: &str, scale: i32) -> (u32, u32) {
     let glyph_width = (FONT_WIDTH + 1) * scale;
     let width = text.chars().count() as i32 * glyph_width;
     ((width.max(0)) as u32, (FONT_HEIGHT * scale) as u32)
 }
 
+#[cfg(feature = "imaging")]
 fn draw_text(image: &mut RgbImage, x: i32, y: i32, text: &str, color: Rgb<u8>, scale: i32) {
     let mut cursor_x = x;
     for ch in text.chars() {
@@ -1671,6 +1690,7 @@ fn draw_text(image: &mut RgbImage, x: i32, y: i32, text: &str, color: Rgb<u8>, s
     }
 }
 
+#[cfg(feature = "imaging")]
 fn draw_glyph(image: &mut RgbImage, x: i32, y: i32, ch: char, color: Rgb<u8>, scale: i32) {
     let glyph = glyph_rows(ch);
     for (row_idx, row) in glyph.iter().enumerate() {
@@ -1685,6 +1705,7 @@ fn draw_glyph(image: &mut RgbImage, x: i32, y: i32, ch: char, color: Rgb<u8>, sc
     }
 }
 
+#[cfg(feature = "imaging")]
 fn glyph_rows(ch: char) -> [u8; FONT_HEIGHT as usize] {
     match ch {
         '0' => [
@@ -1730,6 +1751,7 @@ fn glyph_rows(ch: char) -> [u8; FONT_HEIGHT as usize] {
     }
 }
 
+#[cfg(feature = "imaging")]
 fn save_rgb_image(image: &RgbImage, out_path: &Path) -> Result<(), ImageBridgeError> {
     let format = ImageFormat::from_path(out_path).map_err(ImageBridgeError::Save)?;
     if format == ImageFormat::Jpeg {
@@ -1753,17 +1775,23 @@ fn elapsed_us(start: Instant) -> i64 {
     start.elapsed().as_micros() as i64
 }
 
+#[cfg(feature = "imaging")]
 const FONT_WIDTH: i32 = 5;
+#[cfg(feature = "imaging")]
 const FONT_HEIGHT: i32 = 7;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "imaging")]
+    use super::{draw_detection, text_size};
     use super::{
-        draw_detection, pack_rgb_planar_copy, text_size, yuv422p_to_nv12, yuv422p_to_nv21,
-        yuv422p_to_yuv420p, yuv422p_to_yuv420p_scaled, ImagePreprocessor,
+        pack_rgb_planar_copy, yuv422p_to_nv12, yuv422p_to_nv21, yuv422p_to_yuv420p,
+        yuv422p_to_yuv420p_scaled, ImagePreprocessor,
     };
     use crate::detector::{Box2d, Detection};
+    #[cfg(feature = "imaging")]
     use image::codecs::jpeg::JpegEncoder;
+    #[cfg(feature = "imaging")]
     use image::{ExtendedColorType, Rgb, RgbImage};
 
     #[test]
@@ -1782,6 +1810,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "imaging")]
     #[test]
     fn offline_red_png_matches_live_i422_for_every_model_format() {
         use crate::tpu::ModelInputFormat::*;
@@ -1828,6 +1857,7 @@ mod tests {
         assert_eq!((bbox.x, bbox.y, bbox.w, bbox.h), (5., 3., 5., 3.));
     }
 
+    #[cfg(feature = "imaging")]
     #[test]
     fn letterboxes_and_packs_rgb_planes() {
         let jpeg = encode_test_jpeg(4, 2, |x, y| Rgb([x as u8 * 40, y as u8 * 70, 200]));
@@ -1867,6 +1897,7 @@ mod tests {
         assert_eq!(dst[channel_size * 2 + 10], 120);
     }
 
+    #[cfg(feature = "imaging")]
     #[test]
     fn rejects_small_destination_buffer() {
         let jpeg = encode_test_jpeg(1, 1, |_, _| Rgb([255, 0, 0]));
@@ -1877,6 +1908,7 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(feature = "imaging")]
     #[test]
     fn draws_green_detection_box_and_label_background() {
         let mut image = RgbImage::from_pixel(20, 20, Rgb([0, 0, 0]));
@@ -2223,6 +2255,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "imaging")]
     fn encode_test_jpeg(width: u32, height: u32, pixel: impl Fn(u32, u32) -> Rgb<u8>) -> Vec<u8> {
         let mut image = RgbImage::new(width, height);
         for y in 0..height {

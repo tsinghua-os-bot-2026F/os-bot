@@ -137,6 +137,68 @@ pub struct BucketResult {
     pub h: i32,
 }
 
+impl BucketResult {
+    pub(crate) fn bounds(self) -> crate::detector::Box2d {
+        crate::detector::Box2d {
+            x: self.cx as f32,
+            y: self.cy as f32,
+            w: self.w as f32,
+            h: self.h as f32,
+        }
+    }
+}
+
+pub(crate) fn verify_components(
+    results: &mut Vec<BucketResult>,
+    view: FrameView<'_>,
+    detections: &[crate::detector::Detection],
+    previous: Option<BucketResult>,
+    cfg: &config::BucketConfig,
+) {
+    // 1) Retain HSV components backed by either near-field HSV handoff or a verified YOLO bucket.
+    results.retain(|result| {
+        previous.is_some_and(|last| {
+            last.area_ratio >= cfg.yolo_handoff_area * 0.7
+                && result.area_ratio >= cfg.yolo_handoff_area
+                && (last.cx - result.cx).abs() < view.width / 4
+        }) || detections.iter().any(|item| {
+            item.cls == 1
+                && item.score >= cfg.yolo_conf
+                && (item.bbox.x - result.cx as f32).abs() < item.bbox.w * 0.6
+                && (item.bbox.y - result.cy as f32).abs() < item.bbox.h * 0.6
+                && verified_yolo_bucket(view, std::slice::from_ref(item), None, cfg).is_some()
+        })
+    });
+    // 2) True hybrid fusion: add verified YOLO buckets that HSV missed (e.g. distant/glare/shadow).
+    for item in detections {
+        if item.cls != 1 {
+            continue;
+        }
+        let Some(yolo_box) =
+            verified_yolo_bucket(view, std::slice::from_ref(item), None, cfg)
+        else {
+            continue;
+        };
+        let already_covered = results.iter().any(|existing| {
+            crate::detector::cal_iou(existing.bounds(), yolo_box.bounds()) > 0.25
+                || ((existing.cx - yolo_box.cx).abs() < yolo_box.w.max(existing.w) / 2
+                    && (existing.cy - yolo_box.cy).abs() < yolo_box.h.max(existing.h) / 2)
+        });
+        if !already_covered {
+            if results.len() < crate::world_map::BUCKETS {
+                results.push(yolo_box);
+            } else if let Some(smallest) = results
+                .iter_mut()
+                .min_by(|a, b| a.area_ratio.total_cmp(&b.area_ratio))
+            {
+                if yolo_box.area_ratio > smallest.area_ratio {
+                    *smallest = yolo_box;
+                }
+            }
+        }
+    }
+}
+
 /// 色度网格的布局：告诉检测器该去哪里读 U/V、每个采样点覆盖多大的亮度块。
 #[derive(Clone, Copy, Debug)]
 struct ChromaLayout {
@@ -202,6 +264,64 @@ pub struct BucketVision {
 }
 
 impl BucketVision {
+    pub fn detect_all(
+        &mut self,
+        frame: FrameView<'_>,
+        cfg: &config::BucketConfig,
+        results: &mut Vec<BucketResult>,
+    ) {
+        results.clear();
+        let (width, height) = (frame.width, frame.height);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let layout = ChromaLayout::for_format(frame.planar, width, height);
+        if frame.pixels.len() < layout.v_off + layout.sample_count() {
+            return;
+        }
+        let (grid_h, eff_sy, row_step) =
+            if frame.planar == PlanarFormat::I422 && height >= 64 && height % 2 == 0 {
+                (layout.ch / 2, 2, 2)
+            } else {
+                (layout.ch, layout.sy, 1)
+            };
+        let min_area = (cfg.min_area_fullres / (layout.sx * eff_sy)).max(1);
+        detect_boxes_fused(
+            frame.pixels,
+            width as usize,
+            &layout,
+            grid_h,
+            row_step,
+            cfg.bucket_color,
+            min_area,
+            &mut self.components,
+        );
+        for component in &self.components.boxes {
+            if let Some(result) = Self::pick_box_result(
+                std::slice::from_ref(component),
+                width,
+                height,
+                &layout,
+                eff_sy,
+                (layout.cw * grid_h) as usize,
+                None,
+                None,
+                cfg,
+            ) {
+                if results.len() < crate::world_map::BUCKETS {
+                    results.push(result);
+                } else if let Some(smallest) = results
+                    .iter_mut()
+                    .min_by(|first, second| first.area_ratio.total_cmp(&second.area_ratio))
+                {
+                    if result.area_ratio > smallest.area_ratio {
+                        *smallest = result;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn detect(
         &mut self,
         frame: &[u8],
@@ -1364,6 +1484,8 @@ pub enum BucketPhase {
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
 #[derive(Clone, Copy, Debug)]
 pub struct BucketTrack {
+    mapped: Option<Option<BucketResult>>,
+    mapped_confirmed: bool,
     phase: BucketPhase,
     /// 连续看到桶的帧数（防抖）。
     confirm: i32,
@@ -1381,6 +1503,8 @@ pub struct BucketTrack {
 impl Default for BucketTrack {
     fn default() -> Self {
         Self {
+            mapped: None,
+            mapped_confirmed: false,
             phase: BucketPhase::Idle,
             confirm: 0,
             lost: 0,
@@ -1396,6 +1520,18 @@ impl Default for BucketTrack {
 }
 
 impl BucketTrack {
+    pub(crate) fn bind_frame(&mut self, candidate: Option<BucketResult>) {
+        self.mapped = Some(candidate);
+        self.mapped_confirmed = false;
+    }
+    pub(crate) fn bind_frame_confirmed(
+        &mut self,
+        candidate: Option<BucketResult>,
+        map_confirmed: bool,
+    ) {
+        self.mapped = Some(candidate);
+        self.mapped_confirmed = map_confirmed && candidate.is_some();
+    }
     /// 桶流程是不是正在进行（主循环据此决定走不走拷贝路径）。
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, BucketPhase::Idle)
@@ -1411,6 +1547,8 @@ impl BucketTrack {
 
     /// Abort an in-flight bucket search/approach (e.g. mid-lift verify detected a dropped ball).
     pub fn abort(&mut self) {
+        self.mapped = None;
+        self.mapped_confirmed = false;
         self.last_find_theta = None;
         self.find_turned_rad = 0.0;
         self.near_hsv_locked = false;
@@ -1485,13 +1623,13 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                arm.grab_pos();
-                if cfg.parallel_deposit_home {
-                    if let Some(phase) = deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
-                        self.phase = phase;
-                        return BucketOutcome::Busy;
-                    }
+                // Keep the arm raised while reversing clear of the bucket rim; lowering before
+                // backoff hooks the open claw on the rim.
+                if let Some(phase) = deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
+                    self.phase = phase;
+                    return BucketOutcome::Busy;
                 }
+                arm.grab_pos();
                 self.phase = BucketPhase::DepositHome {
                     until: now + Duration::from_millis(cfg.home_ms),
                 };
@@ -1502,11 +1640,7 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
-                    Some(phase) => self.phase = phase,
-                    None => return self.finish(),
-                }
-                BucketOutcome::Busy
+                self.finish()
             }
             BucketPhase::Backoff { until } => {
                 let reached_dist = cfg.deposit_backoff_dist_mm > 0.0
@@ -1516,10 +1650,17 @@ impl BucketTrack {
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
+                arm.grab_pos();
                 eprintln!(
-                    "[bucket] deposit: backed off (dist={backed_mm:?}mm), handing back to chase"
+                    "[bucket] deposit: backed off (dist={backed_mm:?}mm), lowering arm clear of rim"
                 );
-                self.finish()
+                if cfg.parallel_deposit_home || cfg.home_ms == 0 {
+                    return self.finish();
+                }
+                self.phase = BucketPhase::DepositHome {
+                    until: now + Duration::from_millis(cfg.home_ms),
+                };
+                BucketOutcome::Busy
             }
             _ => BucketOutcome::Busy,
         }
@@ -1541,6 +1682,7 @@ impl BucketTrack {
 
     /// 抓到球之后进入：开始找桶。调用方此时夹爪闭合、球在手上。
     pub fn start(&mut self) {
+        self.mapped = None;
         *self = Self {
             phase: BucketPhase::Find,
             search_sign: if config::get().bucket.initial_search_dir
@@ -1801,6 +1943,18 @@ impl BucketTrack {
         odom_theta_rad: Option<f32>,
     ) -> BucketOutcome {
         let hybrid = has_yolo_bucket && cfg.vision_mode == config::BucketVisionMode::Hybrid;
+        let mapped = self.mapped.take();
+        let mapped_confirmed = std::mem::take(&mut self.mapped_confirmed);
+        if let Some(Some(result)) = mapped.filter(|_| hybrid) {
+            let threshold = cfg
+                .yolo_handoff_area
+                .clamp(0.01, cfg.area_deposit.clamp(0.02, 1.) - 0.001);
+            if result.area_ratio >= threshold {
+                self.near_hsv_locked = true;
+            } else if result.area_ratio < threshold * 0.65 {
+                self.near_hsv_locked = false;
+            }
+        }
         let (width, height, planar) = (frame.width, frame.height, frame.planar);
         let offset =
             (cfg.bucket_cx_offset_px.clamp(-320, 320) as i64 * i64::from(width) / 640) as i32;
@@ -1809,15 +1963,17 @@ impl BucketTrack {
             BucketPhase::Idle => BucketOutcome::Finished,
 
             BucketPhase::Braking { started, until } => {
-                let current = vision.detect_with_cfg(
-                    frame.pixels,
-                    width,
-                    height,
-                    planar,
-                    cfg.min_area_fullres,
-                    self.previous,
-                    cfg,
-                );
+                let current = mapped.unwrap_or_else(|| {
+                    vision.detect_with_cfg(
+                        frame.pixels,
+                        width,
+                        height,
+                        planar,
+                        cfg.min_area_fullres,
+                        self.previous,
+                        cfg,
+                    )
+                });
                 let near = current.is_some_and(|r| {
                     let dead = near_align_dead_zone(cfg, r.w);
                     r.area_ratio >= cfg.area_deposit * 0.85
@@ -1863,7 +2019,9 @@ impl BucketTrack {
             | BucketPhase::Backoff { .. } => self.step_timed_with_cfg(motor, arm, now, cfg, None),
 
             BucketPhase::Find => {
-                match if hybrid {
+                match if let Some(locked) = mapped {
+                    locked
+                } else if hybrid {
                     yolo_bucket
                 } else {
                     vision.detect_with_cfg(
@@ -1880,24 +2038,41 @@ impl BucketTrack {
                         self.prior_done = true;
                         self.last_find_theta = None;
                         self.previous = Some(r);
-                        self.confirm += 1;
+                        self.confirm = if mapped_confirmed {
+                            cfg.confirm_frames.max(self.confirm + 1)
+                        } else {
+                            self.confirm + 1
+                        };
                         self.lost = 0;
-                        // Active brake arrests spin inertia immediately upon spotting the bucket.
-                        motor.brake();
                         let fast_confirmed =
                             cfg.fast_confirm_area > 0.0 && r.area_ratio >= cfg.fast_confirm_area;
                         if self.confirm >= cfg.confirm_frames || fast_confirmed {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
+                            if mapped_confirmed && r.area_ratio < cfg.area_deposit {
+                                let (left, right) = bucket_approach_command(
+                                    r.area_ratio,
+                                    r.cx - offset,
+                                    width / 2,
+                                    turn_polarity(),
+                                );
+                                motor.drive(left, right);
+                            } else {
+                                motor.brake();
+                            }
                             eprintln!(
-                                "[bucket] confirmed (fast={}), area={:.3} -> approach",
-                                fast_confirmed, r.area_ratio
+                                "[bucket] confirmed (fast={} map={}), area={:.3} -> approach",
+                                fast_confirmed, mapped_confirmed, r.area_ratio
                             );
-                        } else if bucket_log() {
-                            eprintln!(
-                                "[bucket] find: seen {}/{} area={:.3}",
-                                self.confirm, cfg.confirm_frames, r.area_ratio
-                            );
+                        } else {
+                            // Active brake arrests spin inertia immediately upon spotting the bucket.
+                            motor.brake();
+                            if bucket_log() {
+                                eprintln!(
+                                    "[bucket] find: seen {}/{} area={:.3}",
+                                    self.confirm, cfg.confirm_frames, r.area_ratio
+                                );
+                            }
                         }
                     }
                     None => {
@@ -1921,7 +2096,9 @@ impl BucketTrack {
             }
 
             BucketPhase::Approaching => {
-                match self.approach_result(frame, vision, cfg, hybrid, yolo_bucket) {
+                match mapped.unwrap_or_else(|| {
+                    self.approach_result(frame, vision, cfg, hybrid, yolo_bucket)
+                }) {
                     None => {
                         self.confirm = 0;
                         self.lost = self.lost.saturating_add(1);
@@ -2081,6 +2258,89 @@ mod tests {
             false,
             None,
         );
+    }
+    #[test]
+    fn mapped_hsv_handoff_requires_fresh_confirmation_before_release() {
+        let mut rig = Rig::new();
+        let cfg = hybrid_cfg();
+        let frame = bucket_frame();
+        rig.track.phase = BucketPhase::Approaching;
+        for _ in 0..2 {
+            rig.track.bind_frame(Some(sample_box(0.99)));
+            hybrid_tick(&mut rig, &cfg, &frame, None, true);
+        }
+        assert!(rig.track.near_hsv_locked);
+        assert!(matches!(rig.track.phase(), BucketPhase::Braking { .. }));
+        let now = Instant::now();
+        rig.track.phase = BucketPhase::Braking {
+            started: now,
+            until: now,
+        };
+        rig.track.bind_frame(None);
+        hybrid_tick(&mut rig, &cfg, &frame, None, true);
+        assert!(matches!(rig.track.phase(), BucketPhase::Braking { .. }));
+        rig.track.bind_frame(Some(sample_box(0.99)));
+        hybrid_tick(&mut rig, &cfg, &frame, None, true);
+        assert!(matches!(
+            rig.track.phase(),
+            BucketPhase::DepositRelease { .. }
+        ));
+        assert!(rig.track.mapped.is_none());
+    }
+    #[test]
+    fn hybrid_verify_components_adds_yolo_buckets_missed_by_hsv_and_dedups() {
+        let cfg = config::BucketConfig {
+            yolo_color_verify: false,
+            yolo_conf: 0.45,
+            min_cy_frac: 0.2,
+            ..hybrid_cfg()
+        };
+        let frame = bucket_frame();
+        let view = view(&frame);
+        let yolo_only = crate::detector::Detection {
+            cls: 1,
+            score: 0.85,
+            bbox: crate::detector::Box2d {
+                x: 420.,
+                y: 260.,
+                w: 80.,
+                h: 90.,
+            },
+            ..Default::default()
+        };
+        // Case 1: HSV missed the bucket completely -> YOLO bucket is added.
+        let mut results = Vec::new();
+        verify_components(&mut results, view, &[yolo_only], None, &cfg);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].cx, 420);
+        // Case 2: HSV already found an overlapping bucket -> deduplicated (still len 1).
+        let hsv_match = BucketResult {
+            x: 382,
+            y: 215,
+            w: 76,
+            h: 88,
+            cx: 420,
+            cy: 259,
+            area_ratio: 0.022,
+        };
+        let mut results = vec![hsv_match];
+        verify_components(&mut results, view, &[yolo_only], None, &cfg);
+        assert_eq!(results.len(), 1);
+    }
+    #[test]
+    fn map_confirmed_bucket_handoff_enters_approaching_on_first_frame() {
+        let mut rig = Rig::new();
+        rig.track.start();
+        let cfg = config::BucketConfig {
+            confirm_frames: 3,
+            fast_confirm_area: 0.0,
+            ..hybrid_cfg()
+        };
+        let frame = bucket_frame();
+        rig.track
+            .bind_frame_confirmed(Some(sample_box(0.20)), true);
+        hybrid_tick(&mut rig, &cfg, &frame, None, false);
+        assert!(matches!(rig.track.phase(), BucketPhase::Approaching));
     }
     #[test]
     fn hybrid_find_ignores_red_distractor_and_locks_only_on_yolo_bucket() {
@@ -3047,26 +3307,40 @@ mod tests {
         };
         assert_eq!(t2 - t1, Duration::from_millis(BUCKET_DEPOSIT_MS));
 
-        // 松爪等够 → 归位。
+        // 松爪等够 → 先保持举臂倒退离开桶沿，避免下爪卡住桶边。
+        let _ = crate::commands::take();
         rig.step(&bucket_frame(), t2);
-        let BucketPhase::DepositHome { until: t3 } = rig.track.phase() else {
-            panic!("期望 DepositHome,实得 {:?}", rig.track.phase());
-        };
-        assert_eq!(t3 - t2, Duration::from_millis(BUCKET_HOME_MS));
-
-        // 归位等够 → 倒退一小段(按帧定时,和其它段同一套写法)。
-        rig.step(&bucket_frame(), t3);
-        let BucketPhase::Backoff { until: t4 } = rig.track.phase() else {
+        let BucketPhase::Backoff { until: t3 } = rig.track.phase() else {
             panic!("期望 Backoff,实得 {:?}", rig.track.phase());
         };
-        assert_eq!(t4 - t3, Duration::from_millis(BUCKET_DEPOSIT_BACKOFF_MS));
+        assert_eq!(t3 - t2, Duration::from_millis(BUCKET_DEPOSIT_BACKOFF_MS));
+        assert!(
+            !crate::commands::take()
+                .iter()
+                .any(|e| matches!(e, crate::commands::Event::Servo(_))),
+            "arm must stay raised while backing away from the bucket rim"
+        );
         // 倒退期间还没收工(控制权还在桶流程手里)。
         assert_eq!(
-            rig.step(&bucket_frame(), t4 - Duration::from_millis(1)),
+            rig.step(&bucket_frame(), t3 - Duration::from_millis(1)),
             BucketOutcome::Busy
         );
 
-        // 倒退到点 → 收工,状态清干净。
+        // 倒退到位 → 才下放机械臂归位（DepositHome）。
+        let _ = crate::commands::take();
+        rig.step(&bucket_frame(), t3);
+        let BucketPhase::DepositHome { until: t4 } = rig.track.phase() else {
+            panic!("期望 DepositHome,实得 {:?}", rig.track.phase());
+        };
+        assert_eq!(t4 - t3, Duration::from_millis(BUCKET_HOME_MS));
+        assert!(
+            crate::commands::take()
+                .iter()
+                .any(|e| matches!(e, crate::commands::Event::Servo(_))),
+            "arm.grab_pos() must be sent once backoff has cleared the bucket rim"
+        );
+
+        // 归位到点 → 收工,状态清干净。
         assert_eq!(rig.step(&bucket_frame(), t4), BucketOutcome::Finished);
         assert!(!rig.track.is_active());
         assert_eq!(rig.track.confirm_count(), 0);
@@ -3208,10 +3482,31 @@ mod tests {
             ..BucketTrack::default()
         };
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let _ = crate::commands::take();
         track.step_timed_with_cfg(&mut motor, &mut arm, now, &cfg, None);
         assert!(
             matches!(track.phase(), BucketPhase::Backoff { until } if until - now == Duration::from_millis(260)),
-            "parallel_deposit_home should jump directly from DepositRelease to Backoff"
+            "DepositRelease must back off with arm raised before homing"
+        );
+        assert!(
+            !crate::commands::take()
+                .iter()
+                .any(|e| matches!(e, crate::commands::Event::Servo(_))),
+            "arm must not lower before backoff completes"
+        );
+        let outcome = track.step_timed_with_cfg(
+            &mut motor,
+            &mut arm,
+            now + Duration::from_millis(260),
+            &cfg,
+            None,
+        );
+        assert_eq!(outcome, BucketOutcome::Finished);
+        assert!(
+            crate::commands::take()
+                .iter()
+                .any(|e| matches!(e, crate::commands::Event::Servo(_))),
+            "parallel_deposit_home lowers arm and finishes right after backoff clears the rim"
         );
     }
 
@@ -3369,11 +3664,23 @@ mod tests {
             ),
             BucketOutcome::Busy
         );
+        // Early exit on backed_mm >= 110 transitions from Backoff -> DepositHome (arm lowers clear of rim).
         assert_eq!(
             track.step_timed_with_cfg(
                 &mut motor,
                 &mut arm,
                 now + Duration::from_millis(100),
+                &cfg,
+                Some(115.0)
+            ),
+            BucketOutcome::Busy
+        );
+        assert!(matches!(track.phase(), BucketPhase::DepositHome { .. }));
+        assert_eq!(
+            track.step_timed_with_cfg(
+                &mut motor,
+                &mut arm,
+                now + Duration::from_millis(100 + cfg.home_ms),
                 &cfg,
                 Some(115.0)
             ),

@@ -1,0 +1,279 @@
+use crate::{
+    config::{Config, Strategy},
+    geometry::{Kind, Point, Pose},
+    odometry::{wrap_angle, Quality},
+    world_map::{Id, Object, State, WorldMap},
+};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub struct NavigationTarget {
+    pub id: Id,
+    pub kind: Kind,
+    pub position: Point,
+    pub distance_mm: f32,
+    pub bearing_rad: f32,
+    pub confidence: f32,
+    pub source: Option<usize>,
+    pub cost: f32,
+    pub uncertainty: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Planner {
+    pub locked: Option<Id>,
+    challenger: Option<Id>,
+    streak: u16,
+    pub switches: u32,
+}
+
+fn clearance(point: Point, bounds: [f32; 4]) -> Option<f32> {
+    let [min_x, min_y, max_x, max_y] = bounds;
+    (max_x > min_x && max_y > min_y).then(|| {
+        (point.forward - min_x)
+            .min(max_x - point.forward)
+            .min(point.left - min_y)
+            .min(max_y - point.left)
+    })
+}
+
+pub fn shift_clear(pose: Pose, world: &WorldMap, cfg: &Config) -> bool {
+    let params = cfg.planner;
+    let end = pose.project(Point::polar(300., 0.));
+    [pose.position, end].iter().all(|position| {
+        clearance(*position, params.arena_bounds_mm)
+            .is_some_and(|distance| distance > params.clearance_mm.max(150.))
+    }) && !world.objects().any(|item| {
+        let (range, angle) = pose.relative(item.position);
+        let along = (range * angle.cos()).clamp(0., 300.);
+        let closest = pose.project(Point::polar(along, 0.));
+        !matches!(item.state, State::Carried | State::Deposited)
+            && closest.distance(item.position)
+                < params.clearance_mm.max(180.)
+                    + item.error_mm
+                    + if item.kind == Kind::Bucket {
+                        cfg.camera.bucket_diameter_mm * 0.5
+                    } else {
+                        50.
+                    }
+    })
+}
+
+pub fn path_clear_to(
+    pose: Pose,
+    target: Point,
+    target_id: Id,
+    world: &WorldMap,
+    now: Instant,
+    cfg: &Config,
+) -> bool {
+    let (distance, bearing) = pose.relative(target);
+    let span = distance.min(1200.);
+    if span <= 1. {
+        return true;
+    }
+    let lookahead = pose.project(Point::polar(span.min(400.), bearing));
+    if clearance(lookahead, cfg.planner.arena_bounds_mm)
+        .is_some_and(|margin| margin < cfg.planner.clearance_mm.max(150.))
+    {
+        return false;
+    }
+    !world.objects().any(|other| {
+        if other.kind != Kind::Bucket || other.id == target_id || !other.eligible(now, cfg) {
+            return false;
+        }
+        let (range, direction) = pose.relative(other.position);
+        let diff = wrap_angle(direction - bearing);
+        let along = range * diff.cos();
+        along > 0.
+            && along < span
+            && (range * diff.sin()).abs()
+                < cfg.planner.clearance_mm.max(150.)
+                    + other.error_mm
+                    + cfg.camera.bucket_diameter_mm * 0.5
+    })
+}
+
+impl Planner {
+    pub fn clear(&mut self) {
+        self.locked = None;
+        self.challenger = None;
+        self.streak = 0;
+    }
+
+    fn target(
+        item: &Object,
+        world: &WorldMap,
+        pose: Pose,
+        now: Instant,
+        cfg: &Config,
+    ) -> NavigationTarget {
+        let params = cfg.planner;
+        let (distance, bearing) = pose.relative(item.position);
+        let strategy = if item.kind == Kind::Ball {
+            params.ball_strategy
+        } else {
+            params.bucket_strategy
+        };
+        let speed = params.travel_mm_s.max(1.);
+        let per_rad = speed / params.turn_deg_s.max(1.).to_radians();
+        let uncertainty = item.uncertainty(now);
+        let mut cost = distance;
+        if item.kind == Kind::Ball && strategy != Strategy::Nearest {
+            let best_bucket = world
+                .objects()
+                .filter(|other| other.kind == Kind::Bucket && other.eligible(now, cfg))
+                .map(|bucket| {
+                    let drive = item.position.distance(bucket.position);
+                    let turn =
+                        wrap_angle(item.position.bearing(bucket.position) - pose.heading - bearing)
+                            .abs();
+                    let ret = drive
+                        + if strategy == Strategy::EstimatedTime {
+                            turn * per_rad
+                        } else {
+                            0.
+                        };
+                    (ret, bucket.position)
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((return_cost, bucket_pos)) = best_bucket {
+                cost += return_cost;
+                // 2-step lookahead: gently prefer balls whose deposit bucket sits close to the next ball.
+                if strategy == Strategy::EstimatedTime {
+                    if let Some(next_ball_dist) = world
+                        .objects()
+                        .filter(|other| {
+                            other.kind == Kind::Ball
+                                && other.id != item.id
+                                && other.eligible(now, cfg)
+                        })
+                        .map(|next_ball| bucket_pos.distance(next_ball.position))
+                        .min_by(f32::total_cmp)
+                    {
+                        cost += 0.35 * next_ball_dist;
+                    }
+                }
+            }
+        }
+        if strategy == Strategy::EstimatedTime {
+            let crowded = world.objects().any(|other| {
+                other.id != item.id
+                    && other.eligible(now, cfg)
+                    && other.position.distance(item.position) < 180.
+            });
+            let wall = clearance(item.position, params.arena_bounds_mm)
+                .is_some_and(|distance| distance < params.clearance_mm);
+            let blocked = world.objects().any(|other| {
+                if other.kind != Kind::Bucket || other.id == item.id || !other.eligible(now, cfg) {
+                    return false;
+                }
+                let (range, direction) = pose.relative(other.position);
+                let diff = direction - bearing;
+                let along = range * diff.cos();
+                along > 0.
+                    && along < distance
+                    && (range * diff.sin()).abs()
+                        < params.clearance_mm + cfg.camera.bucket_diameter_mm * 0.5
+            });
+            cost += bearing.abs() * per_rad
+                + uncertainty
+                + speed
+                    * (item.failures as f32 * 1.5 + 1. - item.confidence
+                        + if crowded { 0.6 } else { 0. }
+                        + if wall { 0.9 } else { 0. }
+                        + if blocked { 2.5 } else { 0. });
+        }
+        NavigationTarget {
+            id: item.id,
+            kind: item.kind,
+            position: item.position,
+            distance_mm: distance,
+            bearing_rad: bearing,
+            confidence: item.confidence,
+            source: item.source,
+            cost,
+            uncertainty,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn choose(
+        &mut self,
+        world: &WorldMap,
+        kind: Kind,
+        pose: Pose,
+        quality: Quality,
+        now: Instant,
+        freeze: bool,
+        cfg: &Config,
+    ) -> Option<NavigationTarget> {
+        let valid = |item: &&Object| {
+            let freeze_grace = freeze
+                && Some(item.id) == self.locked
+                && quality == Quality::Limited
+                && now.saturating_duration_since(item.last_seen) <= Duration::from_millis(250);
+            item.kind == kind
+                && item.eligible(now, cfg)
+                && quality != Quality::Lost
+                && (item.visible()
+                    || freeze_grace
+                    || (quality == Quality::Good && cfg.navigation.memory_guided_search))
+                && !clearance(item.position, cfg.planner.arena_bounds_mm)
+                    .is_some_and(|distance| distance < -item.error_mm)
+        };
+        let candidates = world
+            .objects()
+            .filter(valid)
+            .map(|item| Self::target(item, world, pose, now, cfg));
+        let current = candidates.clone().find(|item| Some(item.id) == self.locked);
+        if freeze && self.locked.is_some() {
+            self.challenger = None;
+            self.streak = 0;
+            return current;
+        }
+        let Some(minimum) = candidates
+            .clone()
+            .min_by(|first, second| first.cost.total_cmp(&second.cost))
+        else {
+            self.clear();
+            return None;
+        };
+        let best = candidates
+            .filter(|item| item.cost - minimum.cost <= minimum.uncertainty.max(item.uncertainty))
+            .min_by(|first, second| {
+                second
+                    .source
+                    .is_some()
+                    .cmp(&first.source.is_some())
+                    .then(first.bearing_rad.abs().total_cmp(&second.bearing_rad.abs()))
+                    .then(second.confidence.total_cmp(&first.confidence))
+                    .then(first.cost.total_cmp(&second.cost))
+                    .then(first.id.cmp(&second.id))
+            })
+            .unwrap_or(minimum);
+        if let Some(old) = current.filter(|_| cfg.planner.target_lock) {
+            let threshold = (old.cost * cfg.planner.switch_advantage.clamp(0., 1.))
+                .max(old.uncertainty.max(best.uncertainty));
+            if best.id == old.id || old.cost - best.cost < threshold || best.source.is_none() {
+                self.challenger = None;
+                self.streak = 0;
+                return Some(old);
+            }
+            if self.challenger != Some(best.id) {
+                self.challenger = Some(best.id);
+                self.streak = 0;
+            }
+            self.streak = self.streak.saturating_add(1);
+            if self.streak < cfg.planner.switch_confirm_frames.max(1) {
+                return Some(old);
+            }
+        }
+        if self.locked.is_some() && self.locked != Some(best.id) {
+            self.switches = self.switches.saturating_add(1);
+        }
+        self.clear();
+        self.locked = Some(best.id);
+        Some(best)
+    }
+}

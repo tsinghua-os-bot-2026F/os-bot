@@ -37,6 +37,25 @@ _Static_assert(sizeof(struct camera_info) == 6, "Unexpected Starry camera ABI");
 
 static volatile sig_atomic_t stop_requested;
 
+static void report_diag(int fd, const char *stage)
+{
+    struct camera_diag {
+        uint64_t frames_ok, sum_uvc_us, sum_jpu_us, sum_copy_us;
+        uint32_t last_uvc_us, last_jpu_us, last_copy_us;
+        uint32_t invalid_frames, uvc_recoveries, jpu_resets;
+        uint16_t last_wait_uframes, ctrl_flags;
+        uint32_t cur_exposure_100us;
+    } diag = {0};
+    _Static_assert(sizeof(diag) == 64, "Unexpected camera diagnostic ABI");
+    if (ioctl(fd, 7, &diag) < 0) {
+        fprintf(stderr, "%s: camera diag unavailable: %s\n", stage, strerror(errno));
+        return;
+    }
+    fprintf(stderr, "%s: frames_ok=%" PRIu64 " invalid=%" PRIu32
+            " uvc_recoveries=%" PRIu32 " jpu_resets=%" PRIu32 "\n",
+            stage, diag.frames_ok, diag.invalid_frames, diag.uvc_recoveries, diag.jpu_resets);
+}
+
 static void request_stop(int signal_number)
 {
     (void)signal_number;
@@ -120,6 +139,8 @@ int main(int argc, char **argv)
     unsigned long warmed_up = 0;
     unsigned long successful = 0;
     unsigned long sampled = 0;
+    const int diagnostics = getenv("CVI_CAMERA_DIAG") != NULL;
+    if (diagnostics) report_diag(fd, "before");
     for (unsigned long attempt = 0; attempt < warmup + frames && !stop_requested; ++attempt) {
         uint64_t start = monotonic_ns();
         int returned = ioctl(fd, CAMERA_GET_YUV_FRAME, frame);
@@ -138,6 +159,7 @@ int main(int argc, char **argv)
     }
 
     // Export after sampling, without disk or console writes on the timed path.
+    if (diagnostics) report_diag(fd, "after");
     puts("attempt,latency_ns,returned,errno");
     for (unsigned long index = 0; index < sampled; ++index) {
         const struct sample *sample = &samples[index];

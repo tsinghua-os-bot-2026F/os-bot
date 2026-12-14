@@ -1,9 +1,12 @@
 #!/bin/sh
 AKARS_HOME="${AKARS_HOME:-/root}"
+WARM_DIR="${AKARS_WARM_DIR:-/tmp/akars-warm}"
 if [ -n "${AKARS_MODEL:-}" ]; then
     MODEL="$AKARS_MODEL"
 elif [ -r "$AKARS_HOME/active.cvimodel" ]; then
     MODEL="$AKARS_HOME/active.cvimodel"
+elif [ -r "$AKARS_HOME/tennis384-raw.cvimodel" ]; then
+    MODEL="$AKARS_HOME/tennis384-raw.cvimodel"
 else
     MODEL="$AKARS_HOME/yolov8n_tennis_v4.cvimodel"
 fi
@@ -12,67 +15,130 @@ AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
 PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
 LOG="$AKARS_HOME/akars-boot.log"
 
+file_stamp() {
+    # shellcheck disable=SC2046
+    set -- $(ls -lL "$1" 2>/dev/null || true)
+    [ "$#" -ge 8 ] && printf '%s:%s:%s:%s\n' "$5" "$6" "$7" "$8"
+}
+
+uptime_sec() {
+    if [ -r /proc/uptime ]; then
+        read -r up _rest </proc/uptime 2>/dev/null && [ -n "$up" ] && {
+            printf '%s\n' "$up"
+            return 0
+        }
+    fi
+    echo 0
+}
+
+controller_alive() {
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null || true)
+    case "$exe" in
+        "$AKARS_HOME/akars"|"$WARM_DIR/akars") ;;
+        *) return 1 ;;
+    esac
+    ! grep -Eq '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
+}
+
 running() {
     [ -f "$PIDFILE" ] || return 1
     pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
     case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$AKARS_HOME/akars" ]
+    controller_alive "$pid"
 }
 
 stop_akars() {
     if running; then
-        kill -TERM "$pid" || return 1
+        stopping=$pid
+        kill -TERM "$stopping" || ! controller_alive "$stopping" || return 1
         elapsed=0
-        while running && [ "$elapsed" -lt 30 ]; do
+        while controller_alive "$stopping" && [ "$elapsed" -lt 80 ]; do
+            if [ "$elapsed" -eq 40 ]; then
+                kill -TERM "$stopping" 2>/dev/null || true
+            fi
             sleep 0.1 2>/dev/null || sleep 1
             elapsed=$((elapsed + 1))
         done
-        if running; then
-            echo "akars pid=$pid has not stopped; refusing a second controller" >&2
+        if controller_alive "$stopping"; then
+            echo "akars pid=$stopping has not stopped; refusing a second controller" >&2
+            head -n 5 "/proc/$stopping/status" >&2
+            tail -n 5 "$LOG" >&2
             return 1
         fi
+        echo "akars pid=$stopping exited after $elapsed stop polls"
+    fi
+    if running; then
+        echo "akars controller changed to pid=$pid during stop" >&2
+        return 1
     fi
     /bin/busybox rm -f "$PIDFILE" || return 1
     sync
 }
 
 start_akars() {
-    running && return 0
+    if running; then
+        echo "akars already running (pid=$pid), no new controller started" >&2
+        return 1
+    fi
     cd "$AKARS_HOME" || exit 1
     if [ -f "$LOG" ]; then
         mv -f "$LOG" "$AKARS_HOME/akars-boot.prev.log" || exit 1
     fi
-    echo "[boot] hunt-fix model=$MODEL motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
     if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$MODEL" ] || [ ! -r "$AKARS_HOME/akars.toml" ]; then
         echo "[boot] missing executable, model or configuration" >>"$LOG"
         sync
         exit 1
     fi
+    RUN_BIN="$AKARS_HOME/akars"
+    bin_src=sd
+    if [ -x "$WARM_DIR/akars" ] && [ -r "$WARM_DIR/bin.meta" ]; then
+        want_bin=$(file_stamp "$AKARS_HOME/akars" || true)
+        got_bin=$(cat "$WARM_DIR/bin.meta" 2>/dev/null || true)
+        if [ -n "$want_bin" ] && [ "$got_bin" = "$want_bin" ]; then
+            RUN_BIN="$WARM_DIR/akars"
+            bin_src=ram
+        fi
+    fi
+    RUN_MODEL="$MODEL"
+    model_src=sd
+    if [ -r "$WARM_DIR/active.cvimodel" ] && [ -r "$WARM_DIR/model.meta" ]; then
+        want_model=$(file_stamp "$MODEL" || true)
+        got_model=$(cat "$WARM_DIR/model.meta" 2>/dev/null || true)
+        if [ -n "$want_model" ] && [ "$got_model" = "$want_model" ]; then
+            RUN_MODEL="$WARM_DIR/active.cvimodel"
+            model_src=ram
+        fi
+    fi
+    up_start=$(uptime_sec)
+    echo "[boot] hunt-fix uptime=$up_start bin=$RUN_BIN($bin_src) model=$RUN_MODEL($model_src) motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
     mkdir -p "${PIDFILE%/*}" || exit 1
     : >"$PIDFILE" || exit 1
-    setsid nohup "$AKARS_HOME/akars" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
+    setsid nohup "$RUN_BIN" hunt "$RUN_MODEL" --config "$AKARS_HOME/akars.toml" \
         --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
         >>"$LOG" 2>&1 </dev/null &
     controller=$!
     echo "$controller" >"$PIDFILE"
-    (
-        while sleep 5; do
-            sync
-            [ "$(cat "$PIDFILE" 2>/dev/null)" = "$controller" ] && kill -0 "$controller" 2>/dev/null || break
-        done
-    ) </dev/null >/dev/null 2>&1 &
+    attempts=0
+    until controller_alive "$controller"; do
+        if [ ! -d "/proc/$controller" ] || [ "$attempts" -ge 15 ]; then
+            echo "akars startup unconfirmed (pid=$controller), check $LOG" >&2
+            return 1
+        fi
+        sleep 0.1 2>/dev/null || sleep 1
+        attempts=$((attempts + 1))
+    done
 }
 
 case "${1:-status}" in
     start)
-        start_akars
+        start_akars || exit 1
         ;;
     stop)
         stop_akars || exit 1
         ;;
     restart)
         stop_akars || exit 1
-        start_akars
+        start_akars || exit 1
         ;;
     status)
         if running; then

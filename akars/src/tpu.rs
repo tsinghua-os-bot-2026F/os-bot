@@ -685,6 +685,7 @@ mod imp {
             Ok((forward_us, postprocess_us))
         }
 
+        #[cfg(feature = "imaging")]
         pub fn detect_image(
             &mut self,
             image: &[u8],
@@ -695,6 +696,7 @@ mod imp {
             Ok(dets)
         }
 
+        #[cfg(feature = "imaging")]
         pub fn detect_image_timed(
             &mut self,
             image: &[u8],
@@ -1031,6 +1033,7 @@ mod imp {
             ))
         }
 
+        #[cfg(feature = "imaging")]
         pub fn detect_image(
             &mut self,
             _image: &[u8],
@@ -1042,6 +1045,7 @@ mod imp {
             ))
         }
 
+        #[cfg(feature = "imaging")]
         pub fn detect_image_timed(
             &mut self,
             _image: &[u8],

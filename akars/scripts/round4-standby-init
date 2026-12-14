@@ -1,2 +1,5 @@
 #!/bin/sh
 echo '[boot] Offline standby. Start akars manually.'
+if [ -x /root/warmup.sh ] && [ ! -e /root/disable-warmup ]; then
+    setsid nohup /bin/sh /root/warmup.sh </dev/null >/dev/null 2>&1 &
+fi

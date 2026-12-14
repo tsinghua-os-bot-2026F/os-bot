@@ -1,0 +1,44 @@
+{
+  "measured": {
+    "camera": {"height_mm": 40.0, "forward_mm": 30.0, "left_mm": 0.0},
+    "front_edge_forward_mm": 30.0,
+    "ball_diameter_mm": 60.0,
+    "grab_camera_forward_mm": 115.0,
+    "grab_distance_approximate": true,
+    "grab_left_mm": 0.0,
+    "grab_forward_mm": 145.0,
+    "deposit_rim_mm": null,
+    "camera_mount_unchanged": true
+  },
+  "image_reference": {
+    "directory": "docs/image-1",
+    "resolution_px": [640, 360],
+    "origin": "camera_ground_projection",
+    "targets": {"B": "ball_center", "K": "bucket_center"},
+    "columns": ["file", "forward_mm", "left_mm", "center_u_px", "bottom_v_px", "width_px", "height_px"],
+    "ball_samples": [
+      ["B30-00.jpg", 300, 0, 327, 255, 110, null],
+      ["B60--30-box.jpg", 600, 300, 81, 216, 50, 50],
+      ["B60-0-box.jpg", 600, 0, 334, 222, 60, 55],
+      ["B60-30-box.jpg", 600, -300, 568, 221, 52, 51],
+      ["B120--30-box.jpg", 1200, 300, 209.5, 205, 29, 29],
+      ["B120-0-box.jpg", 1200, 0, 330, 207, 32, 29],
+      ["B120-30-box.jpg", 1200, -300, 456, 208, 30, 28]
+    ],
+    "bucket_samples": [
+      ["K90--30.jpg", 900, 300, 166.5, 214, 190, 190],
+      ["K90.jpg", 900, 0, 329.5, 215, 180, 177],
+      ["K90-30.jpg", 900, -300, 489.5, 218, 188, 186]
+    ],
+    "grab_reference": {"file": "Bgood.jpg", "box_file": "Bgood-box.jpg", "edges_u_px": [62, 610], "clipped_top_and_bottom": true, "use_for_distance_fit": false},
+    "deposit_reference": {"file": "Kmin.jpg", "visible_rim": false, "distance_known": false}
+  },
+  "assumptions": {"square_pixels": true, "pitch_absorbed_in_cy": true},
+  "estimates": {
+    "camera": {"fx": 488.0, "fy": 488.0, "cx": 329.0, "cy": 189.0, "pitch_deg": 0.0},
+    "bucket_apparent_size": {"bucket_diameter_mm": 330.0, "bucket_height_mm": 340.0}
+  },
+  "firmware": {"wheel_diameter_mm": 62.0, "wheel_base_mm": 175.0, "ppr": 4680},
+  "wheel_check": {"source": "wheels-20261214.json", "encoder_left_sign": -1, "encoder_right_sign": 1, "wheel_base_mm": null, "calibrated": false},
+  "reference_run": "hunt-gaCMMh"
+}

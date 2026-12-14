@@ -1,0 +1,74 @@
+{
+  "analysis_date": "2026-12-14",
+  "source": "user_terminal_transcript",
+  "method": "hand_pushed",
+  "firmware_reference": "aka00-20261213.json",
+  "ppr_assumed": 4680,
+  "columns": ["left_counter", "right_counter"],
+  "nominal_steps": [[800, 0], [-800, 0], [800, 0], [0, 90], [0, -90], [0, 90]],
+  "nominal_step_columns": ["distance_mm", "angle_deg"],
+  "runs": [
+    {
+      "id": "wheels-cIPdei",
+      "counters": [[-38566, 43021], [-57514, 62020], [-38384, 42755], [-57271, 61690], [-54729, 64209], [-57945, 61264], [-54654, 62996]]
+    },
+    {
+      "id": "wheels-cMDbgm",
+      "counters": [[-54734, 62958], [-73911, 81795], [-54810, 63111], [-73887, 81849], [-70303, 84454], [-72362, 81424], [-69970, 84257]]
+    },
+    {
+      "id": "wheels-cEHOah",
+      "interrupted_before_step": 4,
+      "counters": [[-69970, 84258], [-89226, 103427], [-70220, 84119], [-89240, 103288]]
+    },
+    {
+      "id": "wheels-kKANiD",
+      "counters": [[-89331, 99029], [-108506, 117788], [-89756, 98775], [-108692, 117710], [-105516, 119859], [-108318, 116578], [-105181, 119599]]
+    }
+  ],
+  "straight_fit": {
+    "count": 12,
+    "sign_consistent_count": 12,
+    "median_abs_ticks": {"left": 19048.5, "right": 18967.0},
+    "median_mm_per_tick": {"left": 0.041998151605, "right": 0.042178640648},
+    "shared_mm_per_tick": 0.042088396126,
+    "median_imbalance_pct": 1.0866,
+    "max_imbalance_pct": 2.2072,
+    "leave_one_run_out": {
+      "shared": {"center_mae_mm": 4.617, "center_max_abs_error_mm": 8.703, "mean_abs_wheel_difference_mm": 8.933},
+      "independent": {"center_mae_mm": 4.620, "center_max_abs_error_mm": 8.696, "mean_abs_wheel_difference_mm": 11.661}
+    }
+  },
+  "turn_check": {
+    "count": 9,
+    "sign_consistent_count": 9,
+    "median_imbalance_pct": 16.8804,
+    "max_imbalance_pct": 62.0745,
+    "max_imbalance_step": ["wheels-cIPdei", 6],
+    "diagnostic_scale": "independent_median_mm_per_tick",
+    "implied_base_mm_by_run_steps_4_to_6": {
+      "wheels-cIPdei": [135.605, 165.064, 134.498],
+      "wheels-cMDbgm": [165.774, 136.412, 140.026],
+      "wheels-kKANiD": [142.621, 163.017, 164.993]
+    },
+    "median_implied_base_mm": 142.621,
+    "max_relative_deviation_pct": 16.234,
+    "allowed_relative_deviation_pct": 8.0,
+    "consistent": false,
+    "accepted_for_wheel_base": 0,
+    "wheel_base_mm": null
+  },
+  "observation_candidate": {
+    "base_profile": "target/round6/field-20261213/04-map-observe.toml",
+    "base_sha256": "a17618631e3b3d0c4bf61e15873aa489f8f4b3f194c50586873077a404e79af1",
+    "local_profile": "target/round6/field-20261214/04-map-observe.toml",
+    "wheel_base_is_placeholder": true,
+    "sections": {
+      "chassis": {"encoder_left_sign": -1, "encoder_right_sign": 1, "wheel_diameter_mm": 62.698674},
+      "motor": {"ppr": 4680},
+      "localization": {"left_scale": 1.0, "right_scale": 1.0, "calibrated": false},
+      "camera": {"calibrated": false},
+      "world_map": {"observe_only": true}
+    }
+  }
+}

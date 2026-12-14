@@ -8,11 +8,16 @@ edition = "2021"
 # cargo from walking up into the enclosing repo when the tree is nested.
 [workspace]
 
+[features]
+default = ["web", "imaging"]
+web = ["dep:axum", "dep:tokio"]
+imaging = ["dep:image"]
+
 [dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 serde = { version = "1.0.228", features = ["derive"] }
-tokio = { version = "1.52.3", features = ["net", "rt-multi-thread", "time"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tokio = { version = "1.52.3", features = ["net", "rt-multi-thread", "time"], optional = true }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
 zune-core = "0.5"
 zune-jpeg = "0.5"
 toml = "0.8"
@@ -22,3 +27,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+strip = true
+
+[profile.release.package."*"]
+opt-level = "s"

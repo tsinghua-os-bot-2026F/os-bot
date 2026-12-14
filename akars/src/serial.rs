@@ -98,6 +98,26 @@ impl SerialPort {
         }
     }
 
+    /// Non-blockingly discard stale RX bytes up to `max_bytes`.
+    /// Required on StarryOS where `tcflush(TCIFLUSH)` returns `ENOTTY` (no-op).
+    pub fn drain_rx(&mut self, max_bytes: usize) -> io::Result<usize> {
+        self.flush_rx();
+        let mut discarded = 0usize;
+        while discarded < max_bytes {
+            let chunk = (max_bytes - discarded).min(self.rx_buf.len());
+            match self.file.read(&mut self.rx_buf[..chunk]) {
+                Ok(0) => break,
+                Ok(n) => discarded += n,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        self.rx_pos = 0;
+        self.rx_len = 0;
+        Ok(discarded)
+    }
+
     /// Discard both RX and TX FIFOs. Use ONLY during initial port open/reset, never after async TX writes.
     pub fn flush_io(&mut self) {
         self.rx_pos = 0;

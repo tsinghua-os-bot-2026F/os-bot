@@ -25,4 +25,8 @@ export CXX="${CXX:-$AKARS_CXX}"
 export AR="${AR:-$AKARS_AR}"
 
 cd "$AKARS_ROOT"
-exec cargo build --release --target "$AKARS_TARGET" "$@"
+EXTRA_ARGS=()
+if [ "${AKARS_RACE:-0}" = "1" ]; then
+  EXTRA_ARGS+=(--no-default-features)
+fi
+exec cargo build --release --target "$AKARS_TARGET" "${EXTRA_ARGS[@]}" "$@"

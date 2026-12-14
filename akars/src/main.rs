@@ -2,12 +2,15 @@ use akars::arm::Arm;
 use akars::camera::UsbCamera;
 use akars::config::{self, DEFAULT_CONFIG_PATH};
 use akars::motor::{Motor, MotorConfig};
-use akars::robot::{install_signal_handlers, run_tennis_hunter, RobotConfig};
+use akars::robot::{install_signal_handlers, run_tennis_hunter, stop_requested, RobotConfig};
 use akars::tpu::{open_model, InferenceConfig};
+#[cfg(feature = "web")]
 use akars::web::{serve, WebConfig};
 use std::env;
+#[cfg(feature = "web")]
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug)]
 struct Cli {
@@ -24,6 +27,7 @@ struct Cli {
 
 /// Arguments for the standalone TPU inference test: run a model on a single
 /// image file and write an annotated result image.
+#[cfg(feature = "imaging")]
 #[derive(Debug)]
 struct DetectCli {
     model: PathBuf,
@@ -37,6 +41,7 @@ struct DetectCli {
 /// Arguments for the camera capture test: grab a single frame and save it,
 /// discarding the first few frames so the sensor's exposure/white-balance can
 /// settle (warm up).
+#[cfg(feature = "imaging")]
 #[derive(Debug)]
 struct CaptureCli {
     burst: u32,
@@ -47,6 +52,15 @@ struct CaptureCli {
     /// `--bucket`:额外跑一遍桶色检测,用来对着真桶标定颜色/距离,不用开整车。
     bucket: bool,
     config: PathBuf,
+}
+
+/// Lightweight camera pre-initialization command (`akars camera-warm`) that triggers
+/// the kernel's one-time USB VBUS bring-up + UVC session cache before a match starts.
+#[derive(Debug)]
+struct CameraWarmCli {
+    camera: String,
+    config: PathBuf,
+    prepare: bool,
 }
 
 /// Arguments for full pre-match hardware & model self-check (`akars selfcheck`).
@@ -85,6 +99,7 @@ struct MotorTestCli {
     motor: String,
     speed: i32,
     config: PathBuf,
+    check_only: bool,
 }
 
 #[derive(Debug)]
@@ -99,8 +114,14 @@ struct EncoderProbeCli {
 #[derive(Debug)]
 enum Command {
     Hunt(Cli),
+    MapObserve(Cli),
+    MapCheck(PathBuf),
+    CameraWarm(CameraWarmCli),
+    #[cfg(feature = "web")]
     Serve(WebConfig),
+    #[cfg(feature = "imaging")]
     Detect(DetectCli),
+    #[cfg(feature = "imaging")]
     Capture(CaptureCli),
     ArmTest(ArmTestCli),
     EncoderProbe(EncoderProbeCli),
@@ -124,6 +145,7 @@ impl Default for Cli {
     }
 }
 
+#[cfg(feature = "imaging")]
 impl Default for DetectCli {
     fn default() -> Self {
         Self {
@@ -137,6 +159,7 @@ impl Default for DetectCli {
     }
 }
 
+#[cfg(feature = "imaging")]
 impl Default for CaptureCli {
     fn default() -> Self {
         Self {
@@ -147,6 +170,16 @@ impl Default for CaptureCli {
             warmup: 30,
             bucket: false,
             config: PathBuf::from(DEFAULT_CONFIG_PATH),
+        }
+    }
+}
+
+impl Default for CameraWarmCli {
+    fn default() -> Self {
+        Self {
+            camera: "/dev/cvi-usb-camera0".to_string(),
+            config: PathBuf::from(DEFAULT_CONFIG_PATH),
+            prepare: false,
         }
     }
 }
@@ -183,6 +216,7 @@ impl Default for ArmTestCli {
 }
 
 fn main() {
+    let proc_start = Instant::now();
     let command = match parse_cli(env::args().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -193,10 +227,34 @@ fn main() {
     };
 
     match command {
+        Command::MapCheck(path) => match config::checked(&path) {
+            Ok(cfg) if cfg.mapping() => eprintln!(
+                "[map] observe_only={} calibrated={} smart_ready={}",
+                cfg.world_map.observe_only,
+                cfg.localization.calibrated && cfg.camera.calibrated,
+                cfg.smart()
+            ),
+            other => {
+                eprintln!(
+                    "[map] invalid or disabled map configuration: {:?}",
+                    other.err()
+                );
+                std::process::exit(2);
+            }
+        },
+        Command::MapObserve(cli) => {
+            install_signal_handlers();
+            if let Err(error) = run_map_observe(cli) {
+                eprintln!("[observe] {error}");
+                std::process::exit(1);
+            }
+        }
+        Command::CameraWarm(cli) => run_camera_warm(cli, proc_start),
         Command::Hunt(cli) => {
             install_signal_handlers();
-            run_hunt(cli);
+            run_hunt(cli, proc_start);
         }
+        #[cfg(feature = "web")]
         Command::Serve(web) => {
             config::init(config::load(&web.config_path));
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -208,7 +266,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        #[cfg(feature = "imaging")]
         Command::Detect(cli) => run_detect(cli),
+        #[cfg(feature = "imaging")]
         Command::Capture(cli) => run_capture(cli),
         Command::ArmTest(cli) => run_armtest(cli),
         Command::EncoderProbe(cli) => {
@@ -606,6 +666,7 @@ fn run_armtest(cli: ArmTestCli) {
 fn run_motortest(cli: MotorTestCli) {
     use std::time::{Duration, Instant};
 
+    install_signal_handlers();
     config::init(config::load(&cli.config));
     let motor_file = config::get().motor;
     let motor_config = MotorConfig {
@@ -623,6 +684,10 @@ fn run_motortest(cli: MotorTestCli) {
         }
     };
 
+    if cli.check_only {
+        eprintln!("[motortest] INIT and CONFIG acknowledged, check only, no drive commands");
+        return;
+    }
     let speed = cli.speed.clamp(1, 100);
     // 每 100ms 重发目标转速(与主循环同模式):ESP32 锁存目标值,重发只是保险,
     // 同时避开“发一次就被看门狗/自动复位吐掉”的歧义。相位名先打出来,方便
@@ -640,6 +705,12 @@ fn run_motortest(cli: MotorTestCli) {
         );
         let until = Instant::now() + dur;
         while Instant::now() < until {
+            if akars::robot::stop_requested() {
+                motor.brake();
+                motor.standby();
+                eprintln!("[motortest] interrupted, BRAKE and STOP requested");
+                return;
+            }
             match label {
                 "FORWARD" => motor.drive(speed, speed),
                 "BRAKE" => motor.brake(),
@@ -657,6 +728,7 @@ fn parse_motortest_cli(args: impl Iterator<Item = String>) -> Result<MotorTestCl
         motor: "/dev/ttyS1".to_string(),
         speed: 20,
         config: PathBuf::from(DEFAULT_CONFIG_PATH),
+        check_only: false,
     };
     let mut args = args.peekable();
 
@@ -666,6 +738,7 @@ fn parse_motortest_cli(args: impl Iterator<Item = String>) -> Result<MotorTestCl
                 print_motortest_usage();
                 std::process::exit(0);
             }
+            "--check-only" => cli.check_only = true,
             "--motor" => cli.motor = take_value(&mut args, "--motor")?,
             "--config" => cli.config = PathBuf::from(take_value(&mut args, "--config")?),
             "--speed" => {
@@ -684,13 +757,149 @@ fn parse_motortest_cli(args: impl Iterator<Item = String>) -> Result<MotorTestCl
 
 fn print_motortest_usage() {
     eprintln!(
-        "Usage: akars motortest [--motor DEV] [--speed N] [--config PATH]\n\nRuns timed drive/brake/reverse phases straight through the motor protocol\nso wheel direction can be observed with the car lifted. The car MOVES if\nit is on the ground: lift the wheels first.\n\nDefaults:\n  --motor /dev/ttyS1\n  --speed 20\n  --config /root/akars.toml"
+        "Usage: akars motortest [--check-only] [--motor DEV] [--speed N] [--config PATH]\n\nLift the wheels first. --check-only sends INIT, CONFIG and RESET without driving.\nWithout --check-only this runs timed drive/brake/reverse phases.\n\nDefaults:\n  --motor /dev/ttyS1\n  --speed 20\n  --config /root/akars.toml"
     );
 }
 
-fn run_hunt(cli: Cli) {
-    config::init(config::load(&cli.config));
-    let camera = match UsbCamera::open(&cli.camera) {
+fn run_map_observe(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let cfg = config::checked(&cli.config)?;
+    if !cfg.mapping() {
+        return Err("map-observe needs an enabled mapping profile".into());
+    }
+    config::init(cfg);
+    let frame_count = cli.frames.unwrap_or(200);
+    if !(1..=100000).contains(&frame_count) {
+        return Err("expected 1..100000 frames".into());
+    }
+    let camera = UsbCamera::open(&cli.camera)?;
+    let model = open_model(&cli.model)?;
+    let encoders = akars::motor::EncoderReader::open(&cli.motor)?;
+    let inference = InferenceConfig {
+        classes_num: cli.classes,
+        confidence_threshold: cli.conf,
+        iou_threshold: cli.iou,
+    };
+    akars::robot::observe_map(camera, model, encoders, inference, frame_count)
+}
+
+fn run_camera_warm(cli: CameraWarmCli, proc_start: Instant) {
+    let open_start = Instant::now();
+    let mut camera = match UsbCamera::open(&cli.camera) {
+        Ok(camera) => camera,
+        Err(err) => {
+            eprintln!("[camera-warm] failed to open {}: {err}", cli.camera);
+            std::process::exit(1);
+        }
+    };
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+    let info = camera.info();
+    let prepare_ms = if cli.prepare {
+        let cfg = config::load(&cli.config);
+        let mut chassis = cfg.chassis;
+        // Do not hold an mmap lease during warmup; only warm exposure/WB in the kernel session.
+        chassis.camera_mmap = false;
+        let prep_start = Instant::now();
+        if let Err(err) = camera.prepare(&chassis) {
+            eprintln!("[camera-warm] prepare warning: {err}");
+        }
+        prep_start.elapsed().as_secs_f64() * 1000.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[boot-timing] stage=camera-warm total={:.1}ms open={:.1}ms prepare={:.1}ms {}x{} connected={}",
+        proc_start.elapsed().as_secs_f64() * 1000.0,
+        open_ms,
+        prepare_ms,
+        info.width,
+        info.height,
+        info.connected,
+    );
+}
+
+fn run_hunt(cli: Cli, boot_start: Instant) {
+    let cfg_start = Instant::now();
+    let cfg = match config::checked(&cli.config) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "[config] {}: {error}; refusing motion",
+                cli.config.display()
+            );
+            std::process::exit(2);
+        }
+    };
+    if cfg.world_map.enabled && !cfg.world_map.observe_only && !cfg.smart() {
+        eprintln!(
+            "[map] smart mode needs validated wheel and camera calibration and grab verification"
+        );
+        std::process::exit(2);
+    }
+    eprintln!("[config] loaded {}", cli.config.display());
+    config::init(cfg);
+    let cfg_ms = cfg_start.elapsed().as_secs_f64() * 1000.0;
+
+    // 1) Open motor UART early so its 100ms post-open settle runs concurrently with camera/TPU init.
+    let motor_open_start = Instant::now();
+    let motor_file = config::get().motor;
+    let motor_config = MotorConfig {
+        device: cli.motor.clone(),
+        speed_scale: motor_file.speed_scale,
+        min_speed: motor_file.min_speed,
+        ppr: motor_file.ppr,
+        pwm_freq: motor_file.pwm_freq,
+    };
+    let pending_motor = match Motor::open_port(&motor_config) {
+        Ok(pending) => pending,
+        Err(err) => {
+            eprintln!("[motor] failed to open {}: {err}", cli.motor);
+            std::process::exit(1);
+        }
+    };
+    let motor_open_ms = motor_open_start.elapsed().as_secs_f64() * 1000.0;
+
+    // 2) Open arm early and command ready posture so servo travel overlaps with camera/model load.
+    let arm_start = Instant::now();
+    let mut arm = match Arm::open(&cli.arm, 115200) {
+        Ok(arm) => arm,
+        Err(err) => {
+            eprintln!("[arm] failed to open {}: {err}", cli.arm);
+            std::process::exit(1);
+        }
+    };
+    let arm_pre_homed = if stop_requested() {
+        false
+    } else {
+        arm.grab_pos();
+        true
+    };
+    let arm_ms = arm_start.elapsed().as_secs_f64() * 1000.0;
+
+    // 3) Open USB camera and load TPU model concurrently (overlaps any cold 2s USB VBUS wait with model I/O).
+    let io_start = Instant::now();
+    let ((cam_result, cam_open_ms), (model_result, tpu_open_ms)) = std::thread::scope(|scope| {
+        let cam_dev = cli.camera.as_str();
+        let cam_handle = scope.spawn(move || {
+            let t = Instant::now();
+            let res = UsbCamera::open(cam_dev);
+            (res, t.elapsed().as_secs_f64() * 1000.0)
+        });
+        let tpu_start = Instant::now();
+        let model_res = (
+            open_model(&cli.model),
+            tpu_start.elapsed().as_secs_f64() * 1000.0,
+        );
+        let cam_res = cam_handle.join().unwrap_or_else(|_| {
+            (
+                Err(std::io::Error::other("camera init thread panicked")),
+                0.0,
+            )
+        });
+        (cam_res, model_res)
+    });
+    let io_wall_ms = io_start.elapsed().as_secs_f64() * 1000.0;
+
+    let camera = match cam_result {
         Ok(camera) => {
             let info = camera.info();
             eprintln!(
@@ -705,40 +914,36 @@ fn run_hunt(cli: Cli) {
         }
     };
 
-    let model = match open_model(&cli.model) {
+    let model = match model_result {
         Ok(model) => model,
         Err(err) => {
             eprintln!("[tpu] failed to open model {}: {err}", cli.model.display());
             std::process::exit(1);
         }
     };
-    eprintln!("[dbg] model opened, opening motor {} ...", cli.motor);
 
-    let motor_file = config::get().motor;
-    let motor_config = MotorConfig {
-        device: cli.motor.clone(),
-        speed_scale: motor_file.speed_scale,
-        min_speed: motor_file.min_speed,
-        ppr: motor_file.ppr,
-        pwm_freq: motor_file.pwm_freq,
-    };
-    let motor = match Motor::open(&motor_config) {
+    // 4) Finish motor handshake (most/all of 100ms settle already elapsed during step 3).
+    let motor_init_start = Instant::now();
+    let motor = match pending_motor.finish() {
         Ok(motor) => motor,
         Err(err) => {
             eprintln!("[motor] failed to open {}: {err}", cli.motor);
             std::process::exit(1);
         }
     };
-    eprintln!("[dbg] motor opened, opening arm {} ...", cli.arm);
-
-    let arm = match Arm::open(&cli.arm, 115200) {
-        Ok(arm) => arm,
-        Err(err) => {
-            eprintln!("[arm] failed to open {}: {err}", cli.arm);
-            std::process::exit(1);
-        }
-    };
-    eprintln!("[dbg] arm opened, entering tennis hunter ...");
+    let motor_init_ms = motor_init_start.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "[boot-timing] stage=init total={:.1}ms cfg={:.1}ms motor_open={:.1}ms arm={:.1}ms cam_open={:.1}ms tpu={:.1}ms io_wall={:.1}ms motor_init={:.1}ms",
+        boot_start.elapsed().as_secs_f64() * 1000.0,
+        cfg_ms,
+        motor_open_ms,
+        arm_ms,
+        cam_open_ms,
+        tpu_open_ms,
+        io_wall_ms,
+        motor_init_ms,
+    );
+    eprintln!("[dbg] hardware ready, entering tennis hunter ...");
 
     // 抓取/放桶序列跨好几秒,帧数上限会在流程中途把它截断,所以这里不再生效。
     // --frames 仍然接受,让已有的调用方(rootfs test_runner.sh、benchmark)不改也能跑。
@@ -752,11 +957,15 @@ fn run_hunt(cli: Cli) {
             confidence_threshold: cli.conf,
             iou_threshold: cli.iou,
         },
+        boot_start: Some(boot_start),
+        arm_pre_homed,
     };
 
     run_tennis_hunter(camera, model, motor, arm, robot_config);
+    eprintln!("[hunt] controller cleanup complete");
 }
 
+#[cfg(feature = "imaging")]
 fn run_detect(cli: DetectCli) {
     let image = match std::fs::read(&cli.input) {
         Ok(bytes) => bytes,
@@ -809,6 +1018,7 @@ fn run_detect(cli: DetectCli) {
     }
 }
 
+#[cfg(feature = "imaging")]
 fn run_capture(cli: CaptureCli) {
     // 桶色/最小面积的标定同样要看到调好的配置:否则 `capture --bucket` 打出来的
     // 判据和整车实际用的对不上。板端默认路径与其它子命令一致。
@@ -934,6 +1144,7 @@ fn run_capture(cli: CaptureCli) {
     }
 }
 
+#[cfg(feature = "imaging")]
 fn burst_output_path(base: &std::path::Path, burst: u32, index: u32) -> PathBuf {
     if burst <= 1 {
         return base.to_path_buf();
@@ -952,17 +1163,54 @@ fn burst_output_path(base: &std::path::Path, burst: u32, index: u32) -> PathBuf 
 fn parse_cli(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut args = args.peekable();
     match args.peek().map(String::as_str) {
+        Some("map-check") => {
+            args.next();
+            let path = args.next().ok_or("map-check needs a TOML path")?;
+            if args.next().is_some() {
+                return Err("map-check takes only a TOML path".into());
+            }
+            Ok(Command::MapCheck(path.into()))
+        }
+        Some("map-observe") => {
+            args.next();
+            parse_hunt_cli(args).map(Command::MapObserve)
+        }
+        Some("camera-warm") => {
+            args.next();
+            parse_camera_warm_cli(args).map(Command::CameraWarm)
+        }
         Some("serve") => {
             args.next();
-            parse_serve_cli(args).map(Command::Serve)
+            #[cfg(feature = "web")]
+            {
+                parse_serve_cli(args).map(Command::Serve)
+            }
+            #[cfg(not(feature = "web"))]
+            {
+                Err("serve subcommand is disabled in this lean race build (rebuild with --features web)".into())
+            }
         }
         Some("detect") => {
             args.next();
-            parse_detect_cli(args).map(Command::Detect)
+            #[cfg(feature = "imaging")]
+            {
+                parse_detect_cli(args).map(Command::Detect)
+            }
+            #[cfg(not(feature = "imaging"))]
+            {
+                Err("detect subcommand is disabled in this lean race build (rebuild with --features imaging)".into())
+            }
         }
         Some("capture") => {
             args.next();
-            parse_capture_cli(args).map(Command::Capture)
+            #[cfg(feature = "imaging")]
+            {
+                parse_capture_cli(args).map(Command::Capture)
+            }
+            #[cfg(not(feature = "imaging"))]
+            {
+                Err("capture subcommand is disabled in this lean race build (rebuild with --features imaging)".into())
+            }
         }
         Some("armtest") => {
             args.next();
@@ -1180,6 +1428,25 @@ fn parse_hunt_cli(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     Ok(cli)
 }
 
+fn parse_camera_warm_cli(args: impl Iterator<Item = String>) -> Result<CameraWarmCli, String> {
+    let mut cli = CameraWarmCli::default();
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_camera_warm_usage();
+                std::process::exit(0);
+            }
+            "--camera" => cli.camera = take_value(&mut args, "--camera")?,
+            "--config" => cli.config = PathBuf::from(take_value(&mut args, "--config")?),
+            "--prepare" => cli.prepare = true,
+            value => return Err(format!("unknown camera-warm argument: {value}")),
+        }
+    }
+    Ok(cli)
+}
+
+#[cfg(feature = "web")]
 fn parse_serve_cli(args: impl Iterator<Item = String>) -> Result<WebConfig, String> {
     let mut config = WebConfig::default();
     let mut args = args.peekable();
@@ -1209,6 +1476,7 @@ fn parse_serve_cli(args: impl Iterator<Item = String>) -> Result<WebConfig, Stri
     Ok(config)
 }
 
+#[cfg(feature = "imaging")]
 fn parse_detect_cli(args: impl Iterator<Item = String>) -> Result<DetectCli, String> {
     let mut cli = DetectCli::default();
     let mut positional = 0;
@@ -1258,6 +1526,7 @@ fn parse_detect_cli(args: impl Iterator<Item = String>) -> Result<DetectCli, Str
     Ok(cli)
 }
 
+#[cfg(feature = "imaging")]
 fn parse_capture_cli(args: impl Iterator<Item = String>) -> Result<CaptureCli, String> {
     let mut cli = CaptureCli::default();
     let mut positional = 0;
@@ -1314,8 +1583,15 @@ fn take_value(
 }
 
 fn print_usage() {
+    eprintln!("  akars map-check <profile.toml>\n  AKARS_MAP_TRACE=output.csv akars map-observe <model.cvimodel> --config <profile.toml> [--frames N]");
     eprintln!(
-        "Usage:\n  akars [hunt] <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--soak-secs N] [--move-cal]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]\n  akars encoder-probe [DEV] [--no-init] [--watch] [--samples N] [--interval MS]"
+        "Usage:\n  akars [hunt] <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars camera-warm [--camera DEV] [--config PATH] [--prepare]\n  akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--soak-secs N] [--move-cal]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]\n  akars encoder-probe [DEV] [--no-init] [--watch] [--samples N] [--interval MS]"
+    );
+}
+
+fn print_camera_warm_usage() {
+    eprintln!(
+        "Usage: akars camera-warm [--camera DEV] [--config PATH] [--prepare]\n\nPre-initializes /dev/cvi-usb-camera0 so the kernel caches the USB UVC session before a match."
     );
 }
 
@@ -1325,18 +1601,21 @@ fn print_selfcheck_usage() {
     );
 }
 
+#[cfg(feature = "imaging")]
 fn print_capture_usage() {
     eprintln!(
         "Usage: akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n\nOpens and warms up the camera once. With --burst N, writes prefix_0000.jpg etc.\nUse Ctrl-C to end a burst early.\n\nWith --bucket it also runs the bucket-colour detector on that frame and reports the\nblob it would chase, the area ratio (放球阈值 0.90 / 制动阈值 0.70), and the mean\nH/S/V of the coloured pixels — so the colour thresholds can be calibrated against\nthe real bucket without driving the car.\n\nDefaults:\n  --camera /dev/cvi-usb-camera0\n  --out capture.jpg\n  --warmup 30\n  --config /root/akars.toml"
     );
 }
 
+#[cfg(feature = "imaging")]
 fn print_detect_usage() {
     eprintln!(
         "Usage: akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n\nRuns the TPU model on a single image and writes a copy with detection boxes drawn.\n\nDefaults:\n  --out detect_out.jpg\n  --classes 1\n  --conf 0.5\n  --iou 0.5"
     );
 }
 
+#[cfg(feature = "web")]
 fn print_web_usage() {
     eprintln!(
         "Usage: akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n\nDefaults:\n  --listen 0.0.0.0:8080\n  --motor /dev/ttyS1\n  --arm /dev/ttyS2\n  --config /root/akars.toml"
@@ -1369,6 +1648,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "imaging")]
     #[test]
     fn capture_burst_validates_count_and_interval() {
         let parsed = super::parse_capture_cli(
@@ -1441,5 +1721,21 @@ mod tests {
         assert_eq!(scli.motor, "/dev/ttyS1");
         assert!(scli.move_cal);
         assert_eq!(scli.frames, 10);
+
+        let warm = parse_cli(
+            [
+                "camera-warm".to_string(),
+                "--camera".to_string(),
+                "/dev/cvi-usb-camera0".to_string(),
+                "--prepare".to_string(),
+            ]
+            .into_iter(),
+        )
+        .unwrap();
+        let Command::CameraWarm(wcli) = warm else {
+            panic!("expected CameraWarm")
+        };
+        assert_eq!(wcli.camera, "/dev/cvi-usb-camera0");
+        assert!(wcli.prepare);
     }
 }

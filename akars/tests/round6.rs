@@ -1,0 +1,1530 @@
+use akars::{
+    bucket::{BucketVision, FrameView},
+    camera::PlanarFormat,
+    config::{self, Config, ScanMode, Strategy},
+    detector::{Box2d, Detection},
+    frame_feed::Stamp,
+    geometry::{Kind, Measurement, Point, Pose},
+    navigation::{Guidance, Navigation, Sightings, Spatial},
+    odometry::{Alignment, Localizer, Quality},
+    planner::{shift_clear, Planner},
+    world_map::{Observation, State, WorldMap},
+};
+use std::{
+    f32::consts::{FRAC_PI_2, PI},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+fn profile() -> Config {
+    let mut cfg = config::checked(Path::new("profiles/05-map-smart.toml")).unwrap();
+    cfg.localization.calibrated = true;
+    cfg.camera.calibrated = true;
+    cfg.world_map.ball_confirm_frames = 1;
+    cfg.world_map.bucket_confirm_frames = 1;
+    assert!(cfg.smart());
+    cfg
+}
+
+fn point(forward: f32, left: f32) -> Point {
+    Point { forward, left }
+}
+fn at(start: Instant, ms: u64) -> Instant {
+    start + Duration::from_millis(ms)
+}
+fn observation(forward: f32, left: f32, source: usize) -> Observation {
+    Observation {
+        measurement: Measurement {
+            local: point(forward, left),
+            error_mm: 24.,
+            confidence: 0.95,
+        },
+        source,
+        width: 34000. / forward.hypot(left).max(1.),
+    }
+}
+fn batch(map: &mut WorldMap, kind: Kind, points: &[(f32, f32)], now: Instant, cfg: &Config) {
+    let list: Vec<_> = points
+        .iter()
+        .enumerate()
+        .map(|(index, (forward, left))| observation(*forward, *left, index))
+        .collect();
+    map.observe(kind, &list, Pose::default(), now, cfg);
+}
+
+#[test]
+fn profiles_fail_closed_without_calibration_and_preserve_base_controller() {
+    let base = config::checked(Path::new("profiles/01-safe-baseline.toml")).unwrap();
+    let observe = config::checked(Path::new("profiles/04-map-observe.toml")).unwrap();
+    let smart = config::checked(Path::new("profiles/05-map-smart.toml")).unwrap();
+    assert!(!base.mapping() && !base.smart());
+    assert!(observe.mapping() && observe.world_map.observe_only && !observe.smart());
+    assert!(smart.mapping() && !smart.world_map.observe_only && !smart.smart());
+    assert_eq!(base.chassis, observe.chassis);
+    assert_eq!(base.grab, observe.grab);
+    assert_eq!(base.arm, observe.arm);
+    assert_eq!(base.bucket, observe.bucket);
+    assert_eq!(base.motor, observe.motor);
+    let mut cfg = profile();
+    cfg.arm.grab_verify = false;
+    assert!(!cfg.smart());
+    cfg = profile();
+    cfg.camera.fx = f32::NAN;
+    assert!(!cfg.smart());
+    cfg = profile();
+    cfg.world_map.ball_merge_radius_mm = -1.;
+    assert!(!cfg.smart());
+}
+
+#[test]
+fn pose_transform_and_time_alignment_across_pi() {
+    let origin = Pose {
+        position: point(500., 300.),
+        heading: 30_f32.to_radians(),
+    };
+    let target = origin.project(Point::polar(1000., 20_f32.to_radians()));
+    let (distance, angle) = Pose {
+        position: point(900., 600.),
+        heading: 120_f32.to_radians(),
+    }
+    .relative(target);
+    assert!((distance - 525.5).abs() < 1. && (angle.to_degrees() + 57.52).abs() < 0.5);
+    let mut before = origin;
+    before.heading = 179_f32.to_radians();
+    let mut after = origin;
+    after.heading = -179_f32.to_radians();
+    assert!((before.interpolate(after, 0.5).heading.abs() - PI).abs() < 0.001);
+    let cfg = profile();
+    let mut local = Localizer::default();
+    let now = Instant::now();
+    local.sample((0, 0), now, false, &cfg);
+    local.sample((2400, 2400), at(now, 100), true, &cfg);
+    assert!((local.pose_at(at(now, 50), &cfg).unwrap().position.forward - 50.).abs() < 1.);
+    assert!(local.pose_at(at(now, 140), &cfg).is_none());
+    assert_eq!(local.quality(at(now, 110), &cfg), Quality::Good);
+    assert_eq!(local.quality(at(now, 250), &cfg), Quality::Limited);
+    assert_eq!(local.quality(at(now, 400), &cfg), Quality::Lost);
+}
+
+#[test]
+fn odometry_straight_reverse_rotation_rectangle_and_discontinuities() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut local = Localizer::default();
+    let tick = PI * cfg.chassis.wheel_diameter_mm / cfg.motor.ppr as f32;
+    let mut left = 0;
+    let mut right = 0;
+    let mut elapsed = 0;
+    local.sample((0, 0), now, false, &cfg);
+    let mut segment = |distance: f32, angle: f32| {
+        let dl = ((distance - angle * cfg.chassis.wheel_base_mm * 0.5) / tick / 10.).round() as i32;
+        let dr = ((distance + angle * cfg.chassis.wheel_base_mm * 0.5) / tick / 10.).round() as i32;
+        for _ in 0..10 {
+            left += dl;
+            right += dr;
+            elapsed += 70;
+            local.sample((left, right), at(now, elapsed), true, &cfg);
+        }
+        local.odom.pose()
+    };
+    assert!((segment(500., 0.).position.forward - 500.).abs() < 1.);
+    assert!(segment(-500., 0.).position.forward.abs() < 1.);
+    assert!((segment(1000., 0.).position.forward - 1000.).abs() < 1.);
+    assert!(segment(-1000., 0.).position.forward.abs() < 1.);
+    for angle in [FRAC_PI_2, -FRAC_PI_2, PI, 2. * PI] {
+        assert!((segment(0., angle).heading.cos() - angle.cos()).abs() < 0.01);
+        assert!(segment(0., -angle).heading.abs() < 0.01);
+    }
+    for distance in [1000., 500., 1000., 500.] {
+        segment(distance, 0.);
+        segment(0., FRAC_PI_2);
+    }
+    assert!(local.odom.pose().position.distance(Point::default()) < 15.);
+    assert_eq!(local.resets, 0);
+    local.sample((i32::MAX, 0), at(now, elapsed + 20), true, &cfg);
+    assert_eq!(local.resets, 1);
+    assert_eq!(local.quality(at(now, elapsed + 21), &cfg), Quality::Lost);
+}
+
+#[test]
+fn ground_projection_scale_offset_clipping_and_mismatched_estimates() {
+    let mut camera = profile().camera;
+    camera.pitch_deg = 0.;
+    camera.fx = 500.;
+    camera.fy = 500.;
+    camera.height_mm = 150.;
+    camera.forward_mm = 40.;
+    camera.left_mm = -5.;
+    camera.yaw_deg = 5.;
+    let ball = Box2d {
+        x: 320.,
+        y: 238.5,
+        w: 33.,
+        h: 33.,
+    };
+    let expected = Pose {
+        position: point(40., -5.),
+        heading: 5_f32.to_radians(),
+    }
+    .project(point(1000., 0.));
+    assert!(
+        camera
+            .measure(Kind::Ball, ball, 640, 360, 0.95)
+            .unwrap()
+            .local
+            .distance(expected)
+            < 1.
+    );
+    let bucket = Box2d {
+        x: 320.,
+        y: 180. + 75000. / 880. - 62.5,
+        w: 120.,
+        h: 125.,
+    };
+    assert!(
+        camera
+            .measure(Kind::Bucket, bucket, 640, 360, 0.95)
+            .unwrap()
+            .local
+            .distance(expected)
+            < 1.
+    );
+    assert!(camera
+        .measure(Kind::Ball, Box2d { x: 5., ..ball }, 640, 360, 0.97)
+        .is_none());
+    assert!(camera
+        .measure(Kind::Ball, Box2d { y: 189., ..ball }, 640, 360, 0.97)
+        .is_none());
+    assert!(camera
+        .measure(Kind::Ball, Box2d { y: 345., ..ball }, 640, 360, 0.97)
+        .is_some());
+    assert!(camera.measure(Kind::Ball, ball, 640, 480, 0.95).is_none());
+    camera.ground_h = [0., 0., 75000., -150., 0., 48000., 0., 1., -180.];
+    assert!(
+        camera
+            .measure(Kind::Ball, ball, 640, 360, 0.95)
+            .unwrap()
+            .local
+            .distance(expected)
+            < 1.
+    );
+}
+
+#[test]
+fn bucket_with_visible_base_and_mild_top_crop_needs_matching_width_and_ground() {
+    let mut camera = profile().camera;
+    camera.pitch_deg = 0.;
+    camera.height_mm = 80.;
+    camera.fx = 500.;
+    camera.fy = 500.;
+    camera.bucket_diameter_mm = 240.;
+    camera.bucket_height_mm = 280.;
+    let bottom = 180. + 40000. / (500. - 120.);
+    let bounds = Box2d {
+        x: 320.,
+        y: bottom * 0.5,
+        w: 240.,
+        h: bottom,
+    };
+    let sample = camera
+        .map_measurement(Kind::Bucket, bounds, 640, 360, 0.95)
+        .unwrap();
+    assert!((sample.local.forward - 500. - camera.forward_mm).abs() < 1.);
+    assert!(sample.confidence < 0.8 && sample.error_mm > 55.);
+    for bad in [
+        Box2d { x: 120., ..bounds },
+        Box2d {
+            y: 110.,
+            h: 220.,
+            ..bounds
+        },
+        Box2d {
+            y: 180.,
+            h: 360.,
+            ..bounds
+        },
+        Box2d { w: 380., ..bounds },
+    ] {
+        assert!(camera
+            .map_measurement(Kind::Bucket, bad, 640, 360, 0.95)
+            .is_none());
+    }
+    assert!(camera
+        .map_measurement(Kind::Ball, bounds, 640, 360, 0.95)
+        .is_none());
+}
+
+#[test]
+fn missed_visible_frame_breaks_initial_confirmation_streak() {
+    let mut cfg = profile();
+    cfg.world_map.ball_confirm_frames = 3;
+    let mut world = WorldMap::default();
+    let start = Instant::now();
+    for sequence in 0..6 {
+        let time = at(start, sequence * 50);
+        world.begin_frame(time, &cfg);
+        let points: &[(f32, f32)] = if sequence == 2 { &[] } else { &[(850., 0.)] };
+        batch(&mut world, Kind::Ball, points, time, &cfg);
+        assert_eq!(world.get(1).unwrap().eligible(time, &cfg), sequence == 5);
+    }
+}
+
+#[test]
+fn crowded_targets_keep_both_ids_when_the_closest_pair_is_ambiguous() {
+    let cfg = profile();
+    let now = Instant::now();
+    for kind in [Kind::Ball, Kind::Bucket] {
+        let distance = if kind == Kind::Ball { 80. } else { 135. };
+        for reverse in [true, false] {
+            let mut world = WorldMap::default();
+            batch(&mut world, kind, &[(850., 0.), (850., distance)], now, &cfg);
+            let next = at(now, 50);
+            world.begin_frame(next, &cfg);
+            let mut positions = [(850., -0.61 * distance), (850., 0.39 * distance)];
+            if reverse {
+                positions.reverse();
+            }
+            batch(&mut world, kind, &positions, next, &cfg);
+            assert_eq!(world.objects().count(), 2);
+            assert_eq!(world.get(1).unwrap().source, Some(usize::from(reverse)));
+            assert_eq!(world.get(2).unwrap().source, Some(usize::from(!reverse)));
+        }
+    }
+}
+
+#[test]
+fn a_jump_requires_repeated_evidence_and_lost_targets_wait_for_reconfirmation() {
+    let mut cfg = profile();
+    cfg.world_map.ball_confirm_frames = 3;
+    let mut spatial = Spatial::default();
+    spatial.quality = Quality::Good;
+    let now = Instant::now();
+    let observe = |spatial: &mut Spatial, sequence: u64, samples: &[(f32, f32)]| {
+        let time = at(now, sequence * 50);
+        spatial.world.begin_frame(time, &cfg);
+        batch(&mut spatial.world, Kind::Ball, samples, time, &cfg);
+        spatial.decide(Kind::Ball, false, time, &cfg)
+    };
+    for sequence in 0..3 {
+        observe(&mut spatial, sequence, &[(800., 0.)]);
+    }
+    assert_eq!(spatial.plan.locked, Some(1));
+    assert_eq!(observe(&mut spatial, 3, &[(884., 0.)]), Guidance::Hold);
+    assert_eq!(spatial.world.get(1).unwrap().position, point(800., 0.));
+    assert_eq!(observe(&mut spatial, 4, &[(800., 0.)]), Guidance::Visual(0));
+    for sequence in 5..8 {
+        observe(&mut spatial, sequence, &[(884., 0.)]);
+    }
+    assert_eq!(spatial.plan.locked, Some(1));
+    assert!(spatial.world.get(1).unwrap().position.forward > 875.);
+    for sequence in 8..14 {
+        observe(&mut spatial, sequence, &[]);
+    }
+    assert_eq!(spatial.world.get(1).unwrap().state, State::Lost);
+    assert_eq!(observe(&mut spatial, 14, &[(884., 0.)]), Guidance::Hold);
+    observe(&mut spatial, 15, &[(884., 0.)]);
+    assert_eq!(
+        observe(&mut spatial, 16, &[(884., 0.)]),
+        Guidance::Visual(0)
+    );
+    assert_eq!(spatial.plan.locked, Some(1));
+}
+
+#[test]
+fn three_balls_two_buckets_keep_ids_after_spin_move_and_reorder() {
+    let cfg = profile();
+    let mut world = WorldMap::default();
+    let now = Instant::now();
+    batch(
+        &mut world,
+        Kind::Ball,
+        &[(800., 0.), (800., 76.), (1300., -100.)],
+        now,
+        &cfg,
+    );
+    batch(
+        &mut world,
+        Kind::Bucket,
+        &[(810., 500.), (1510., -320.)],
+        now,
+        &cfg,
+    );
+    let original: Vec<_> = world.objects().copied().collect();
+    assert_eq!(original.len(), 5);
+    let pose = Pose {
+        position: point(180., 220.),
+        heading: FRAC_PI_2,
+    };
+    world.begin_frame(at(now, 200), &cfg);
+    for kind in [Kind::Ball, Kind::Bucket] {
+        let samples: Vec<_> = original
+            .iter()
+            .rev()
+            .filter(|item| item.kind == kind)
+            .enumerate()
+            .map(|(index, item)| {
+                let (range, bearing) = pose.relative(item.position);
+                let local = Point::polar(range, bearing);
+                observation(local.forward + 3., local.left - 2., index)
+            })
+            .collect();
+        world.observe(kind, &samples, pose, at(now, 200), &cfg);
+    }
+    assert_eq!(world.objects().count(), 5);
+    for item in original {
+        let next = world.get(item.id).unwrap();
+        assert!(next.position.distance(item.position) < 5.);
+        assert_eq!(next.observations, 2);
+    }
+    assert_eq!(world.get(1).unwrap().source, Some(2));
+    assert_eq!(world.get(2).unwrap().source, Some(1));
+    world.begin_frame(at(now, 46000), &cfg);
+    assert_eq!(world.objects().count(), 2);
+    world.begin_frame(at(now, 301000), &cfg);
+    assert_eq!(world.objects().count(), 0);
+}
+
+#[test]
+fn nearest_remembered_behind_and_limited_pose_only_uses_current_frame() {
+    let cfg = profile();
+    let now = Instant::now();
+    for kind in [Kind::Ball, Kind::Bucket] {
+        let mut spatial = Spatial::default();
+        spatial.quality = Quality::Good;
+        batch(
+            &mut spatial.world,
+            kind,
+            &[(-450., 80.), (1200., 0.)],
+            now,
+            &cfg,
+        );
+        spatial.world.begin_frame(at(now, 50), &cfg);
+        batch(&mut spatial.world, kind, &[(1200., 0.)], at(now, 50), &cfg);
+        assert!(
+            matches!(spatial.decide(kind,false,at(now,50),&cfg),Guidance::Rotate(speed) if speed<0)
+        );
+        assert_eq!(spatial.target.unwrap().id, 1);
+        spatial.quality = Quality::Limited;
+        assert_eq!(
+            spatial.decide(kind, false, at(now, 100), &cfg),
+            Guidance::Visual(0)
+        );
+        assert_eq!(spatial.target.unwrap().id, 2);
+        spatial.quality = Quality::Lost;
+        assert_eq!(
+            spatial.decide(kind, false, at(now, 130), &cfg),
+            Guidance::Legacy
+        );
+        assert!(spatial.target.is_none());
+    }
+}
+
+#[test]
+fn ranking_over_rotated_layouts_and_moving_robot() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut correct = 0;
+    let mut unambiguous = 0;
+    for index in 0..100 {
+        let mut world = WorldMap::default();
+        let mut plan = Planner::default();
+        let pose = Pose {
+            position: point(index as f32 * 3., -20.),
+            heading: index as f32 * 0.06 - PI,
+        };
+        let kind = if index % 2 == 0 {
+            Kind::Ball
+        } else {
+            Kind::Bucket
+        };
+        batch(
+            &mut world,
+            kind,
+            &[(900., 400.), (-750., 0.), (1940., 0.)],
+            now,
+            &cfg,
+        );
+        let nearest = world
+            .objects()
+            .min_by(|first, other| {
+                pose.position
+                    .distance(first.position)
+                    .total_cmp(&pose.position.distance(other.position))
+            })
+            .unwrap();
+        let answer = plan
+            .choose(&world, kind, pose, Quality::Good, now, false, &cfg)
+            .unwrap();
+        if world
+            .objects()
+            .filter(|item| item.id != nearest.id)
+            .all(|item| {
+                pose.position.distance(item.position) - pose.position.distance(nearest.position)
+                    > item.uncertainty(now) + nearest.uncertainty(now)
+            })
+        {
+            unambiguous += 1;
+            if answer.id == nearest.id {
+                correct += 1;
+            }
+        }
+    }
+    assert!(unambiguous >= 75);
+    assert_eq!(correct, unambiguous);
+}
+
+#[test]
+fn challengers_must_persist_and_final_alignment_cannot_switch() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut world = WorldMap::default();
+    let mut plan = Planner::default();
+    batch(&mut world, Kind::Ball, &[(1100., 0.)], now, &cfg);
+    let select = |plan: &mut Planner, world: &WorldMap, near| {
+        plan.choose(
+            world,
+            Kind::Ball,
+            Pose::default(),
+            Quality::Good,
+            now,
+            near,
+            &cfg,
+        )
+        .unwrap()
+        .id
+    };
+    assert_eq!(select(&mut plan, &world, false), 1);
+    batch(&mut world, Kind::Ball, &[(510., 120.)], now, &cfg);
+    for _ in 0..5 {
+        assert_eq!(select(&mut plan, &world, true), 1);
+    }
+    for _ in 0..2 {
+        assert_eq!(select(&mut plan, &world, false), 1);
+    }
+    assert_eq!(select(&mut plan, &world, false), 2);
+    assert_eq!(plan.switches, 1);
+    world.change(1).unwrap().position = point(490., 0.);
+    for _ in 0..4 {
+        assert_eq!(select(&mut plan, &world, false), 2);
+    }
+}
+
+#[test]
+fn retries_pending_hold_transport_drop_and_delivery_are_id_scoped() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(222., 0.), (222., 70.)],
+        now,
+        &cfg,
+    );
+    for attempt in 0..2 {
+        spatial.plan.locked = Some(1);
+        spatial.start_grab();
+        assert_eq!(spatial.world.get(1).unwrap().state, State::PendingGrab);
+        assert!(spatial.world.carried.is_none());
+        spatial.verify(false, now, &cfg);
+        assert_eq!(
+            spatial.world.get(1).unwrap().state,
+            if attempt == 0 {
+                State::Confirmed
+            } else {
+                State::Cooldown
+            }
+        );
+        assert!(spatial.world.get(2).unwrap().eligible(now, &cfg));
+    }
+    spatial.plan.locked = Some(2);
+    spatial.start_grab();
+    spatial.verify(true, now, &cfg);
+    assert_eq!(spatial.world.carried, Some(2));
+    spatial.drop_ball(now);
+    assert_eq!(spatial.world.get(2).unwrap().state, State::Lost);
+    assert_eq!(spatial.drops, 1);
+    spatial.world.begin_frame(at(now, 11000), &cfg);
+    assert_eq!(spatial.world.get(1).unwrap().state, State::Confirmed);
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(222., 0.)],
+        at(now, 11000),
+        &cfg,
+    );
+    spatial.plan.locked = Some(1);
+    spatial.start_grab();
+    spatial.verify(true, now, &cfg);
+    batch(
+        &mut spatial.world,
+        Kind::Bucket,
+        &[(285., 0.), (800., 120.)],
+        now,
+        &cfg,
+    );
+    spatial.plan.locked = Some(3);
+    spatial.delivered(&cfg);
+    assert_eq!(spatial.world.get(1).unwrap().state, State::Deposited);
+    assert_eq!(spatial.world.get(4).unwrap().position, point(800., 120.));
+    assert_eq!(spatial.world.releases, 1);
+    assert!(spatial.world.carried.is_none());
+}
+
+#[test]
+fn observed_sectors_resist_oscillation_and_shift_requires_clear_space() {
+    let mut cfg = profile();
+    cfg.navigation.initial_scan = ScanMode::Full;
+    let now = Instant::now();
+    let mut nav = Navigation::default();
+    let mut pose = Pose::default();
+    for index in 0..100 {
+        pose.heading = if index % 2 == 0 { 0.2 } else { -0.2 };
+        nav.observe(pose, now, false, false, &cfg);
+    }
+    assert!(nav.start_full(now, &cfg));
+    assert!(nav.covered.count_ones() < 10);
+    for index in 0..24 {
+        pose.heading = index as f32 * PI / 12.;
+        nav.observe(pose, now, false, false, &cfg);
+    }
+    assert!(!nav.start_full(at(now, 5000), &cfg));
+    assert_eq!(nav.covered.count_ones(), 24);
+    let mut world = WorldMap::default();
+    assert!(!shift_clear(pose, &world, &cfg));
+    cfg.planner.arena_bounds_mm = [-1200., -1200., 1200., 1200.];
+    assert!(shift_clear(pose, &world, &cfg));
+    batch(&mut world, Kind::Bucket, &[(300., 0.)], now, &cfg);
+    assert!(!shift_clear(pose, &world, &cfg));
+}
+
+#[test]
+fn roundtrip_and_time_costs_prefer_shorter_delivery_route() {
+    let mut cfg = profile();
+    let now = Instant::now();
+    let mut world = WorldMap::default();
+    batch(
+        &mut world,
+        Kind::Ball,
+        &[(-500., 0.), (800., 0.)],
+        now,
+        &cfg,
+    );
+    batch(&mut world, Kind::Bucket, &[(1400., 0.)], now, &cfg);
+    for (strategy, wanted) in [
+        (Strategy::Nearest, 1),
+        (Strategy::RoundTrip, 2),
+        (Strategy::EstimatedTime, 2),
+    ] {
+        cfg.planner.ball_strategy = strategy;
+        let chosen = Planner::default()
+            .choose(
+                &world,
+                Kind::Ball,
+                Pose::default(),
+                Quality::Good,
+                now,
+                false,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(chosen.id, wanted);
+    }
+}
+
+#[test]
+fn one_and_two_landmarks_correct_only_bounded_consistent_residuals() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut world = WorldMap::default();
+    for sample in 0..7 {
+        world.begin_frame(at(now, sample), &cfg);
+        batch(
+            &mut world,
+            Kind::Bucket,
+            &[(850., 300.), (950., -350.)],
+            at(now, sample),
+            &cfg,
+        );
+    }
+    let views = [observation(830., 290., 0), observation(930., -360., 1)];
+    let single = world
+        .correction(&views[..1], Pose::default(), at(now, 9), &cfg)
+        .unwrap();
+    assert!(!single.2 && single.1.abs() <= 0.012);
+    let pair = world
+        .correction(&views, Pose::default(), at(now, 9), &cfg)
+        .unwrap();
+    assert!(pair.2 && pair.0.distance(point(2.4, 1.2)) < 0.1);
+    assert!(world
+        .correction(&[views[0], views[0]], Pose::default(), at(now, 9), &cfg)
+        .is_none());
+    assert!(world
+        .correction(
+            &[observation(1350., 300., 0)],
+            Pose::default(),
+            at(now, 9),
+            &cfg
+        )
+        .is_none());
+}
+
+#[test]
+fn hsv_separates_two_red_buckets_and_ignores_empty_pixels() {
+    let cfg = profile();
+    let mut pixels = vec![128; 640 * 360 * 2];
+    let mut vision = BucketVision::default();
+    let mut results = Vec::new();
+    for column in (60..160).chain(380..550) {
+        for row in 100..260 {
+            pixels[row * 640 + column] = 76;
+            let offset = row * 320 + column / 2;
+            pixels[640 * 360 + offset] = 85;
+            pixels[640 * 360 * 3 / 2 + offset] = 255;
+        }
+    }
+    vision.detect_all(
+        FrameView {
+            pixels: &pixels,
+            width: 640,
+            height: 360,
+            planar: PlanarFormat::I422,
+        },
+        &cfg.bucket,
+        &mut results,
+    );
+    results.sort_by_key(|result| result.cx);
+    assert_eq!(results.len(), 2);
+    assert_eq!((results[0].cx, results[1].cx), (110, 465));
+    vision.detect_all(
+        FrameView {
+            pixels: &[],
+            width: 640,
+            height: 360,
+            planar: PlanarFormat::I422,
+        },
+        &cfg.bucket,
+        &mut results,
+    );
+    assert!(results.is_empty());
+}
+
+#[test]
+fn real_frame_path_masks_claw_and_rejects_stale_frames_in_shadow_mode() {
+    let mut cfg = profile();
+    cfg.camera.pitch_deg = 0.;
+    cfg.camera.height_mm = 150.;
+    cfg.camera.fx = 500.;
+    cfg.camera.fy = 500.;
+    cfg.world_map.observe_only = true;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.encoder((0, 0), now, false, &cfg);
+    spatial.encoder((0, 0), at(now, 80), false, &cfg);
+    let balls = [
+        Detection {
+            score: 0.95,
+            bbox: Box2d {
+                x: 320.,
+                y: 238.5,
+                w: 33.,
+                h: 33.,
+            },
+            ..Detection::default()
+        },
+        Detection {
+            score: 0.94,
+            bbox: Box2d {
+                x: 510.,
+                y: 238.5,
+                w: 33.,
+                h: 33.,
+            },
+            ..Detection::default()
+        },
+    ];
+    let frame = FrameView {
+        pixels: &[],
+        width: 640,
+        height: 360,
+        planar: PlanarFormat::I422,
+    };
+    let input = |carrying| Sightings {
+        stamp: Stamp {
+            requested: at(now, 15),
+            delivered: at(now, 50),
+            sequence: 1,
+        },
+        frame,
+        balls: Some(&balls),
+        buckets: None,
+        ball_conf: 0.5,
+        carrying,
+    };
+    spatial.observe(input(true), at(now, 95), &cfg);
+    assert_eq!(spatial.world.objects().count(), 1);
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, at(now, 95), &cfg),
+        Guidance::Legacy
+    );
+    assert!(spatial.target.is_some());
+    spatial.observe(input(false), at(now, 185), &cfg);
+    assert_eq!(spatial.quality, Quality::Lost);
+    assert_eq!(spatial.alignment, Alignment::StaleImage);
+    assert!(!spatial.world.objects().any(|item| item.visible()));
+    assert_eq!(spatial.world.objects().count(), 1);
+    spatial.encoder((100000, 0), at(now, 200), true, &cfg);
+    assert_eq!(spatial.world.objects().count(), 0);
+}
+
+#[test]
+fn alignment_reports_bad_clock_missing_history_and_long_gaps_then_recovers() {
+    let mut cfg = profile();
+    let mut spatial = Spatial::default();
+    let now = Instant::now();
+    let input = |requested, delivered| Sightings {
+        stamp: Stamp {
+            requested: at(now, requested),
+            delivered: at(now, delivered),
+            sequence: delivered,
+        },
+        frame: FrameView {
+            pixels: &[],
+            width: 640,
+            height: 480,
+            planar: PlanarFormat::I422,
+        },
+        balls: Some(&[]),
+        buckets: None,
+        ball_conf: 0.5,
+        carrying: false,
+    };
+    spatial.observe(input(0, 0), now, &cfg);
+    assert_eq!(spatial.alignment, Alignment::NoPose);
+    spatial.encoder((0, 0), at(now, 5), false, &cfg);
+    spatial.observe(input(5, 5), at(now, 6), &cfg);
+    assert_eq!(spatial.alignment, Alignment::LostPose);
+    spatial.encoder((0, 0), at(now, 25), false, &cfg);
+    spatial.observe(input(30, 25), at(now, 32), &cfg);
+    assert_eq!(spatial.alignment, Alignment::FutureImage);
+    cfg.localization.frame_delay_ms = 40;
+    spatial.observe(input(25, 27), at(now, 35), &cfg);
+    assert_eq!(spatial.alignment, Alignment::OutOfHistory);
+    spatial.encoder((0, 0), at(now, 270), false, &cfg);
+    spatial.observe(input(250, 270), at(now, 311), &cfg);
+    assert_eq!(spatial.alignment, Alignment::PoseGap);
+    spatial.encoder((0, 0), at(now, 325), false, &cfg);
+    spatial.observe(input(315, 325), at(now, 360), &cfg);
+    assert_eq!(spatial.alignment, Alignment::Ok);
+    assert_eq!(spatial.quality, Quality::Good);
+}
+
+#[test]
+fn freeze_is_latched_per_commanded_wheel_and_recovers_only_after_motion() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    batch(&mut spatial.world, Kind::Ball, &[(800., 0.)], now, &cfg);
+    for step in 0..=12 {
+        spatial.encoder((step * 100, 0), at(now, step as u64 * 80), true, &cfg);
+    }
+    assert_eq!(spatial.local.resets, 1);
+    assert_eq!(spatial.quality, Quality::Lost);
+    assert_eq!(spatial.world.objects().count(), 0);
+    spatial.encoder((1200, 0), at(now, 1040), false, &cfg);
+    spatial.encoder((1200, 1), at(now, 1120), false, &cfg);
+    assert_eq!(spatial.quality, Quality::Lost);
+    spatial.encoder((1300, 100), at(now, 1200), true, &cfg);
+    spatial.encoder((1400, 200), at(now, 1280), true, &cfg);
+    assert_eq!(spatial.quality, Quality::Good);
+    for step in 1..=10 {
+        spatial.encoder_wheels(
+            (1400 + step * 100, 200),
+            at(now, 1280 + step as u64 * 80),
+            [true, false],
+            &cfg,
+        );
+    }
+    assert_eq!(spatial.local.resets, 1);
+}
+
+#[test]
+fn uncertain_pose_discards_targets_preserves_path_and_recovers() {
+    let mut cfg = profile();
+    cfg.localization.max_pose_error_mm = 2.;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.encoder((0, 0), now, false, &cfg);
+    batch(&mut spatial.world, Kind::Bucket, &[(400., 0.)], now, &cfg);
+    for step in 1..=5 {
+        spatial.encoder(
+            (step * 1000, step * 1000),
+            at(now, step as u64 * 70),
+            true,
+            &cfg,
+        );
+    }
+    assert_eq!(spatial.local.resets, 1);
+    assert_eq!(spatial.world.objects().count(), 0);
+    assert!(spatial.local.path_mm > 200.);
+    assert!(spatial.local.odom.pose().position.forward > 200.);
+    for step in 6..=7 {
+        spatial.encoder((5000, 5000), at(now, step * 70), false, &cfg);
+    }
+    assert_eq!(spatial.quality, Quality::Good);
+}
+
+#[test]
+fn near_field_continuity_does_not_steal_a_different_ball_or_make_ghosts() {
+    let mut cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(310., 0.), (620., 90.)],
+        now,
+        &cfg,
+    );
+    spatial.quality = Quality::Good;
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, now, &cfg),
+        Guidance::Visual(0)
+    );
+    let next = at(now, 70);
+    spatial.world.begin_frame(next, &cfg);
+    cfg.world_map.ball_confirm_frames = 3;
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(620., 90.), (120., 0.)],
+        next,
+        &cfg,
+    );
+    spatial.near_match(Kind::Ball, Some(0), next);
+    assert_eq!(spatial.world.get(1).unwrap().source, None);
+    spatial.near_match(Kind::Ball, Some(1), next);
+    assert_eq!(spatial.world.objects().count(), 2);
+    assert_eq!(
+        spatial.decide(Kind::Ball, true, next, &cfg),
+        Guidance::Visual(1)
+    );
+    assert_eq!(spatial.world.get(1).unwrap().position, point(310., 0.));
+    spatial.world.begin_frame(at(now, 150), &cfg);
+    assert_eq!(
+        spatial.decide(Kind::Ball, true, at(now, 150), &cfg),
+        Guidance::Hold
+    );
+    spatial.near_match(Kind::Ball, Some(0), at(now, 700));
+    assert!(!spatial.world.get(1).unwrap().visible());
+}
+
+#[test]
+fn balls_inside_a_bucket_do_not_reappear_as_loose_targets() {
+    let mut cfg = profile();
+    cfg.camera.pitch_deg = 0.;
+    cfg.camera.height_mm = 150.;
+    cfg.camera.fx = 500.;
+    cfg.camera.fy = 500.;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    let frame = FrameView {
+        pixels: &[],
+        width: 640,
+        height: 360,
+        planar: PlanarFormat::I422,
+    };
+    let balls = [
+        Detection {
+            score: 0.95,
+            bbox: Box2d {
+                x: 320.,
+                y: 238.5,
+                w: 33.,
+                h: 33.,
+            },
+            ..Default::default()
+        },
+        Detection {
+            score: 0.95,
+            bbox: Box2d {
+                x: 225.,
+                y: 238.5,
+                w: 33.,
+                h: 33.,
+            },
+            ..Default::default()
+        },
+    ];
+    let buckets = [akars::bucket::BucketResult {
+        cx: 320,
+        cy: 210,
+        x: 240,
+        y: 140,
+        w: 160,
+        h: 140,
+        area_ratio: 0.09,
+    }];
+    spatial.encoder((0, 0), now, false, &cfg);
+    let time = at(now, 80);
+    spatial.encoder((0, 0), time, false, &cfg);
+    let input = Sightings {
+        stamp: Stamp {
+            requested: time,
+            delivered: time,
+            sequence: 1,
+        },
+        frame,
+        balls: Some(&balls),
+        buckets: Some(&buckets),
+        ball_conf: 0.5,
+        carrying: false,
+    };
+    spatial.observe(input, time, &cfg);
+    let tracked: Vec<_> = spatial
+        .world
+        .objects()
+        .filter(|item| item.kind == Kind::Ball)
+        .collect();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].source, Some(1));
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, time, &cfg),
+        Guidance::Visual(1)
+    );
+}
+
+#[test]
+fn distant_unprojectable_detection_needs_consistent_frames_and_stays_out_of_map() {
+    let mut cfg = profile();
+    cfg.world_map.ball_confirm_frames = 3;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    let balls = [Detection {
+        score: 0.797,
+        bbox: Box2d {
+            x: 308.,
+            y: 180.,
+            w: 32.,
+            h: 30.,
+        },
+        ..Default::default()
+    }];
+    let frame = FrameView {
+        pixels: &[],
+        width: 640,
+        height: 360,
+        planar: PlanarFormat::I422,
+    };
+    spatial.encoder((0, 0), now, false, &cfg);
+    for sequence in 1..=3 {
+        let time = at(now, sequence * 60);
+        spatial.encoder((0, 0), time, false, &cfg);
+        let input = Sightings {
+            stamp: Stamp {
+                requested: time,
+                delivered: time,
+                sequence,
+            },
+            frame,
+            balls: Some(&balls),
+            buckets: None,
+            ball_conf: 0.5,
+            carrying: false,
+        };
+        spatial.observe(input, time, &cfg);
+        let command = spatial.decide(Kind::Ball, false, time, &cfg);
+        assert_eq!(matches!(command, Guidance::Visual(0)), sequence == 3);
+        assert!(spatial.world.objects().next().is_none());
+    }
+}
+
+#[test]
+fn clipped_visual_never_updates_world_coordinates_or_overrides_cooldown() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.encoder((0, 0), now, false, &cfg);
+    spatial.encoder((0, 0), at(now, 80), false, &cfg);
+    let balls = [Detection {
+        score: 0.95,
+        bbox: Box2d {
+            x: 320.,
+            y: 310.,
+            w: 180.,
+            h: 100.,
+        },
+        ..Detection::default()
+    }];
+    let frame = FrameView {
+        pixels: &[],
+        width: 640,
+        height: 360,
+        planar: PlanarFormat::I422,
+    };
+    let input = || Sightings {
+        stamp: Stamp {
+            requested: at(now, 10),
+            delivered: at(now, 60),
+            sequence: 1,
+        },
+        frame,
+        balls: Some(&balls),
+        buckets: None,
+        ball_conf: 0.5,
+        carrying: false,
+    };
+    spatial.observe(input(), at(now, 95), &cfg);
+    assert_eq!(spatial.world.objects().count(), 0);
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, at(now, 95), &cfg),
+        Guidance::Visual(0)
+    );
+    batch(&mut spatial.world, Kind::Ball, &[(190., 0.)], now, &cfg);
+    spatial.world.miss(1, now, &cfg);
+    spatial.world.miss(1, now, &cfg);
+    spatial.observe(input(), at(now, 100), &cfg);
+    assert!(!matches!(
+        spatial.decide(Kind::Ball, false, at(now, 100), &cfg),
+        Guidance::Visual(_)
+    ));
+}
+
+#[test]
+fn shadow_uses_actual_pick_and_drop_has_priority_over_far_targets() {
+    let mut cfg = profile();
+    cfg.world_map.observe_only = true;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.quality = Quality::Good;
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(710., 0.), (960., -140.)],
+        now,
+        &cfg,
+    );
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, now, &cfg),
+        Guidance::Legacy
+    );
+    assert_eq!(spatial.plan.locked, Some(1));
+    spatial.watch_pick(Some(1));
+    spatial.start_grab();
+    spatial.verify(true, now, &cfg);
+    assert_eq!(spatial.world.carried, Some(2));
+    cfg.world_map.observe_only = false;
+    spatial.drop_ball(now);
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, at(now, 120), &cfg),
+        Guidance::Hold
+    );
+    assert!(matches!(
+        spatial.decide(Kind::Ball, false, at(now, 350), &cfg),
+        Guidance::Rotate(speed) if speed >= 24
+    ));
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, at(now, 1100), &cfg),
+        Guidance::Visual(0)
+    );
+}
+
+#[test]
+fn six_layouts_replan_after_pick_and_release_and_never_reselect_delivered_ids() {
+    let cfg = profile();
+    let now = Instant::now();
+    for (balls, buckets) in [(1, 1), (1, 2), (3, 1), (3, 2), (5, 2), (10, 3)] {
+        let mut spatial = Spatial::default();
+        spatial.quality = Quality::Good;
+        let ball_positions: Vec<_> = (0..balls)
+            .map(|index| {
+                (
+                    500. + (index % 5) as f32 * 330.,
+                    (index / 5) as f32 * 930. - 360.,
+                )
+            })
+            .collect();
+        let bucket_positions = [(260., -1050.), (1990., 910.), (1890., -910.)];
+        batch(&mut spatial.world, Kind::Ball, &ball_positions, now, &cfg);
+        batch(
+            &mut spatial.world,
+            Kind::Bucket,
+            &bucket_positions[..buckets],
+            now,
+            &cfg,
+        );
+        let mut delivered = Vec::new();
+        for cycle in 0..balls {
+            for kind in [Kind::Ball, Kind::Bucket] {
+                let time = at(
+                    now,
+                    cycle * 4200 + if kind == Kind::Bucket { 2400 } else { 0 },
+                );
+                let pose = spatial.local.odom.pose();
+                let remaining: Vec<_> = spatial
+                    .world
+                    .objects()
+                    .filter(|item| item.kind == kind && item.eligible(time, &cfg))
+                    .copied()
+                    .collect();
+                let nearest = remaining
+                    .iter()
+                    .map(|item| pose.position.distance(item.position))
+                    .min_by(f32::total_cmp)
+                    .unwrap();
+                spatial.world.begin_frame(time, &cfg);
+                let direction = spatial.decide(kind, false, time, &cfg);
+                assert!(matches!(
+                    direction,
+                    Guidance::Rotate(_) | Guidance::Arc(_, _) | Guidance::Hold
+                ));
+                let target = spatial.target.unwrap();
+                assert!(target.distance_mm - nearest <= target.uncertainty + 0.01);
+                assert!(!delivered.contains(&target.id));
+                let stop = if kind == Kind::Ball { 180. } else { 280. };
+                let heading = pose.position.bearing(target.position);
+                spatial.local.odom.theta_rad = heading;
+                spatial.local.odom.x_mm = target.position.forward - stop * heading.cos();
+                spatial.local.odom.y_mm = target.position.left - stop * heading.sin();
+                let seen = at(time, 1000);
+                spatial.world.begin_frame(seen, &cfg);
+                spatial.world.observe(
+                    kind,
+                    &[observation(stop, 0., 0)],
+                    spatial.local.odom.pose(),
+                    seen,
+                    &cfg,
+                );
+                assert_eq!(spatial.decide(kind, true, seen, &cfg), Guidance::Visual(0));
+                assert_eq!(spatial.plan.locked, Some(target.id));
+                if kind == Kind::Ball {
+                    spatial.start_grab();
+                    spatial.verify(true, seen, &cfg);
+                    assert_eq!(spatial.world.carried, Some(target.id));
+                    delivered.push(target.id);
+                } else {
+                    spatial.delivered(&cfg);
+                    assert!(spatial.world.carried.is_none());
+                    assert_eq!(spatial.world.releases as u64, cycle + 1);
+                }
+            }
+        }
+        assert_eq!(delivered.len(), balls as usize);
+        assert!(delivered
+            .iter()
+            .all(|id| spatial.world.get(*id).unwrap().state == State::Deposited));
+    }
+}
+
+#[test]
+fn off_center_angular_width_projection_eliminates_edge_foreshortening_and_guards_singularities() {
+    let mut camera = profile().camera;
+    camera.pitch_deg = 0.;
+    camera.height_mm = 150.;
+    camera.fx = 500.;
+    camera.fy = 500.;
+    camera.forward_mm = 0.;
+    camera.left_mm = 0.;
+    camera.yaw_deg = 0.;
+    // Ball at forward=1500mm, left=750mm (~26.57 deg off-axis, true range ~1677mm).
+    // Exact horizontal tangent edges on the image plane:
+    let theta = (750.0_f32 / 1500.0).atan();
+    let range = 1500.0_f32.hypot(750.0);
+    let alpha = (33.0 / range).atan();
+    let u_left = 320. - 500. * (theta + alpha).tan();
+    let u_right = 320. - 500. * (theta - alpha).tan();
+    let v_bottom = 180. + 500. * (150. / 1500.);
+    let h_px = u_right - u_left;
+    let ball = Box2d {
+        x: 0.5 * (u_left + u_right),
+        y: v_bottom - 0.5 * h_px,
+        w: h_px,
+        h: h_px,
+    };
+    let est = camera.measure(Kind::Ball, ball, 640, 360, 0.95).unwrap();
+    assert!(
+        est.local.distance(point(1500., 750.)) < 12.,
+        "edge projection drifted too far: {:?}",
+        est.local
+    );
+    // Singular/inverted distortion must return None instead of inf/NaN.
+    camera.distortion = [-100., 0., 0., 0., 0.];
+    assert!(camera.measure(Kind::Ball, ball, 640, 360, 0.95).is_none());
+}
+
+#[test]
+fn single_bucket_and_deposit_anchor_bound_pose_error_and_defer_renew_protects_approach() {
+    let mut cfg = profile();
+    cfg.localization.max_pose_error_mm = 100.;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.encoder((0, 0), now, false, &cfg);
+    spatial.encoder((0, 0), at(now, 40), false, &cfg);
+    // Anchor a single bucket.
+    for step in 0..7 {
+        spatial.world.begin_frame(at(now, 50 + step * 30), &cfg);
+        batch(
+            &mut spatial.world,
+            Kind::Bucket,
+            &[(900., 0.)],
+            at(now, 50 + step * 30),
+            &cfg,
+        );
+    }
+    spatial.local.error_mm = 80.;
+    spatial.local.error_deg = 10.;
+    // Single-bucket visual correction reduces both error_deg and error_mm.
+    let single = spatial
+        .world
+        .correction(&[observation(900., 30., 0)], Pose::default(), at(now, 300), &cfg)
+        .unwrap();
+    assert!(!single.2);
+    spatial
+        .local
+        .correct(Pose::default(), single.0, single.1, single.2);
+    assert!(spatial.local.error_mm < 80.);
+    // Deposit into a bucket sharply contracts accumulated drift.
+    spatial.local.error_mm = 95.;
+    spatial.local.error_deg = 12.;
+    spatial.plan.locked = Some(1);
+    spatial.delivered(&cfg);
+    assert!(spatial.local.error_mm <= 36.);
+    assert!(spatial.local.error_deg <= 6.);
+    // Deferred origin renewal preserves map during critical near-field phases.
+    spatial.local.error_mm = 120.;
+    spatial.encoder_wheels_guarded((10, 10), at(now, 360), [true, true], true, &cfg);
+    assert_eq!(spatial.local.resets, 0);
+    assert_eq!(spatial.world.objects().count(), 1);
+    spatial.encoder_wheels_guarded((20, 20), at(now, 400), [true, true], false, &cfg);
+    assert_eq!(spatial.local.resets, 1);
+    assert_eq!(spatial.world.objects().count(), 0);
+}
+
+#[test]
+fn three_buckets_pick_longest_baseline_and_consistent_clamped_step() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut world = WorldMap::default();
+    // Anchors 0 and 1 are < 400mm apart, but 0 and 2 are 1000mm apart.
+    for step in 0..7 {
+        world.begin_frame(at(now, step * 30), &cfg);
+        batch(
+            &mut world,
+            Kind::Bucket,
+            &[(900., 500.), (900., 250.), (900., -500.)],
+            at(now, step * 30),
+            &cfg,
+        );
+    }
+    // Slight translation + yaw residual across all 3 anchors.
+    let views = [
+        observation(885., 495., 0),
+        observation(885., 245., 1),
+        observation(885., -505., 2),
+    ];
+    let fix = world
+        .correction(&views, Pose::default(), at(now, 300), &cfg)
+        .unwrap();
+    assert!(fix.2, "expected paired correction using longest baseline");
+    assert!(fix.0.forward > 1.0 && fix.0.forward < 3.0);
+}
+
+#[test]
+fn distant_bucket_jitter_and_limited_freeze_grace_do_not_drop_lock() {
+    let mut cfg = profile();
+    cfg.world_map.bucket_confirm_frames = 3;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.quality = Quality::Good;
+    // Establish an anchored bucket with realistic far-range error_mm ~ 85mm.
+    for step in 0..7 {
+        let t = at(now, step * 40);
+        spatial.world.begin_frame(t, &cfg);
+        spatial.world.observe(
+            Kind::Bucket,
+            &[Observation {
+                measurement: Measurement {
+                    local: point(1700., 0.),
+                    error_mm: 85.,
+                    confidence: 0.92,
+                },
+                width: 72.,
+                source: 0,
+            }],
+            Pose::default(),
+            t,
+            &cfg,
+        );
+    }
+    assert!(matches!(
+        spatial.decide(Kind::Bucket, false, at(now, 280), &cfg),
+        Guidance::Visual(0)
+    ));
+    // Single frame 115mm jitter at 1.7m is within scaled error threshold -> stays eligible & locked.
+    spatial.world.begin_frame(at(now, 330), &cfg);
+    spatial.world.observe(
+        Kind::Bucket,
+        &[Observation {
+            measurement: Measurement {
+                local: point(1815., 0.),
+                error_mm: 90.,
+                confidence: 0.90,
+            },
+            width: 68.,
+            source: 0,
+        }],
+        Pose::default(),
+        at(now, 330),
+        &cfg,
+    );
+    assert!(matches!(
+        spatial.decide(Kind::Bucket, true, at(now, 330), &cfg),
+        Guidance::Visual(0)
+    ));
+    // Under Quality::Limited + freeze, a single missed frame holds lock for <= 250ms grace.
+    spatial.quality = Quality::Limited;
+    spatial.world.begin_frame(at(now, 390), &cfg);
+    assert_eq!(
+        spatial.decide(Kind::Bucket, true, at(now, 390), &cfg),
+        Guidance::Hold
+    );
+    assert_eq!(spatial.plan.locked, Some(1));
+    // After > 250ms unseen under Limited, lock is released cleanly.
+    spatial.world.begin_frame(at(now, 660), &cfg);
+    assert_eq!(
+        spatial.decide(Kind::Bucket, true, at(now, 660), &cfg),
+        Guidance::Hold
+    );
+    assert!(spatial.plan.locked.is_none());
+}
+
+#[test]
+fn distant_cooldown_does_not_block_front_visual_only_and_blocked_clip_cools_down() {
+    let cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.encoder((0, 0), now, false, &cfg);
+    spatial.encoder((0, 0), at(now, 80), false, &cfg);
+    // Cooled-down ball BEHIND the robot at (-800, 0).
+    batch(&mut spatial.world, Kind::Ball, &[(-800., 0.)], now, &cfg);
+    spatial.world.force_cooldown(1, now, &cfg);
+    // Brand-new clipped ball directly in front of the robot.
+    let balls = [Detection {
+        score: 0.95,
+        bbox: Box2d {
+            x: 320.,
+            y: 310.,
+            w: 180.,
+            h: 100.,
+        },
+        ..Detection::default()
+    }];
+    let frame = FrameView {
+        pixels: &[],
+        width: 640,
+        height: 360,
+        planar: PlanarFormat::I422,
+    };
+    let input = Sightings {
+        stamp: Stamp {
+            requested: at(now, 10),
+            delivered: at(now, 60),
+            sequence: 1,
+        },
+        frame,
+        balls: Some(&balls),
+        buckets: None,
+        ball_conf: 0.5,
+        carrying: false,
+    };
+    spatial.observe(input, at(now, 95), &cfg);
+    assert_eq!(
+        spatial.decide(Kind::Ball, false, at(now, 95), &cfg),
+        Guidance::Visual(0)
+    );
+    // Blocked-clip abort immediately cools down locked ball so planner moves on to ball 2.
+    batch(
+        &mut spatial.world,
+        Kind::Ball,
+        &[(260., 0.), (900., 120.)],
+        at(now, 120),
+        &cfg,
+    );
+    spatial.plan.locked = Some(2);
+    spatial.cooldown_blocked(at(now, 130), &cfg);
+    assert_eq!(spatial.world.get(2).unwrap().state, State::Cooldown);
+    assert!(spatial.plan.locked.is_none());
+}
+
+#[test]
+fn arc_approach_uses_clear_path_avoids_obstacles_and_formats_csv_safely() {
+    let mut cfg = profile();
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.quality = Quality::Good;
+    // Clear distant ball at ~20 deg left, 1100mm away (memorized, not visible this frame).
+    batch(&mut spatial.world, Kind::Ball, &[(1040., 380.)], now, &cfg);
+    spatial.world.begin_frame(at(now, 60), &cfg);
+    let guidance = spatial.decide(Kind::Ball, false, at(now, 60), &cfg);
+    assert!(
+        matches!(guidance, Guidance::Arc(l, r) if r > l && l >= 24),
+        "expected left-curving Arc, got {guidance:?}"
+    );
+    assert!(!guidance.to_string().contains(','));
+    // Place a bucket directly on the line to the ball -> falls back to in-place Rotate.
+    batch(&mut spatial.world, Kind::Bucket, &[(520., 190.)], at(now, 60), &cfg);
+    spatial.world.begin_frame(at(now, 120), &cfg);
+    let blocked_guidance = spatial.decide(Kind::Ball, false, at(now, 120), &cfg);
+    assert!(
+        matches!(blocked_guidance, Guidance::Rotate(s) if s <= -24),
+        "expected in-place Rotate around obstacle, got {blocked_guidance:?}"
+    );
+    // Verify 2-step lookahead under EstimatedTime favors bucket near the next ball cluster.
+    cfg.planner.ball_strategy = Strategy::EstimatedTime;
+    let mut world = WorldMap::default();
+    // Ball 1 (+left) -> Bucket 1 (+left) -> Ball 3 right next to Bucket 1;
+    // Ball 2 (-right, symmetric distance) -> Bucket 2 (-right) with no nearby follow-up ball.
+    batch(
+        &mut world,
+        Kind::Ball,
+        &[(700., 400.), (700., -400.), (1150., 500.)],
+        now,
+        &cfg,
+    );
+    batch(
+        &mut world,
+        Kind::Bucket,
+        &[(1100., 450.), (1100., -450.)],
+        now,
+        &cfg,
+    );
+    let pick = Planner::default()
+        .choose(&world, Kind::Ball, Pose::default(), Quality::Good, now, false, &cfg)
+        .unwrap();
+    assert_eq!(pick.id, 1);
+}
+
+#[test]
+fn full_scan_preserves_covered_sectors_across_transient_lost_frame_and_rolled_ball_reassociates() {
+    let mut cfg = profile();
+    cfg.navigation.initial_scan = ScanMode::Full;
+    let now = Instant::now();
+    let mut spatial = Spatial::default();
+    spatial.quality = Quality::Good;
+    spatial.nav.observe(Pose::default(), now, false, false, &cfg);
+    let before = spatial.nav.covered;
+    assert!(before.count_ones() > 0);
+    // Transient Quality::Lost frame must NOT wipe scan sector progress.
+    spatial.quality = Quality::Lost;
+    assert_eq!(spatial.decide(Kind::Ball, false, at(now, 50), &cfg), Guidance::Legacy);
+    assert_eq!(spatial.nav.covered, before);
+
+    // A ball bumped >85mm away from a cooled-down spot forms a fresh selectable track.
+    let mut world = WorldMap::default();
+    batch(&mut world, Kind::Ball, &[(600., 0.)], now, &cfg);
+    world.force_cooldown(1, now, &cfg);
+    world.begin_frame(at(now, 100), &cfg);
+    batch(&mut world, Kind::Ball, &[(740., 0.)], at(now, 100), &cfg);
+    assert_eq!(world.objects().count(), 2);
+    assert!(world.get(2).unwrap().eligible(at(now, 100), &cfg));
+}

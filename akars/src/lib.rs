@@ -21,13 +21,18 @@ pub mod camera;
 pub mod config;
 pub mod detector;
 pub mod frame_feed;
+pub mod geometry;
 pub mod image_bridge;
 pub mod linux;
 pub mod motor;
+pub mod navigation;
 pub mod odometry;
 pub mod pinmux;
+pub mod planner;
 mod race_trace;
 pub mod robot;
 pub mod serial;
 pub mod tpu;
+#[cfg(feature = "web")]
 pub mod web;
+pub mod world_map;

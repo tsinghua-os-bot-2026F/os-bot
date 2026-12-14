@@ -74,6 +74,8 @@ pub struct ChassisConfig {
     pub cam_exposure_100us: u32,
     pub cam_gain: u16,
     pub cam_wb_temp_k: u16,
+    /// `lock_exposure = true` 且未指定全手动曝光/白平衡时，锁定前丢弃的自动收敛预热帧数。
+    pub cam_warmup_frames: u8,
     pub camera_mmap: bool,
     /// 编码器真实速度运动学制动减速度 (mm/s²), 0 = 关闭 (退回面积前瞻)。
     pub brake_decel_mm_s2: f32,
@@ -157,6 +159,7 @@ impl Default for ChassisConfig {
             cam_exposure_100us: 0,
             cam_gain: 0,
             cam_wb_temp_k: 0,
+            cam_warmup_frames: 3,
             camera_mmap: false,
             brake_decel_mm_s2: 0.0,
             stop_v_mm_s: 35.0,
@@ -572,6 +575,273 @@ pub struct Config {
     pub arm: ArmConfig,
     pub bucket: BucketConfig,
     pub motor: MotorFileConfig,
+    pub localization: Localization,
+    pub camera: CameraGeometry,
+    pub world_map: WorldMapConfig,
+    pub planner: PlannerConfig,
+    pub navigation: NavigationConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct Localization {
+    pub enabled: bool,
+    pub calibrated: bool,
+    pub pose_history_ms: u64,
+    pub max_pose_error_mm: f32,
+    pub max_heading_error_deg: f32,
+    pub vision_correction: bool,
+    pub left_scale: f32,
+    pub right_scale: f32,
+    pub frame_delay_ms: u64,
+}
+
+impl Default for Localization {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            calibrated: false,
+            pose_history_ms: 1000,
+            max_pose_error_mm: 200.,
+            max_heading_error_deg: 15.,
+            vision_correction: true,
+            left_scale: 1.,
+            right_scale: 1.,
+            frame_delay_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct CameraGeometry {
+    pub calibrated: bool,
+    pub image_width: f32,
+    pub image_height: f32,
+    pub fx: f32,
+    pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
+    pub distortion: [f32; 5],
+    pub height_mm: f32,
+    pub pitch_deg: f32,
+    pub yaw_deg: f32,
+    pub forward_mm: f32,
+    pub left_mm: f32,
+    pub ground_h: [f32; 9],
+    pub ball_diameter_mm: f32,
+    pub bucket_diameter_mm: f32,
+    pub bucket_height_mm: f32,
+    pub deposit_rim_mm: f32,
+    pub claw_mask: [f32; 4],
+}
+
+impl Default for CameraGeometry {
+    fn default() -> Self {
+        Self {
+            calibrated: false,
+            image_width: 640.,
+            image_height: 360.,
+            fx: 520.,
+            fy: 520.,
+            cx: 320.,
+            cy: 180.,
+            distortion: [0.; 5],
+            height_mm: 180.,
+            pitch_deg: 15.,
+            yaw_deg: 0.,
+            forward_mm: 60.,
+            left_mm: 0.,
+            ground_h: [0.; 9],
+            ball_diameter_mm: 66.,
+            bucket_diameter_mm: 240.,
+            bucket_height_mm: 250.,
+            deposit_rim_mm: 160.,
+            claw_mask: [0.28, 0.0, 0.72, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct WorldMapConfig {
+    pub enabled: bool,
+    pub observe_only: bool,
+    pub max_balls: usize,
+    pub max_buckets: usize,
+    pub ball_memory_sec: u64,
+    pub bucket_memory_sec: u64,
+    pub ball_confirm_frames: u16,
+    pub bucket_confirm_frames: u16,
+    pub ball_merge_radius_mm: f32,
+    pub bucket_merge_radius_mm: f32,
+    pub min_confidence: f32,
+    pub transport_ball_interval: u64,
+    pub inference_budget_ms: u64,
+}
+
+impl Default for WorldMapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            observe_only: true,
+            max_balls: 24,
+            max_buckets: 8,
+            ball_memory_sec: 45,
+            bucket_memory_sec: 300,
+            ball_confirm_frames: 3,
+            bucket_confirm_frames: 3,
+            ball_merge_radius_mm: 100.,
+            bucket_merge_radius_mm: 200.,
+            min_confidence: 0.60,
+            transport_ball_interval: 8,
+            inference_budget_ms: 55,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strategy {
+    #[default]
+    Nearest,
+    RoundTrip,
+    EstimatedTime,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct PlannerConfig {
+    pub ball_strategy: Strategy,
+    pub bucket_strategy: Strategy,
+    pub target_lock: bool,
+    pub switch_advantage: f32,
+    pub switch_confirm_frames: u16,
+    pub max_grab_retries: u16,
+    pub failed_ball_cooldown_sec: u64,
+    pub travel_mm_s: f32,
+    pub turn_deg_s: f32,
+    pub arena_bounds_mm: [f32; 4],
+    pub clearance_mm: f32,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            ball_strategy: Strategy::Nearest,
+            bucket_strategy: Strategy::Nearest,
+            target_lock: true,
+            switch_advantage: 0.20,
+            switch_confirm_frames: 3,
+            max_grab_retries: 2,
+            failed_ball_cooldown_sec: 10,
+            travel_mm_s: 350.,
+            turn_deg_s: 100.,
+            arena_bounds_mm: [0.; 4],
+            clearance_mm: 180.,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanMode {
+    #[default]
+    Adaptive,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct NavigationConfig {
+    pub initial_scan: ScanMode,
+    pub sector_count: usize,
+    pub fast_turn_angle_deg: f32,
+    pub slow_turn_angle_deg: f32,
+    pub visual_align_angle_deg: f32,
+    pub memory_guided_search: bool,
+    pub turn_brake_ms: u64,
+    pub search_timeout_ms: u64,
+    pub max_scan_ms: u64,
+}
+
+impl Default for NavigationConfig {
+    fn default() -> Self {
+        Self {
+            initial_scan: ScanMode::Adaptive,
+            sector_count: 24,
+            fast_turn_angle_deg: 90.,
+            slow_turn_angle_deg: 30.,
+            visual_align_angle_deg: 10.,
+            memory_guided_search: true,
+            turn_brake_ms: 110,
+            search_timeout_ms: 3800,
+            max_scan_ms: 9000,
+        }
+    }
+}
+
+impl Config {
+    pub fn mapping(&self) -> bool {
+        self.world_map.enabled && self.localization.enabled
+    }
+
+    pub fn smart(&self) -> bool {
+        self.mapping()
+            && !self.world_map.observe_only
+            && self.localization.calibrated
+            && self.camera.calibrated
+            && self.arm.grab_verify
+            && self.mapping_valid()
+    }
+
+    pub fn mapping_valid(&self) -> bool {
+        let map = self.world_map;
+        let [min_x, min_y, max_x, max_y] = self.planner.arena_bounds_mm;
+        self.camera.valid()
+            && self.localization.frame_delay_ms <= 170
+            && self.motor.ppr > 0
+            && (10.0..=300.).contains(&self.chassis.wheel_diameter_mm)
+            && (30.0..=600.).contains(&self.chassis.wheel_base_mm)
+            && matches!(self.chassis.encoder_left_sign, -1 | 1)
+            && matches!(self.chassis.encoder_right_sign, -1 | 1)
+            && (1.0..=1000.).contains(&self.localization.max_pose_error_mm)
+            && (1.0..=45.).contains(&self.localization.max_heading_error_deg)
+            && (1..=24).contains(&map.max_balls)
+            && (1..=8).contains(&map.max_buckets)
+            && self.navigation.fast_turn_angle_deg <= 180.
+            && self.navigation.fast_turn_angle_deg > self.navigation.slow_turn_angle_deg
+            && self.navigation.slow_turn_angle_deg > self.navigation.visual_align_angle_deg
+            && self.navigation.visual_align_angle_deg > 0.
+            && (400..=12000).contains(&self.navigation.search_timeout_ms)
+            && (500..=20000).contains(&self.navigation.max_scan_ms)
+            && (0.01..=1.).contains(&self.bucket.yolo_handoff_area)
+            && (0.02..=1.).contains(&self.bucket.area_deposit)
+            && self.planner.switch_confirm_frames > 0
+            && self.planner.max_grab_retries > 0
+            && self.planner.failed_ball_cooldown_sec <= 600
+            && (100..=2000).contains(&self.localization.pose_history_ms)
+            && (10.0..=600.).contains(&map.ball_merge_radius_mm)
+            && (10.0..=600.).contains(&map.bucket_merge_radius_mm)
+            && (0.1..=1.).contains(&map.min_confidence)
+            && (4..=24).contains(&self.navigation.sector_count)
+            && (0.0..=1.).contains(&self.planner.switch_advantage)
+            && map.ball_confirm_frames > 0
+            && map.bucket_confirm_frames > 0
+            && map.ball_memory_sec > 0
+            && map.bucket_memory_sec > 0
+            && (0.5..=1.5).contains(&self.localization.left_scale)
+            && (0.5..=1.5).contains(&self.localization.right_scale)
+            && self
+                .planner
+                .arena_bounds_mm
+                .iter()
+                .all(|value| value.is_finite())
+            && (self.planner.arena_bounds_mm == [0.; 4] || (min_x < max_x && min_y < max_y))
+            && (1.0..=3200.).contains(&self.planner.travel_mm_s)
+            && (1.0..=1080.).contains(&self.planner.turn_deg_s)
+            && (0.0..=1000.).contains(&self.planner.clearance_mm)
+    }
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -611,6 +881,19 @@ fn parse_config(text: &str) -> Result<(Config, Vec<String>), toml::de::Error> {
         }
     }
     Ok((config, ignored))
+}
+
+pub fn checked(path: &Path) -> Result<Config, String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let (cfg, ignored) = parse_config(&text).map_err(|error| error.to_string())?;
+    if !ignored.is_empty() {
+        return Err(format!("unknown fields: {ignored:?}"));
+    }
+    if cfg.world_map.enabled && (!cfg.mapping() || !cfg.mapping_valid()) {
+        return Err("invalid map or localization parameters".into());
+    }
+    Ok(cfg)
 }
 
 pub fn load(path: &Path) -> Config {

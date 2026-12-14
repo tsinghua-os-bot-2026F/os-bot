@@ -22,9 +22,52 @@ const DRIVE_KEEPALIVE: Duration = Duration::from_millis(80);
 /// Tight reply timeout for live encoder polls (16B prior drive + 5B query + ACKs + 13B reply ~4ms at 115200 baud).
 const LIVE_ENCODER_TIMEOUT: Duration = Duration::from_millis(15);
 /// Consecutive encoder read failures before temporarily backing off polls.
-const ENCODER_FAIL_LIMIT: u8 = 3;
+pub(crate) const ENCODER_FAIL_LIMIT: u8 = 3;
 /// Backoff window when encoder fails repeatedly, preventing FPS drops.
 const ENCODER_BACKOFF: Duration = Duration::from_secs(2);
+/// Post-open UART settle delay before sending `CMD_INIT` to ESP32.
+const MOTOR_OPEN_SETTLE: Duration = Duration::from_millis(100);
+
+fn settle_remaining(elapsed: Duration) -> Duration {
+    MOTOR_OPEN_SETTLE.saturating_sub(elapsed)
+}
+
+/// Motor UART port opened early so its settle delay can overlap with camera/TPU startup.
+pub struct PendingMotor {
+    port: SerialPort,
+    opened_at: Instant,
+    config: MotorConfig,
+}
+
+impl PendingMotor {
+    pub fn finish(mut self) -> io::Result<Motor> {
+        let remaining = settle_remaining(self.opened_at.elapsed());
+        if !remaining.is_zero() {
+            eprintln!("[dbg][motor] settling remaining {}ms", remaining.as_millis());
+            thread::sleep(remaining);
+        }
+        Motor::clear_pending_input(&mut self.port)?;
+        eprintln!("[dbg][motor] sending CMD_INIT");
+
+        let mut motor = Motor {
+            port: Some(self.port),
+            speed_scale: self.config.speed_scale,
+            min_speed: self.config.min_speed,
+            last_drive: None,
+            logged_drive: false,
+            commanding_motion: false,
+            enc_fail_streak: 0,
+            enc_backoff_until: None,
+            encoder_failures: 0,
+            encoder_timeouts: 0,
+            encoder_sample_time: None,
+        };
+        motor.cmd_init()?;
+        eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
+        motor.cmd_config(self.config.ppr, self.config.pwm_freq)?;
+        Ok(motor)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct MotorConfig {
@@ -47,6 +90,26 @@ impl Default for MotorConfig {
     }
 }
 
+pub struct EncoderReader(SerialPort);
+
+impl EncoderReader {
+    pub fn open(device: &str) -> io::Result<Self> {
+        crate::pinmux::configure_for_device(device);
+        let mut port = SerialPort::open(device, 115200, true)?;
+        let _ = port.drain_rx(512);
+        Ok(Self(port))
+    }
+    pub fn read(&mut self) -> io::Result<((i32, i32), Instant)> {
+        let started = Instant::now();
+        let _ = self.0.drain_rx(256);
+        self.0
+            .write_all(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])?;
+        let (_, left, right) =
+            Motor::read_encoder_reply_with_ack_skip(&mut self.0, LIVE_ENCODER_TIMEOUT)?;
+        Ok(((left, right), started + started.elapsed() / 2))
+    }
+}
+
 pub struct Motor {
     port: Option<SerialPort>,
     speed_scale: i32,
@@ -56,33 +119,29 @@ pub struct Motor {
     commanding_motion: bool,
     enc_fail_streak: u8,
     enc_backoff_until: Option<Instant>,
+    pub encoder_failures: u64,
+    pub encoder_timeouts: u64,
+    pub encoder_sample_time: Option<Instant>,
 }
 
 impl Motor {
-    pub fn open(config: &MotorConfig) -> io::Result<Self> {
+    /// Open and pinmux the motor UART immediately, returning a handle whose settle delay
+    /// can overlap with camera/model initialization before calling [`PendingMotor::finish`].
+    pub fn open_port(config: &MotorConfig) -> io::Result<PendingMotor> {
         // The UART pads need muxing before the port will physically transmit;
         // the device tree enables UART1 but leaves its pins unrouted.
         crate::pinmux::configure_for_device(&config.device);
-        let mut port = SerialPort::open(&config.device, 115200, true)?;
-        eprintln!("[dbg][motor] port opened, sleeping 100ms");
-        thread::sleep(Duration::from_millis(100));
-        port.flush_io();
-        eprintln!("[dbg][motor] flushed, sending CMD_INIT");
+        let port = SerialPort::open(&config.device, 115200, true)?;
+        eprintln!("[dbg][motor] port opened");
+        Ok(PendingMotor {
+            port,
+            opened_at: Instant::now(),
+            config: config.clone(),
+        })
+    }
 
-        let mut motor = Self {
-            port: Some(port),
-            speed_scale: config.speed_scale,
-            min_speed: config.min_speed,
-            last_drive: None,
-            logged_drive: false,
-            commanding_motion: false,
-            enc_fail_streak: 0,
-            enc_backoff_until: None,
-        };
-        motor.cmd_init()?;
-        eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
-        motor.cmd_config(config.ppr, config.pwm_freq)?;
-        Ok(motor)
+    pub fn open(config: &MotorConfig) -> io::Result<Self> {
+        Self::open_port(config)?.finish()
     }
 
     /// 无硬件桩:port=None 时所有 send_frame 自然变 no-op(已有 Option 设计)。
@@ -98,6 +157,9 @@ impl Motor {
             commanding_motion: false,
             enc_fail_streak: 0,
             enc_backoff_until: None,
+            encoder_failures: 0,
+            encoder_timeouts: 0,
+            encoder_sample_time: None,
         }
     }
 
@@ -112,6 +174,11 @@ impl Motor {
     /// Single source of truth for whether the chassis was last commanded to move.
     pub fn is_commanding_motion(&self) -> bool {
         self.commanding_motion
+    }
+
+    pub fn commanded_wheels(&self) -> [bool; 2] {
+        self.last_drive
+            .map_or([false; 2], |(left, right, _)| [left != 0, right != 0])
     }
 
     /// True when the live encoder is currently healthy (not tripped by repeated failures).
@@ -159,6 +226,10 @@ impl Motor {
     }
 
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
+        if crate::robot::stop_requested() {
+            self.brake();
+            return;
+        }
         let left = to_pwm(map_deadzone(left_speed, self.min_speed), self.speed_scale);
         let right = to_pwm(map_deadzone(right_speed, self.min_speed), self.speed_scale);
         self.commanding_motion = left != 0 || right != 0;
@@ -180,17 +251,29 @@ impl Motor {
         let Some(port) = &mut self.port else {
             return Ok((0, 0));
         };
-        port.flush_rx();
+        let _ = port.drain_rx(256);
         let res = port
             .write_all(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])
             .and_then(|()| Self::read_encoder_reply_with_ack_skip(port, LIVE_ENCODER_TIMEOUT))
             .map(|(_, l, r)| (l, r));
-        self.record_encoder_outcome(res.is_ok(), Instant::now());
+        let completed = Instant::now();
+        match &res {
+            Ok(_) => self.encoder_sample_time = Some(now + completed.duration_since(now) / 2),
+            Err(error) => {
+                self.encoder_failures += 1;
+                self.encoder_timeouts += u64::from(error.kind() == io::ErrorKind::TimedOut);
+                if self.encoder_failures == 1 || self.encoder_failures.is_multiple_of(16) {
+                    eprintln!(
+                        "[encoder] failures={} timeouts={} last={error}",
+                        self.encoder_failures, self.encoder_timeouts
+                    );
+                }
+            }
+        }
+        self.record_encoder_outcome(res.is_ok(), completed);
         res
     }
 
-    /// Read frames until `timeout` expires, skipping any delayed empty `RSP_ACK` frames
-    /// left over from prior `CMD_SET_SPEED` / `CMD_BRAKE` / `CMD_STOP` commands.
     fn read_encoder_reply_with_ack_skip(
         port: &mut SerialPort,
         timeout: Duration,
@@ -208,10 +291,10 @@ impl Motor {
     fn consume_encoder_frames(
         mut next_frame: impl FnMut() -> io::Result<Option<(u8, [u8; 64], usize)>>,
     ) -> io::Result<(u8, i32, i32)> {
-        for _ in 0..8 {
+        for _ in 0..16 {
             match next_frame()? {
-                Some((RSP_ACK, _, 0)) => continue,
-                Some((code, buf, 8)) if code != RSP_NACK => {
+                Some((RSP_ACK, _, 0 | 1)) => continue,
+                Some((code @ CMD_GET_ENCODER, buf, 8)) => {
                     return Ok((
                         code,
                         i32::from_be_bytes(buf[..4].try_into().unwrap()),
@@ -250,22 +333,84 @@ impl Motor {
         }
     }
 
+    fn clear_pending_input(port: &mut SerialPort) -> io::Result<()> {
+        let count = port.drain_rx(512)?;
+        if count >= 512 && port.read_byte(Duration::ZERO)?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CMD_INIT: continuous UART input before handshake",
+            ));
+        }
+        if count > 0 {
+            eprintln!("[motor] discarded {count} pending UART bytes before CMD_INIT");
+        }
+        Ok(())
+    }
+
+    fn wait_for_ack(
+        expected: u8,
+        timeout: Duration,
+        mut read: impl FnMut(Duration) -> io::Result<Option<(u8, [u8; 64], usize)>>,
+    ) -> io::Result<bool> {
+        let command = match expected {
+            CMD_INIT => "CMD_INIT",
+            CMD_CONFIG => "CMD_CONFIG",
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown handshake command",
+                ))
+            }
+        };
+        let deadline = Instant::now() + timeout;
+        let mut skipped = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match read(remaining)? {
+                Some((RSP_ACK, _, 0)) => return Ok(true),
+                Some((RSP_ACK, payload, 1)) if payload[0] == expected => {
+                    eprintln!("[motor] {command} ACK echo=0x{expected:02X}");
+                    return Ok(true);
+                }
+                Some((RSP_ACK, payload, 1)) => {
+                    skipped += 1;
+                    if skipped == 1 {
+                        eprintln!("[motor] {command}: ignoring ACK for 0x{:02X}", payload[0]);
+                    }
+                }
+                Some((CMD_GET_ENCODER, _, 8)) => {
+                    skipped += 1;
+                    if skipped == 1 {
+                        eprintln!(
+                            "[motor] {command}: skipping encoder reply 0x22 len=8 before ACK"
+                        );
+                    }
+                }
+                Some((RSP_NACK, _, _)) => return Err(io::Error::other(format!("{command}: NACK"))),
+                Some((code, _, length)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{command}: expected ACK, got 0x{code:02X} len={length}"),
+                    ));
+                }
+                None => return Ok(false),
+            }
+        }
+    }
+
     fn cmd_init(&mut self) -> io::Result<()> {
         for attempt in 1..=3 {
             self.send_frame(CMD_INIT, &[])?;
-            match self.recv_frame(Duration::from_millis(500))? {
-                Some((RSP_ACK, _, _)) => {
-                    eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding");
-                    return Ok(());
-                }
-                Some((cmd, _, _)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("CMD_INIT: expected ACK, got 0x{cmd:02X}"),
-                    ));
-                }
-                None => eprintln!("[motor] CMD_INIT: timeout {attempt}/3"),
+            if Self::wait_for_ack(CMD_INIT, Duration::from_millis(500), |remaining| {
+                self.recv_frame(remaining)
+            })? {
+                eprintln!("[motor] CMD_INIT: got ACK, ESP32 is responding");
+                return Ok(());
             }
+            eprintln!("[motor] CMD_INIT: timeout {attempt}/3");
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -278,12 +423,15 @@ impl Motor {
         put_be16(&mut payload[0..2], ppr);
         put_be16(&mut payload[2..4], pwm_freq);
         self.send_frame(CMD_CONFIG, &payload)?;
-        match self.recv_frame(Duration::from_millis(500))? {
-            Some((RSP_ACK, _, _)) => eprintln!("[motor] CMD_CONFIG: got ACK"),
-            Some((RSP_NACK, _, _)) => return Err(io::Error::other("CMD_CONFIG: NACK")),
-            Some((cmd, _, _)) => eprintln!("[motor] CMD_CONFIG: unexpected reply 0x{cmd:02X}"),
-            None => eprintln!("[motor] CMD_CONFIG: no reply, configuration unconfirmed"),
+        if !Self::wait_for_ack(CMD_CONFIG, Duration::from_millis(500), |remaining| {
+            self.recv_frame(remaining)
+        })? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "CMD_CONFIG: no ACK, refusing to drive",
+            ));
         }
+        eprintln!("[motor] CMD_CONFIG: got ACK");
         Ok(())
     }
 
@@ -363,19 +511,26 @@ impl Motor {
         Self::inspect_encoder_with_init(device, true)
     }
 
-    pub fn inspect_encoder_with_init(device: &str, send_init: bool) -> io::Result<(u8, i32, i32)> {
+    fn open_probe(device: &str, send_init: bool) -> io::Result<SerialPort> {
         crate::pinmux::configure_for_device(device);
         let mut port = SerialPort::open(device, 115200, true)?;
         if send_init {
             thread::sleep(Duration::from_millis(80));
-            port.flush_io();
+            Self::clear_pending_input(&mut port)?;
             port.write_all_drain(&[FRAME_SOF0, FRAME_SOF1, CMD_INIT, 0, CMD_INIT])?;
-            match Self::read_frame_stack(&mut port, Duration::from_millis(300))? {
-                Some((RSP_ACK, _, _)) => eprintln!("[encoder] CMD_INIT ACK"),
-                Some((cmd, _, _)) => eprintln!("[encoder] CMD_INIT reply 0x{cmd:02X}"),
-                None => eprintln!("[encoder] CMD_INIT no reply (continuing to probe 0x22)"),
+            if Self::wait_for_ack(CMD_INIT, Duration::from_millis(300), |remaining| {
+                Self::read_frame_stack(&mut port, remaining)
+            })? {
+                eprintln!("[encoder] CMD_INIT ACK");
+            } else {
+                eprintln!("[encoder] CMD_INIT no ACK, reading counters only");
             }
         }
+        Ok(port)
+    }
+
+    pub fn inspect_encoder_with_init(device: &str, send_init: bool) -> io::Result<(u8, i32, i32)> {
+        let mut port = Self::open_probe(device, send_init)?;
         Self::query_encoder_port(&mut port)
     }
 
@@ -385,19 +540,14 @@ impl Motor {
         samples: u32,
         interval_ms: u64,
     ) -> io::Result<()> {
-        crate::pinmux::configure_for_device(device);
-        let mut port = SerialPort::open(device, 115200, true)?;
-        if send_init {
-            thread::sleep(Duration::from_millis(80));
-            port.flush_io();
-            port.write_all_drain(&[FRAME_SOF0, FRAME_SOF1, CMD_INIT, 0, CMD_INIT])?;
-            let _ = Self::read_frame_stack(&mut port, Duration::from_millis(300));
-        }
+        let mut port = Self::open_probe(device, send_init)?;
         let mut prev: Option<(i32, i32)> = None;
         for i in 0..samples {
             match Self::query_encoder_port(&mut port) {
                 Ok((reply, left, right)) => {
-                    let (dl, dr) = prev.map_or((0, 0), |(pl, pr)| (left - pl, right - pr));
+                    let (dl, dr) = prev.map_or((0, 0), |(pl, pr)| {
+                        (left.wrapping_sub(pl), right.wrapping_sub(pr))
+                    });
                     prev = Some((left, right));
                     println!(
                         "#{i:03} reply={reply:#04x} left={left} right={right} dL={dl:+} dR={dr:+}"
@@ -413,7 +563,7 @@ impl Motor {
     }
 
     fn query_encoder_port(port: &mut SerialPort) -> io::Result<(u8, i32, i32)> {
-        port.flush_rx();
+        let _ = port.drain_rx(256);
         port.write_all_drain(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])?;
         Self::read_encoder_reply_with_ack_skip(port, Duration::from_millis(200))
     }
@@ -556,6 +706,66 @@ mod tests {
     use super::{checksum, map_deadzone, to_pwm};
 
     #[test]
+    fn handshake_skips_only_complete_encoder_frames_and_requires_ack() {
+        use super::{Motor, CMD_GET_ENCODER, RSP_ACK, RSP_NACK};
+        use std::time::Duration;
+
+        let check = |frames: &[(u8, usize)]| {
+            let mut replies = frames.iter();
+            Motor::wait_for_ack(super::CMD_INIT, Duration::from_millis(500), |_| {
+                Ok(replies
+                    .next()
+                    .map(|&(code, length)| (code, [0; 64], length)))
+            })
+        };
+        let encoder = (CMD_GET_ENCODER, 8);
+        let ack = (RSP_ACK, 0);
+        assert!(check(&[ack]).unwrap());
+        assert!(check(&[encoder, encoder, ack]).unwrap());
+        assert!(!check(&[encoder]).unwrap());
+        assert!(!check(&[]).unwrap());
+        for invalid in [(RSP_NACK, 0), (CMD_GET_ENCODER, 7), (0x33, 8), (RSP_ACK, 8)] {
+            assert!(check(&[encoder, invalid, ack]).is_err());
+        }
+    }
+
+    #[test]
+    fn handshake_accepts_only_matching_single_byte_echoes() {
+        use super::{Duration, Motor, CMD_CONFIG, CMD_INIT, CMD_RESET, RSP_ACK};
+        let check = |expected, echoes: &[u8]| {
+            let mut frames = echoes.iter();
+            Motor::wait_for_ack(expected, Duration::from_millis(500), |_| {
+                Ok(frames.next().map(|&echo| {
+                    let mut payload = [0; 64];
+                    payload[0] = echo;
+                    (RSP_ACK, payload, 1)
+                }))
+            })
+            .unwrap()
+        };
+        assert!(check(CMD_INIT, &[CMD_INIT]));
+        assert!(check(CMD_CONFIG, &[CMD_RESET, CMD_INIT, CMD_CONFIG]));
+        assert!(!check(CMD_INIT, &[CMD_RESET, CMD_CONFIG]));
+        assert!(!check(CMD_CONFIG, &[CMD_INIT, 0]));
+    }
+
+    #[test]
+    fn encoder_traffic_does_not_extend_ack_deadline() {
+        use super::{Duration, Motor, CMD_GET_ENCODER};
+
+        let mut reads = 0;
+        let received =
+            Motor::wait_for_ack(super::CMD_CONFIG, Duration::from_millis(10), |remaining| {
+                reads += 1;
+                assert_eq!(reads, 1);
+                std::thread::sleep(remaining);
+                Ok(Some((CMD_GET_ENCODER, [0; 64], 8)))
+            })
+            .unwrap();
+        assert!(!received);
+    }
+
+    #[test]
     fn checksum_matches_protocol() {
         assert_eq!(checksum(0x02, 4, &[0x12, 0x48, 0x4E, 0x20]), 0x32);
     }
@@ -611,7 +821,7 @@ mod tests {
         enc_payload[0..4].copy_from_slice(&1234i32.to_be_bytes());
         enc_payload[4..8].copy_from_slice(&(-567i32).to_be_bytes());
         let mut seq = vec![
-            Some((super::RSP_ACK, [0u8; 64], 0usize)),
+            Some((super::RSP_ACK, [0u8; 64], 1usize)),
             Some((super::RSP_ACK, [0u8; 64], 0usize)),
             Some((0x22u8, enc_payload, 8usize)),
         ]
@@ -619,5 +829,41 @@ mod tests {
         let (code, l, r) =
             super::Motor::consume_encoder_frames(|| Ok(seq.next().flatten())).unwrap();
         assert_eq!((code, l, r), (0x22, 1234, -567));
+    }
+
+    #[test]
+    fn ack_only_nack_and_malformed_encoder_frames_never_supply_ticks() {
+        for (code, length) in [
+            (super::RSP_ACK, 8),
+            (super::RSP_NACK, 1),
+            (super::CMD_GET_ENCODER, 7),
+        ] {
+            let result = super::Motor::consume_encoder_frames(|| Ok(Some((code, [0; 64], length))));
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        }
+        let result =
+            super::Motor::consume_encoder_frames(|| Ok(Some((super::RSP_ACK, [0; 64], 1))));
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn motor_open_settle_remaining_saturates_to_zero() {
+        use std::time::Duration;
+        assert_eq!(
+            super::settle_remaining(Duration::from_millis(0)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            super::settle_remaining(Duration::from_millis(35)),
+            Duration::from_millis(65)
+        );
+        assert_eq!(
+            super::settle_remaining(Duration::from_millis(100)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            super::settle_remaining(Duration::from_millis(250)),
+            Duration::ZERO
+        );
     }
 }

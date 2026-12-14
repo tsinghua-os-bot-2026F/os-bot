@@ -286,13 +286,26 @@ impl UsbCamera {
     }
 
     pub fn prepare(&mut self, config: &ChassisConfig) -> io::Result<()> {
-        if let Err(err) = self.try_set_exposure_lock(false) {
-            eprintln!("[camera] auto AE/WB unavailable: {err}");
+        let explicit_manual =
+            config.lock_exposure && config.cam_exposure_100us != 0 && config.cam_wb_temp_k != 0;
+        if !explicit_manual {
+            if let Err(err) = self.try_set_exposure_lock(false) {
+                eprintln!("[camera] auto AE/WB unavailable: {err}");
+            }
         }
         if config.lock_exposure {
-            let mut warmup = CameraFrame::default();
-            for _ in 0..6 {
-                self.get_frame_into(&mut warmup)?;
+            let warmup_frames = if explicit_manual {
+                0
+            } else if config.cam_exposure_100us != 0 {
+                config.cam_warmup_frames.min(2)
+            } else {
+                config.cam_warmup_frames
+            };
+            if warmup_frames > 0 {
+                let mut warmup = CameraFrame::default();
+                for _ in 0..warmup_frames {
+                    self.get_frame_into(&mut warmup)?;
+                }
             }
             let result = if config.cam_exposure_100us != 0
                 || config.cam_gain != 0
@@ -520,6 +533,24 @@ mod tests {
     }
 
     #[test]
+    fn prepare_skips_warmup_frames_for_explicit_manual_exposure() {
+        let mut camera = UsbCamera {
+            file: File::open("/dev/null").unwrap(),
+            info: info(360),
+            mmap_view: None,
+        };
+        let cfg = ChassisConfig {
+            lock_exposure: true,
+            cam_exposure_100us: 80,
+            cam_wb_temp_k: 4500,
+            cam_warmup_frames: 6,
+            ..Default::default()
+        };
+        // Explicit manual exposure+WB skips warmup frame reads (which would fail on /dev/null).
+        camera.prepare(&cfg).unwrap();
+    }
+
+    #[test]
     fn mmap_requires_current_complete_i422_frame() {
         for height in [360, 480] {
             let meta = MmapFrameMeta {
@@ -575,14 +606,16 @@ mod tests {
         );
         let defaults: ChassisConfig = toml::from_str("").unwrap();
         assert!(!defaults.camera_mmap && !defaults.lock_exposure);
-        let tuned: ChassisConfig = toml::from_str("lock_exposure=true\ncam_exposure_100us=100\ncam_gain=32\ncam_wb_temp_k=4500\ncamera_mmap=true").unwrap();
+        assert_eq!(defaults.cam_warmup_frames, 3);
+        let tuned: ChassisConfig = toml::from_str("lock_exposure=true\ncam_exposure_100us=100\ncam_gain=32\ncam_wb_temp_k=4500\ncam_warmup_frames=0\ncamera_mmap=true").unwrap();
         assert_eq!(
             (
                 tuned.cam_exposure_100us,
                 tuned.cam_gain,
-                tuned.cam_wb_temp_k
+                tuned.cam_wb_temp_k,
+                tuned.cam_warmup_frames,
             ),
-            (100, 32, 4500)
+            (100, 32, 4500, 0)
         );
         assert!(tuned.lock_exposure && tuned.camera_mmap);
     }

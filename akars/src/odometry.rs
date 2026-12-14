@@ -5,6 +5,8 @@
 //! All types stay `Copy` (zero heap allocation) so `RobotState` remains `Copy`.
 
 use crate::config::ChassisConfig;
+use crate::config::Config;
+use crate::geometry::{Point, Pose};
 use std::f32::consts::{PI, TAU};
 use std::time::{Duration, Instant};
 
@@ -229,6 +231,15 @@ impl VelocityPi {
 }
 
 impl Odometry {
+    pub fn pose(&self) -> Pose {
+        Pose {
+            position: Point {
+                forward: self.x_mm,
+                left: self.y_mm,
+            },
+            heading: self.theta_rad,
+        }
+    }
     /// Integrate raw encoder counts `(left_ticks, right_ticks)` at `Instant::now()`.
     pub fn update(
         &mut self,
@@ -249,6 +260,18 @@ impl Odometry {
         chassis: &ChassisConfig,
         ppr: u16,
         now: Instant,
+    ) -> (f32, f32, i32) {
+        self.integrate(left_ticks, right_ticks, chassis, ppr, now, [1., 1.])
+    }
+
+    fn integrate(
+        &mut self,
+        left_ticks: i32,
+        right_ticks: i32,
+        chassis: &ChassisConfig,
+        ppr: u16,
+        now: Instant,
+        scales: [f32; 2],
     ) -> (f32, f32, i32) {
         let prev_time = self.last_time.replace(now);
         let Some((prev_l, prev_r)) = self.last_enc.replace((left_ticks, right_ticks)) else {
@@ -277,8 +300,8 @@ impl Odometry {
 
         let ppr_f = (ppr.max(1)) as f32;
         let mm_per_tick = PI * chassis.wheel_diameter_mm.max(1.0) / ppr_f;
-        let dist_l = dl as f32 * mm_per_tick;
-        let dist_r = dr as f32 * mm_per_tick;
+        let dist_l = dl as f32 * mm_per_tick * scales[0];
+        let dist_r = dr as f32 * mm_per_tick * scales[1];
 
         let ds = 0.5 * (dist_l + dist_r);
         let wheel_base = chassis.wheel_base_mm.max(10.0);
@@ -505,7 +528,259 @@ fn dist_sq(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     dx * dx + dy * dy
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Quality {
+    #[default]
+    Lost,
+    Limited,
+    Good,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Alignment {
+    #[default]
+    NoPose,
+    Ok,
+    EncoderError,
+    StaleImage,
+    PoseGap,
+    OutOfHistory,
+    FutureImage,
+    LostPose,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Localizer {
+    pub odom: Odometry,
+    history: [Option<(Instant, Pose)>; 96],
+    next: usize,
+    valid_samples: u16,
+    pub error_mm: f32,
+    pub error_deg: f32,
+    pub path_mm: f32,
+    pub resets: u32,
+    wheel_progress: [Option<(Instant, i32)>; 2],
+    stalled: [Option<i32>; 2],
+}
+
+impl Default for Localizer {
+    fn default() -> Self {
+        Self {
+            odom: Odometry::default(),
+            history: [None; 96],
+            next: 0,
+            valid_samples: 0,
+            error_mm: 0.,
+            error_deg: 0.,
+            path_mm: 0.,
+            resets: 0,
+            wheel_progress: [None; 2],
+            stalled: [None; 2],
+        }
+    }
+}
+
+impl Localizer {
+    pub fn sample(&mut self, ticks: (i32, i32), sampled: Instant, moving: bool, cfg: &Config) {
+        self.sample_wheels(ticks, sampled, [moving; 2], cfg);
+    }
+
+    pub fn sample_wheels(
+        &mut self,
+        ticks: (i32, i32),
+        sampled: Instant,
+        commanded: [bool; 2],
+        cfg: &Config,
+    ) {
+        let params = cfg.localization;
+        let moving = commanded.iter().any(|active| *active);
+        let readings = [ticks.0, ticks.1];
+        for (slot, reading) in self.stalled.iter_mut().zip(readings) {
+            if slot.is_some_and(|origin| {
+                reading.wrapping_sub(origin).unsigned_abs() >= STALL_TICK_THRESHOLD as u32
+            }) {
+                *slot = None;
+            }
+        }
+        if self.stalled.iter().any(Option::is_some) {
+            return;
+        }
+        if let (Some(last), Some(previous)) = (self.odom.last_time, self.odom.last_enc) {
+            if sampled <= last {
+                return;
+            }
+            let elapsed = sampled.duration_since(last).as_secs_f32();
+            let delta = ticks
+                .0
+                .wrapping_sub(previous.0)
+                .unsigned_abs()
+                .max(ticks.1.wrapping_sub(previous.1).unsigned_abs());
+            let speed_limit = 3200. * elapsed * cfg.motor.ppr as f32
+                / (PI * cfg.chassis.wheel_diameter_mm.max(1.))
+                + 100.;
+            if delta > MAX_STEP_TICKS as u32
+                || delta as f32 > speed_limit
+                || (elapsed > 0.38 && (moving || delta > 12))
+            {
+                self.invalidate();
+            }
+        }
+        for (index, reading) in readings.into_iter().enumerate() {
+            if !commanded[index] {
+                self.wheel_progress[index] = None;
+                continue;
+            }
+            let (since, origin) = *self.wheel_progress[index].get_or_insert((sampled, reading));
+            if reading.wrapping_sub(origin).unsigned_abs() >= STALL_TICK_THRESHOLD as u32 {
+                self.wheel_progress[index] = Some((sampled, reading));
+            } else if sampled.saturating_duration_since(since) > Duration::from_millis(500) {
+                self.stalled[index] = Some(reading);
+            }
+        }
+        if self.stalled.iter().any(Option::is_some) {
+            self.invalidate();
+            return;
+        }
+        let (distance, turn, _) = self.odom.integrate(
+            ticks.0,
+            ticks.1,
+            &cfg.chassis,
+            cfg.motor.ppr,
+            sampled,
+            [params.left_scale, params.right_scale],
+        );
+        self.path_mm += distance.abs();
+        self.error_deg += distance.abs() * 0.00055 + turn.abs().to_degrees() * 0.006;
+        self.error_mm +=
+            distance.abs() * (0.012 + 0.25 * self.error_deg.to_radians()) + 1.2 * turn.abs();
+        self.history[self.next] = Some((sampled, self.odom.pose()));
+        self.next = (self.next + 1) % self.history.len();
+        self.valid_samples = self.valid_samples.saturating_add(1);
+    }
+
+    pub fn invalidate(&mut self) {
+        *self = Self {
+            resets: self.resets.saturating_add(1),
+            path_mm: self.path_mm,
+            stalled: self.stalled,
+            ..Self::default()
+        };
+    }
+
+    pub fn renew_map_origin(&mut self, cfg: &Config) {
+        if self.error_mm >= cfg.localization.max_pose_error_mm
+            || self.error_deg >= cfg.localization.max_heading_error_deg
+        {
+            let continuous = self.odom;
+            self.invalidate();
+            self.odom = continuous;
+        }
+    }
+
+    pub fn quality(&self, now: Instant, cfg: &Config) -> Quality {
+        let Some(last) = self.odom.last_time else {
+            return Quality::Lost;
+        };
+        let age = now.saturating_duration_since(last);
+        let ratio = (self.error_mm / cfg.localization.max_pose_error_mm)
+            .max(self.error_deg / cfg.localization.max_heading_error_deg);
+        if self.valid_samples < 2
+            || age > Duration::from_millis(250)
+            || !ratio.is_finite()
+            || ratio >= 1.
+        {
+            Quality::Lost
+        } else if age > Duration::from_millis(125) || ratio > 0.68 {
+            Quality::Limited
+        } else {
+            Quality::Good
+        }
+    }
+
+    pub fn pose_at(&self, at: Instant, cfg: &Config) -> Option<Pose> {
+        self.aligned_pose(at, cfg).ok()
+    }
+
+    pub(crate) fn aligned_pose(&self, at: Instant, cfg: &Config) -> Result<Pose, Alignment> {
+        let last = self.odom.last_time.ok_or(Alignment::NoPose)?;
+        if last.saturating_duration_since(at)
+            > Duration::from_millis(cfg.localization.pose_history_ms.min(2000))
+        {
+            return Err(Alignment::OutOfHistory);
+        }
+        let mut newer: Option<(Instant, Pose)> = None;
+        for back in 1..=self.history.len() {
+            let (time, pose) = self.history
+                [(self.next + self.history.len() - back) % self.history.len()]
+            .ok_or(Alignment::OutOfHistory)?;
+            if time == at {
+                return Ok(pose);
+            }
+            if time < at {
+                if let Some((end, after)) = newer {
+                    let span = end.duration_since(time);
+                    if span > Duration::from_millis(220) {
+                        return Err(Alignment::PoseGap);
+                    }
+                    return Ok(pose.interpolate(
+                        after,
+                        at.duration_since(time).as_secs_f32() / span.as_secs_f32(),
+                    ));
+                }
+                return (at.duration_since(time) <= Duration::from_millis(35))
+                    .then_some(pose)
+                    .ok_or(Alignment::FutureImage);
+            }
+            newer = Some((time, pose));
+        }
+        Err(Alignment::OutOfHistory)
+    }
+
+    pub fn correct(&mut self, reference: Pose, delta: Point, turn: f32, paired: bool) {
+        let shift = Pose {
+            position: Point {
+                forward: reference.position.forward + delta.forward,
+                left: reference.position.left + delta.left,
+            },
+            heading: turn,
+        };
+        let transform = |pose: Pose| Pose {
+            position: shift.project(Point {
+                forward: pose.position.forward - reference.position.forward,
+                left: pose.position.left - reference.position.left,
+            }),
+            heading: wrap_angle(pose.heading + turn),
+        };
+        for (_, pose) in self.history.iter_mut().flatten() {
+            *pose = transform(*pose);
+        }
+        let adjusted = transform(self.odom.pose());
+        self.odom.x_mm = adjusted.position.forward;
+        self.odom.y_mm = adjusted.position.left;
+        self.odom.theta_rad = adjusted.heading;
+        self.error_deg *= 0.94;
+        if paired {
+            self.error_mm *= 0.9;
+        } else {
+            // Single anchored bucket still bounds drift along repeated sightings.
+            self.error_mm = (self.error_mm * 0.985).max(15.).min(self.error_mm);
+        }
+    }
+
+    pub fn anchor_at_deposit(&mut self, cfg: &Config) {
+        self.error_mm = self
+            .error_mm
+            .min(cfg.localization.max_pose_error_mm * 0.35);
+        self.error_deg = self
+            .error_deg
+            .min(cfg.localization.max_heading_error_deg * 0.35);
+    }
+}
+
 pub(crate) fn wrap_angle(mut angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return f32::NAN;
+    }
     while angle > PI {
         angle -= TAU;
     }
