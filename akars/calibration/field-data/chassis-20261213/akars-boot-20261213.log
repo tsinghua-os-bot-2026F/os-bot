@@ -1,0 +1,314 @@
+[boot] hunt-fix model=/root/active.cvimodel motor=/dev/ttyS1 arm=/dev/ttyS2
+[config] loaded /root/akars.toml
+[camera] opened /dev/cvi-usb-camera0: 640x360 format=1 connected=true
+version: 1.4.0
+[dbg] model opened, opening motor /dev/ttyS1 ...
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened, sleeping 100ms
+[dbg][motor] flushed, sending CMD_INIT
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG: got ACK
+[dbg] motor opened, opening arm /dev/ttyS2 ...
+[pinmux] UART2 pads routed (IIC0 SCL/SDA -> UART2 TX/RX)
+[dbg] arm opened, entering tennis hunter ...
+[bucket] classes=Some(1) vision=hsv
+[tpu] in=640x480 fmt=Yuv420Planar aligned=true outputs=1 classes=Some(1) out[0]=[1,5,6300,1]:fmt=0:q=1.0000
+[hunt] latest_frame=false async_tpu=false mmap=false
+[hunt] far=62 near=27 sweep_ms=6500 grab=0.300..0.460 aim=35 width_range=true blind_turns=0 bucket=true
+[hunt] waiting for first frame
+[hunt] first frame seq=1 capture_us=35454
+[hunt] first inference OK detections=0
+[time] frame=1 capture=35.5 pre=7.7 fwd=44.0 post=1.1 ms
+[detect] missed 1/8 frames, holding
+[vision] seq=1 skipped=0 delivery_age_us=56739 request_age_us=92189
+[FPS] 11.09 avg: 11.09 (90.2ms, control=2.0ms)
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[motor] first drive sent left_pwm=26 right_pwm=-26
+[time] frame=30 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=30 skipped=0 delivery_age_us=41792 request_age_us=62105
+[FPS] 16.43 avg: 16.93 (60.9ms, control=1.2ms)
+[time] frame=60 capture=20.3 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=60 skipped=0 delivery_age_us=47667 request_age_us=67941
+[FPS] 16.43 avg: 16.99 (60.9ms, control=1.2ms)
+[time] frame=90 capture=16.2 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=90 skipped=0 delivery_age_us=41847 request_age_us=58072
+[FPS] 17.53 avg: 17.03 (57.1ms, control=1.5ms)
+[search] shift=1 duration_ms=300 speed=27
+[time] frame=120 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=120 skipped=0 delivery_age_us=47668 request_age_us=67994
+[FPS] 16.39 avg: 17.04 (61.0ms, control=1.2ms)
+[search] sweep turn=40 shifts=1
+[time] frame=150 capture=20.5 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=150 skipped=0 delivery_age_us=41826 request_age_us=62291
+[FPS] 16.32 avg: 17.06 (61.3ms, control=1.5ms)
+[time] frame=180 capture=20.6 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=180 skipped=0 delivery_age_us=47842 request_age_us=68445
+[FPS] 16.23 avg: 17.06 (61.6ms, control=1.5ms)
+[time] frame=210 capture=20.5 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=210 skipped=0 delivery_age_us=41984 request_age_us=62518
+[FPS] 16.27 avg: 17.06 (61.5ms, control=1.5ms)
+[search] shift=2 duration_ms=300 speed=27
+[search] sweep turn=40 shifts=2
+[time] frame=240 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=240 skipped=0 delivery_age_us=47783 request_age_us=68216
+[FPS] 16.36 avg: 17.06 (61.1ms, control=1.2ms)
+[time] frame=270 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=270 skipped=0 delivery_age_us=41918 request_age_us=62368
+[FPS] 16.35 avg: 17.07 (61.2ms, control=1.2ms)
+[time] frame=300 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=300 skipped=0 delivery_age_us=52400 request_age_us=72876
+[FPS] 16.35 avg: 17.11 (61.2ms, control=1.2ms)
+[time] frame=330 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=330 skipped=0 delivery_age_us=41893 request_age_us=62411
+[FPS] 16.36 avg: 17.15 (61.1ms, control=1.2ms)
+[time] frame=360 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=360 skipped=0 delivery_age_us=53030 request_age_us=73482
+[FPS] 16.38 avg: 17.17 (61.1ms, control=1.2ms)
+[time] frame=390 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=390 skipped=0 delivery_age_us=41918 request_age_us=62364
+[FPS] 16.36 avg: 17.20 (61.1ms, control=1.1ms)
+[time] frame=420 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=420 skipped=0 delivery_age_us=52499 request_age_us=72937
+[FPS] 16.34 avg: 17.21 (61.2ms, control=1.2ms)
+[time] frame=450 capture=20.4 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=450 skipped=0 delivery_age_us=41894 request_age_us=62225
+[FPS] 16.39 avg: 17.23 (61.0ms, control=1.1ms)
+[time] frame=480 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=480 skipped=0 delivery_age_us=52533 request_age_us=72967
+[FPS] 16.36 avg: 17.24 (61.1ms, control=1.2ms)
+[time] frame=510 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=510 skipped=0 delivery_age_us=41996 request_age_us=62495
+[FPS] 16.34 avg: 17.24 (61.2ms, control=1.2ms)
+[time] frame=540 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=540 skipped=0 delivery_age_us=48957 request_age_us=69396
+[FPS] 16.36 avg: 17.23 (61.1ms, control=1.2ms)
+[time] frame=570 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=570 skipped=0 delivery_age_us=41870 request_age_us=62379
+[FPS] 16.36 avg: 17.23 (61.1ms, control=1.2ms)
+[time] frame=600 capture=20.5 pre=7.1 fwd=40.8 post=1.1 ms
+[vision] seq=600 skipped=0 delivery_age_us=66899 request_age_us=87367
+[FPS] 14.08 avg: 17.25 (71.0ms, control=1.5ms)
+[time] frame=630 capture=20.4 pre=7.4 fwd=31.2 post=1.1 ms
+[vision] seq=630 skipped=0 delivery_age_us=42153 request_age_us=62582
+[FPS] 16.25 avg: 17.29 (61.5ms, control=1.5ms)
+[time] frame=660 capture=20.6 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=660 skipped=0 delivery_age_us=50504 request_age_us=71070
+[FPS] 16.24 avg: 17.30 (61.6ms, control=1.5ms)
+[time] frame=690 capture=4.3 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=690 skipped=0 delivery_age_us=41922 request_age_us=46187
+[FPS] 22.16 avg: 17.30 (45.1ms, control=1.5ms)
+[time] frame=720 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=720 skipped=0 delivery_age_us=47769 request_age_us=68209
+[FPS] 16.30 avg: 17.29 (61.4ms, control=1.6ms)
+[time] frame=750 capture=20.5 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=750 skipped=0 delivery_age_us=41832 request_age_us=62360
+[FPS] 16.31 avg: 17.28 (61.3ms, control=1.5ms)
+[time] frame=780 capture=20.4 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=780 skipped=0 delivery_age_us=47788 request_age_us=68181
+[FPS] 16.36 avg: 17.27 (61.1ms, control=1.3ms)
+[time] frame=810 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=810 skipped=0 delivery_age_us=41788 request_age_us=62220
+[FPS] 16.40 avg: 17.27 (61.0ms, control=1.2ms)
+[time] frame=840 capture=20.3 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=840 skipped=0 delivery_age_us=47736 request_age_us=68028
+[FPS] 16.41 avg: 17.26 (61.0ms, control=1.3ms)
+[time] frame=870 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=870 skipped=0 delivery_age_us=41876 request_age_us=62140
+[FPS] 16.42 avg: 17.25 (60.9ms, control=1.2ms)
+[time] frame=900 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=900 skipped=0 delivery_age_us=47706 request_age_us=67990
+[FPS] 16.41 avg: 17.25 (61.0ms, control=1.3ms)
+[time] frame=930 capture=20.3 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=930 skipped=0 delivery_age_us=41867 request_age_us=62191
+[FPS] 16.42 avg: 17.24 (60.9ms, control=1.2ms)
+[time] frame=960 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=960 skipped=0 delivery_age_us=47867 request_age_us=68355
+[FPS] 16.28 avg: 17.24 (61.4ms, control=1.6ms)
+[time] frame=990 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=990 skipped=0 delivery_age_us=41909 request_age_us=62379
+[FPS] 16.31 avg: 17.23 (61.3ms, control=1.5ms)
+[time] frame=1020 capture=20.4 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=1020 skipped=0 delivery_age_us=47814 request_age_us=68258
+[FPS] 16.30 avg: 17.23 (61.3ms, control=1.6ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1050 capture=35.1 pre=7.1 fwd=31.1 post=1.1 ms
+[search] sweep turn=40 shifts=2
+[vision] seq=1050 skipped=1 delivery_age_us=42476 request_age_us=77581
+[FPS] 13.08 avg: 17.22 (76.5ms, control=2.1ms)
+[time] frame=1080 capture=20.6 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1080 skipped=0 delivery_age_us=47851 request_age_us=68458
+[FPS] 16.23 avg: 17.22 (61.6ms, control=1.6ms)
+[time] frame=1110 capture=20.7 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=1110 skipped=0 delivery_age_us=42006 request_age_us=62662
+[FPS] 16.23 avg: 17.21 (61.6ms, control=1.5ms)
+[time] frame=1140 capture=20.6 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=1140 skipped=0 delivery_age_us=47873 request_age_us=68424
+[FPS] 16.25 avg: 17.21 (61.5ms, control=1.5ms)
+[time] frame=1170 capture=7.3 pre=7.2 fwd=64.5 post=1.1 ms
+[vision] seq=1170 skipped=0 delivery_age_us=75410 request_age_us=82746
+[FPS] 12.25 avg: 17.21 (81.7ms, control=1.5ms)
+[time] frame=1200 capture=20.6 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1200 skipped=0 delivery_age_us=47806 request_age_us=68404
+[FPS] 16.25 avg: 17.21 (61.5ms, control=1.5ms)
+[time] frame=1230 capture=20.5 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1230 skipped=0 delivery_age_us=42122 request_age_us=62651
+[FPS] 16.25 avg: 17.21 (61.5ms, control=1.5ms)
+[time] frame=1260 capture=12.5 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1260 skipped=0 delivery_age_us=55362 request_age_us=67903
+[FPS] 18.69 avg: 17.22 (53.5ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=2
+[time] frame=1290 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1290 skipped=0 delivery_age_us=41828 request_age_us=62075
+[FPS] 16.44 avg: 17.23 (60.8ms, control=1.2ms)
+[time] frame=1320 capture=20.7 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1320 skipped=0 delivery_age_us=54028 request_age_us=74718
+[FPS] 16.22 avg: 17.23 (61.6ms, control=1.5ms)
+[time] frame=1350 capture=20.6 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1350 skipped=0 delivery_age_us=42027 request_age_us=62591
+[FPS] 16.26 avg: 17.24 (61.5ms, control=1.5ms)
+[time] frame=1380 capture=20.7 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=1380 skipped=0 delivery_age_us=53704 request_age_us=74357
+[FPS] 16.25 avg: 17.25 (61.5ms, control=1.5ms)
+[time] frame=1410 capture=20.4 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1410 skipped=0 delivery_age_us=41954 request_age_us=62324
+[FPS] 16.37 avg: 17.26 (61.1ms, control=1.2ms)
+[time] frame=1440 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1440 skipped=0 delivery_age_us=56625 request_age_us=77080
+[FPS] 16.34 avg: 17.26 (61.2ms, control=1.2ms)
+[time] frame=1470 capture=20.4 pre=7.3 fwd=31.3 post=1.1 ms
+[vision] seq=1470 skipped=0 delivery_age_us=42046 request_age_us=62373
+[FPS] 16.36 avg: 17.27 (61.1ms, control=1.2ms)
+[time] frame=1500 capture=20.6 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1500 skipped=0 delivery_age_us=54934 request_age_us=75527
+[FPS] 16.23 avg: 17.28 (61.6ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=2
+[time] frame=1530 capture=20.3 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1530 skipped=0 delivery_age_us=42072 request_age_us=62340
+[FPS] 16.37 avg: 17.28 (61.1ms, control=1.2ms)
+[time] frame=1560 capture=20.6 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1560 skipped=0 delivery_age_us=55753 request_age_us=76364
+[FPS] 16.24 avg: 17.29 (61.6ms, control=1.5ms)
+[time] frame=1590 capture=20.4 pre=7.4 fwd=31.2 post=1.1 ms
+[vision] seq=1590 skipped=0 delivery_age_us=42211 request_age_us=62631
+[FPS] 16.24 avg: 17.30 (61.6ms, control=1.5ms)
+[time] frame=1620 capture=9.6 pre=7.1 fwd=56.2 post=1.1 ms
+[vision] seq=1620 skipped=0 delivery_age_us=80535 request_age_us=90146
+[FPS] 13.22 avg: 17.30 (75.6ms, control=1.5ms)
+[time] frame=1650 capture=20.4 pre=7.4 fwd=31.2 post=1.1 ms
+[vision] seq=1650 skipped=0 delivery_age_us=42226 request_age_us=62652
+[FPS] 16.22 avg: 17.31 (61.6ms, control=1.5ms)
+[time] frame=1680 capture=20.6 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=1680 skipped=0 delivery_age_us=55362 request_age_us=75975
+[FPS] 16.25 avg: 17.32 (61.5ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=2
+[time] frame=1710 capture=20.3 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=1710 skipped=0 delivery_age_us=41905 request_age_us=62214
+[FPS] 16.35 avg: 17.32 (61.2ms, control=1.5ms)
+[time] frame=1740 capture=20.6 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1740 skipped=0 delivery_age_us=55230 request_age_us=75834
+[FPS] 16.22 avg: 17.33 (61.7ms, control=1.6ms)
+[time] frame=1770 capture=4.7 pre=7.3 fwd=47.4 post=1.1 ms
+[vision] seq=1770 skipped=0 delivery_age_us=58370 request_age_us=63082
+[FPS] 16.14 avg: 17.33 (61.9ms, control=1.5ms)
+[time] frame=1800 capture=20.6 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=1800 skipped=0 delivery_age_us=55337 request_age_us=75938
+[FPS] 16.24 avg: 17.34 (61.6ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=2
+[time] frame=1830 capture=20.3 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=1830 skipped=0 delivery_age_us=41769 request_age_us=62066
+[FPS] 16.44 avg: 17.33 (60.8ms, control=1.2ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=2
+[time] frame=1860 capture=20.6 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=1860 skipped=0 delivery_age_us=48103 request_age_us=68706
+[FPS] 16.25 avg: 17.33 (61.6ms, control=1.5ms)
+[time] frame=1890 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1890 skipped=0 delivery_age_us=41922 request_age_us=62384
+[FPS] 16.35 avg: 17.32 (61.2ms, control=1.2ms)
+[time] frame=1920 capture=20.5 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=1920 skipped=0 delivery_age_us=48046 request_age_us=68565
+[FPS] 16.35 avg: 17.32 (61.2ms, control=1.2ms)
+[time] frame=1950 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=1950 skipped=0 delivery_age_us=41901 request_age_us=62378
+[FPS] 16.36 avg: 17.32 (61.1ms, control=1.2ms)
+[time] frame=1980 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=1980 skipped=0 delivery_age_us=48036 request_age_us=68510
+[FPS] 16.35 avg: 17.31 (61.2ms, control=1.2ms)
+[time] frame=2010 capture=20.5 pre=7.2 fwd=31.3 post=1.1 ms
+[vision] seq=2010 skipped=0 delivery_age_us=41950 request_age_us=62446
+[FPS] 16.35 avg: 17.31 (61.2ms, control=1.2ms)
+[time] frame=2040 capture=20.5 pre=7.1 fwd=31.3 post=1.1 ms
+[vision] seq=2040 skipped=0 delivery_age_us=48079 request_age_us=68550
+[FPS] 16.36 avg: 17.31 (61.1ms, control=1.2ms)
+[time] frame=2070 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=2070 skipped=0 delivery_age_us=41795 request_age_us=62110
+[FPS] 16.42 avg: 17.30 (60.9ms, control=1.2ms)
+[time] frame=2100 capture=20.3 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2100 skipped=0 delivery_age_us=48021 request_age_us=68323
+[FPS] 16.41 avg: 17.30 (60.9ms, control=1.2ms)
+[time] frame=2130 capture=20.4 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=2130 skipped=0 delivery_age_us=41773 request_age_us=62130
+[FPS] 16.42 avg: 17.30 (60.9ms, control=1.2ms)
+[time] frame=2160 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2160 skipped=0 delivery_age_us=47859 request_age_us=68221
+[FPS] 16.39 avg: 17.30 (61.0ms, control=1.3ms)
+[time] frame=2190 capture=20.4 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=2190 skipped=0 delivery_age_us=41854 request_age_us=62196
+[FPS] 16.41 avg: 17.29 (60.9ms, control=1.2ms)
+[time] frame=2220 capture=5.2 pre=7.2 fwd=43.9 post=1.1 ms
+[vision] seq=2220 skipped=0 delivery_age_us=60628 request_age_us=65788
+[FPS] 17.11 avg: 17.29 (58.4ms, control=1.1ms)
+[time] frame=2250 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2250 skipped=0 delivery_age_us=41773 request_age_us=62198
+[FPS] 16.40 avg: 17.29 (61.0ms, control=1.2ms)
+[time] frame=2280 capture=20.3 pre=7.2 fwd=31.2 post=1.1 ms
+[vision] seq=2280 skipped=0 delivery_age_us=48035 request_age_us=68346
+[FPS] 16.41 avg: 17.29 (61.0ms, control=1.2ms)
+[time] frame=2310 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2310 skipped=0 delivery_age_us=41906 request_age_us=62345
+[FPS] 16.32 avg: 17.28 (61.3ms, control=1.5ms)
+[time] frame=2340 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2340 skipped=0 delivery_age_us=47982 request_age_us=68486
+[FPS] 16.27 avg: 17.28 (61.5ms, control=1.6ms)
+[time] frame=2370 capture=20.5 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=2370 skipped=0 delivery_age_us=41859 request_age_us=62334
+[FPS] 16.31 avg: 17.28 (61.3ms, control=1.5ms)
+[time] frame=2400 capture=20.4 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=2400 skipped=0 delivery_age_us=48141 request_age_us=68608
+[FPS] 16.27 avg: 17.28 (61.5ms, control=1.7ms)
+[time] frame=2430 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2430 skipped=0 delivery_age_us=41959 request_age_us=62385
+[FPS] 16.31 avg: 17.28 (61.3ms, control=1.5ms)
+[time] frame=2460 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2460 skipped=0 delivery_age_us=48158 request_age_us=68658
+[FPS] 16.27 avg: 17.27 (61.5ms, control=1.6ms)
+[time] frame=2490 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2490 skipped=0 delivery_age_us=41908 request_age_us=62403
+[FPS] 16.31 avg: 17.27 (61.3ms, control=1.5ms)
+[time] frame=2520 capture=20.4 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2520 skipped=0 delivery_age_us=48056 request_age_us=68488
+[FPS] 16.28 avg: 17.27 (61.4ms, control=1.6ms)
+[time] frame=2550 capture=20.5 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=2550 skipped=0 delivery_age_us=41841 request_age_us=62380
+[FPS] 16.31 avg: 17.27 (61.3ms, control=1.5ms)
+[time] frame=2580 capture=20.6 pre=7.1 fwd=31.1 post=1.1 ms
+[vision] seq=2580 skipped=0 delivery_age_us=48265 request_age_us=68816
+[FPS] 16.27 avg: 17.27 (61.5ms, control=1.6ms)
+[time] frame=2610 capture=20.5 pre=7.1 fwd=31.2 post=1.1 ms
+[vision] seq=2610 skipped=0 delivery_age_us=41991 request_age_us=62479
+[FPS] 16.29 avg: 17.26 (61.4ms, control=1.5ms)
+[time] frame=2640 capture=20.5 pre=7.2 fwd=31.1 post=1.1 ms
+[vision] seq=2640 skipped=0 delivery_age_us=48165 request_age_us=68658
+[FPS] 16.28 avg: 17.26 (61.4ms, control=1.6ms)

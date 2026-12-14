@@ -1,0 +1,11 @@
+[config] loaded /root/akars.toml
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened, sleeping 100ms
+[motor] discarded 6 pending UART bytes before CMD_INIT
+[dbg][motor] sending CMD_INIT
+[motor] CMD_INIT ACK echo=0x01
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG ACK echo=0x02
+[motor] CMD_CONFIG: got ACK
+[motortest] INIT and CONFIG acknowledged, check only, no drive commands

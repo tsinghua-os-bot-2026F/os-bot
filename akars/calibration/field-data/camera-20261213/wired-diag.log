@@ -1,0 +1,4 @@
+camera=/dev/cvi-usb-camera0 size=640x360 expected_i422=460800 warmup=0 attempts=2048
+before: frames_ok=2075 invalid=0 uvc_recoveries=0 jpu_resets=5
+after: frames_ok=4117 invalid=0 uvc_recoveries=0 jpu_resets=11
+success=2042/2048 warmup_errors=0/0

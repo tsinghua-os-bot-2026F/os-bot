@@ -1,0 +1,34 @@
+[turn] pwm=44/35/29 start_ms=150 start_ticks=180 slow_at=2100 brake_at=2900
+转向 PWM 起步 44，巡航 35，接近目标 29。起步增强仅限前 150 ms，任一轮达到 180 脉冲即提前降档。
++2 ms 第 1/6 段，等待 30 秒后向左转
++30002 ms 第 1/6 段开始
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened
+[dbg][motor] settling remaining 99ms
+[dbg][motor] sending CMD_INIT
+[motor] CMD_INIT ACK echo=0x01
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG ACK echo=0x02
+[motor] CMD_CONFIG: got ACK
+[motor] first drive sent left_pwm=-44 right_pwm=44
+direction=1 start=(0, 0) brake=(3020, 2946) drive_ms=922 result=Ok(())
+step=1 L start=(0, 0) end=(3313, 3184) drive_ms=922 imbalance_pct=3.97
+计数已稳定。左轮增量 3313，右轮增量 3184，不对称度 4.0%。
++31779 ms 第 2/6 段，等待 30 秒后向右转
++61780 ms 第 2/6 段开始
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened
+[dbg][motor] settling remaining 99ms
+[motor] discarded 6 pending UART bytes before CMD_INIT
+[dbg][motor] sending CMD_INIT
+[motor] CMD_INIT ACK echo=0x01
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG ACK echo=0x02
+[motor] CMD_CONFIG: got ACK
+[motor] first drive sent left_pwm=44 right_pwm=-44
+direction=-1 start=(0, 0) brake=(-2848, -2954) drive_ms=783 result=Ok(())
+step=2 R start=(0, 0) end=(-2931, -3022) drive_ms=783 imbalance_pct=3.06
+计数已稳定。左轮增量 -2931，右轮增量 -3022，不对称度 3.1%。
++63382 ms 第 3/6 段，等待 30 秒后向左转

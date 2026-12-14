@@ -1,0 +1,7 @@
+step,direction,start_left,start_right,end_left,end_right,drive_ms,imbalance_pct,angle_deg,base_mm,status
+1,L,0,0,3313,3184,922,3.971,67,233.8423,accepted
+2,R,0,0,-2931,-3022,783,3.057,-70,205.0798,accepted
+3,L,0,0,2996,2973,836,0.771,69,208.6111,accepted
+4,R,0,0,-2972,-2998,785,0.871,-70,205.6654,accepted
+5,L,0,0,3009,2984,825,0.834,70,206.4578,accepted
+6,R,0,0,-2981,-3038,823,1.894,-71,204.4330,accepted

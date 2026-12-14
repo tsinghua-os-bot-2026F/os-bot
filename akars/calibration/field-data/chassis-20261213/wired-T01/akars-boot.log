@@ -1,0 +1,27 @@
+[boot] hunt-fix model=/root/active.cvimodel motor=/dev/ttyS1 arm=/dev/ttyS2
+[config] loaded /root/akars.toml
+[camera] opened /dev/cvi-usb-camera0: 640x360 format=1 connected=true
+version: 1.4.0
+[dbg] model opened, opening motor /dev/ttyS1 ...
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened, sleeping 100ms
+[dbg][motor] flushed, sending CMD_INIT
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG: got ACK
+[dbg] motor opened, opening arm /dev/ttyS2 ...
+[pinmux] UART2 pads routed (IIC0 SCL/SDA -> UART2 TX/RX)
+[dbg] arm opened, entering tennis hunter ...
+[bucket] classes=Some(1) vision=hsv
+[tpu] in=640x480 fmt=Yuv420Planar aligned=true outputs=1 classes=Some(1) out[0]=[1,5,6300,1]:fmt=0:q=1.0000
+[hunt] latest_frame=false async_tpu=false mmap=false
+[hunt] far=62 near=27 sweep_ms=6500 grab=0.300..0.460 aim=35 width_range=true blind_turns=0 bucket=true
+[hunt] waiting for first frame
+[hunt] first frame seq=1 capture_us=18677
+[hunt] first inference OK detections=0
+[time] frame=1 capture=18.7 pre=10.4 fwd=38.5 post=1.1 ms
+[detect] missed 1/8 frames, holding
+[vision] seq=1 skipped=0 delivery_age_us=70507 request_age_us=89172
+[FPS] 11.50 avg: 11.50 (87.0ms, control=18.3ms)
+yolov8n_tennis Build at 2026-07-28 18:31:05 For platform cv181x
+Max SharedMem size:1843200

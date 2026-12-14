@@ -1,0 +1,4 @@
+mm_per_tick=0.042088396126
+median_mm=206.0616
+max_deviation_pct=13.4817
+consistent=false

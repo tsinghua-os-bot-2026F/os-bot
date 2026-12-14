@@ -1,0 +1,27 @@
+{
+  "analysis_date": "2026-12-14",
+  "run": "turns-auto-cKHkbg",
+  "fit": "fit-hGPJnb",
+  "local_archive_from_repo_root": "card-logs/turns-auto-cKHkbg",
+  "raw_sha256": "e4bac66938102e1ce2dcba3634ce9fc8d8351bfb3e47527ca50c56008e474ed8",
+  "scale_source": "wheels-20261214.json",
+  "mm_per_tick": 0.042088396126,
+  "angle_source": "user_measured_per_turn_left_positive",
+  "columns": ["step", "direction", "angle_deg", "delta_left_ticks", "delta_right_ticks", "drive_ms", "implied_base_mm"],
+  "excluded_steps": [1],
+  "samples": [
+    [2, "R", -70, -2931, -3022, 783, 205.0798],
+    [3, "L",  69,  2996,  2973, 836, 208.6111],
+    [4, "R", -70, -2972, -2998, 785, 205.6654],
+    [5, "L",  70,  3009,  2984, 825, 206.4578],
+    [6, "R", -71, -2981, -3038, 823, 204.4330]
+  ],
+  "fit_for_assist": {
+    "median_mm": 205.6654,
+    "max_deviation_pct": 1.4323,
+    "allowed_deviation_pct": 8.0,
+    "consistent": true,
+    "profile": "profiles/05-map-smart.toml",
+    "independently_validated": false
+  }
+}

@@ -1,0 +1,565 @@
+[boot] hunt-fix model=/root/active.cvimodel motor=/dev/ttyS1 arm=/dev/ttyS2
+[config] loaded /root/akars.toml
+[camera] opened /dev/cvi-usb-camera0: 640x360 format=1 connected=true
+version: 1.4.0
+[dbg] model opened, opening motor /dev/ttyS1 ...
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened, sleeping 100ms
+[dbg][motor] flushed, sending CMD_INIT
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG: got ACK
+[dbg] motor opened, opening arm /dev/ttyS2 ...
+[pinmux] UART2 pads routed (IIC0 SCL/SDA -> UART2 TX/RX)
+[dbg] arm opened, entering tennis hunter ...
+[bucket] classes=Some(1) vision=hsv
+[tpu] in=640x480 fmt=Yuv420Planar aligned=true outputs=1 classes=Some(1) out[0]=[1,5,6300,1]:fmt=0:q=1.0000
+[hunt] latest_frame=false async_tpu=false mmap=false
+[hunt] far=62 near=27 sweep_ms=6500 grab=0.300..0.460 aim=35 width_range=true blind_turns=0 bucket=true
+[hunt] waiting for first frame
+[hunt] first frame seq=1 capture_us=32206
+[hunt] first inference OK detections=1
+[time] frame=1 capture=32.2 pre=7.6 fwd=49.5 post=1.1 ms
+[detect] area=0.015 ema=0.015 cx=611 off=283 w=58 h=61 conf=0.910 centered=false
+[motor] first drive sent left_pwm=22 right_pwm=-22
+[vision] seq=1 skipped=0 delivery_age_us=64974 request_age_us=97178
+[FPS] 10.51 avg: 10.51 (95.2ms, control=4.7ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=30 capture=2.7 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=30 skipped=0 delivery_age_us=41616 request_age_us=44362
+[FPS] 23.11 avg: 19.90 (43.3ms, control=1.5ms)
+[time] frame=60 capture=42.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=60 skipped=0 delivery_age_us=50047 request_age_us=92675
+[FPS] 12.02 avg: 20.68 (83.2ms, control=1.5ms)
+[detect] area=0.008 ema=0.008 cx=17 off=-309 w=36 h=55 conf=0.715 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[detect] area=0.016 ema=0.016 cx=334 off=6 w=64 h=57 conf=0.910 centered=true
+[time] frame=90 capture=3.1 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=90 skipped=0 delivery_age_us=41765 request_age_us=44884
+[FPS] 22.84 avg: 20.88 (43.8ms, control=1.6ms)
+[detect] area=0.039 ema=0.035 cx=218 off=-114 w=97 h=92 conf=0.910 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=120 capture=3.3 pre=7.1 fwd=30.7 post=1.1 ms
+[vision] seq=120 skipped=0 delivery_age_us=51060 request_age_us=54343
+[FPS] 22.86 avg: 20.62 (43.7ms, control=1.5ms)
+[time] frame=150 capture=2.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=150 skipped=0 delivery_age_us=41664 request_age_us=44291
+[FPS] 23.14 avg: 20.69 (43.2ms, control=1.6ms)
+[detect] area=0.069 ema=0.069 cx=430 off=93 w=126 h=75 conf=0.609 centered=false
+[detect] missed 1/8 frames, holding
+[detect] area=0.069 ema=0.069 cx=310 off=-27 w=126 h=74 conf=0.609 centered=true
+[detect] missed 1/8 frames, holding
+[detect] area=0.052 ema=0.052 cx=195 off=-140 w=109 h=76 conf=0.797 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=180 capture=3.9 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=180 skipped=0 delivery_age_us=49159 request_age_us=53036
+[FPS] 22.65 avg: 20.69 (44.1ms, control=1.2ms)
+[detect] area=0.015 ema=0.015 cx=20 off=-308 w=42 h=85 conf=0.715 centered=false
+[detect] area=0.054 ema=0.050 cx=324 off=-10 w=114 h=109 conf=0.910 centered=true
+[time] frame=210 capture=3.0 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=210 skipped=0 delivery_age_us=41657 request_age_us=44623
+[FPS] 23.01 avg: 20.96 (43.5ms, control=1.5ms)
+[grab] unsafe range area=0.532 clip=true cx=205 w=350 h=282 -> backoff
+[grab] still too close (median=0.436 clipped=true), backing up again 1/2
+[grab] still too close (median=0.446 clipped=true), backing up again 2/2
+[grab] backoff ended median=0.439 clipped=true blocked=true
+[time] frame=240 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=240 skipped=0 delivery_age_us=48566 request_age_us=69427
+[FPS] 16.28 avg: 21.00 (61.4ms, control=1.5ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=270 capture=3.4 pre=7.2 fwd=36.0 post=1.1 ms
+[vision] seq=270 skipped=0 delivery_age_us=46891 request_age_us=50339
+[FPS] 20.30 avg: 20.47 (49.3ms, control=1.6ms)
+[detect] area=0.051 ema=0.051 cx=468 off=134 w=108 h=69 conf=0.609 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=300 capture=3.4 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=300 skipped=0 delivery_age_us=49819 request_age_us=53152
+[FPS] 22.95 avg: 20.59 (43.6ms, control=1.2ms)
+[time] frame=330 capture=2.8 pre=7.2 fwd=30.7 post=1.1 ms
+[detect] area=0.005 ema=0.005 cx=624 off=299 w=28 h=43 conf=0.609 centered=false
+[vision] seq=330 skipped=0 delivery_age_us=44063 request_age_us=46878
+[FPS] 21.84 avg: 20.51 (45.8ms, control=3.9ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[detect] area=0.007 ema=0.007 cx=320 off=-5 w=42 h=40 conf=0.910 centered=true
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[detect] area=0.008 ema=0.008 cx=332 off=6 w=44 h=42 conf=0.910 centered=true
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[grab] unsafe range area=0.249 clip=true cx=558 w=165 h=347 -> backoff
+[grab] still too close (median=0.119 clipped=true), backing up again 1/2
+[grab] backoff ended median=0.053 clipped=false blocked=false
+[detect] area=0.049 ema=0.049 cx=615 off=281 w=50 h=224 conf=0.859 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=390 capture=3.5 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=390 skipped=0 delivery_age_us=41734 request_age_us=45208
+[FPS] 22.71 avg: 20.47 (44.0ms, control=1.6ms)
+[time] frame=420 capture=30.0 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=420 skipped=0 delivery_age_us=49897 request_age_us=79886
+[FPS] 14.17 avg: 20.49 (70.6ms, control=1.6ms)
+[detect] area=0.011 ema=0.011 cx=19 off=-308 w=38 h=66 conf=0.797 centered=false
+[detect] missed 1/8 frames, holding
+[detect] area=0.028 ema=0.028 cx=247 off=-84 w=80 h=58 conf=0.715 centered=false
+[time] frame=450 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=450 skipped=0 delivery_age_us=41599 request_age_us=44880
+[FPS] 22.94 avg: 20.49 (43.6ms, control=1.3ms)
+[detect] area=0.031 ema=0.028 cx=378 off=47 w=88 h=82 conf=0.910 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=480 capture=3.0 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=480 skipped=0 delivery_age_us=48625 request_age_us=51557
+[FPS] 23.14 avg: 20.38 (43.2ms, control=1.2ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[search] sweep turn=40 shifts=0
+[time] frame=510 capture=68.0 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=510 skipped=0 delivery_age_us=41651 request_age_us=109698
+[FPS] 9.21 avg: 20.28 (108.6ms, control=1.6ms)
+[time] frame=540 capture=2.9 pre=7.2 fwd=30.7 post=1.1 ms
+[detect] area=0.013 ema=0.013 cx=21 off=-306 w=42 h=73 conf=0.609 centered=false
+[vision] seq=540 skipped=0 delivery_age_us=51324 request_age_us=54202
+[FPS] 21.78 avg: 20.40 (45.9ms, control=4.1ms)
+[grab] unsafe range area=0.030 clip=true cx=108 w=120 h=57 -> backoff
+[grab] backoff ended median=0.021 clipped=false blocked=false
+[detect] area=0.021 ema=0.021 cx=306 off=-23 w=70 h=69 conf=0.938 centered=true
+[detect] area=0.086 ema=0.074 cx=184 off=-153 w=146 h=135 conf=0.910 centered=false
+[time] frame=570 capture=2.9 pre=7.2 fwd=30.7 post=1.1 ms
+[detect] missed 1/8 frames, holding
+[vision] seq=570 skipped=0 delivery_age_us=42179 request_age_us=45093
+[FPS] 22.75 avg: 20.42 (44.0ms, control=2.0ms)
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=600 capture=41.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=600 skipped=0 delivery_age_us=50707 request_age_us=92038
+[FPS] 12.21 avg: 20.48 (81.9ms, control=1.5ms)
+[detect] area=0.030 ema=0.030 cx=609 off=278 w=62 h=112 conf=0.797 centered=false
+[time] frame=630 capture=3.1 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=630 skipped=0 delivery_age_us=41788 request_age_us=44898
+[FPS] 22.85 avg: 20.48 (43.8ms, control=1.6ms)
+[detect] area=0.065 ema=0.058 cx=314 off=-21 w=124 h=121 conf=0.938 centered=true
+[grab] unsafe range area=0.585 clip=true cx=199 w=392 h=344 -> backoff
+[grab] still too close (median=0.430 clipped=true), backing up again 1/2
+[grab] still too close (median=0.384 clipped=true), backing up again 2/2
+[time] frame=660 capture=23.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=660 skipped=1 delivery_age_us=41497 request_age_us=65113
+[FPS] 15.67 avg: 20.53 (63.8ms, control=1.2ms)
+[grab] backoff ended median=0.298 clipped=false blocked=false
+[detect] area=0.284 ema=0.284 cx=218 off=-136 w=258 h=254 conf=0.961 centered=false
+[grab] unsafe range area=0.262 clip=true cx=110 w=220 h=274 -> backoff
+[grab] still too close (median=0.168 clipped=true), backing up again 1/2
+[grab] still too close (median=0.175 clipped=true), backing up again 2/2
+[time] frame=690 capture=3.2 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=690 skipped=0 delivery_age_us=41523 request_age_us=44719
+[FPS] 23.03 avg: 20.59 (43.4ms, control=1.2ms)
+[grab] backoff ended median=0.181 clipped=true blocked=true
+[detect] area=0.177 ema=0.177 cx=78 off=-269 w=149 h=274 conf=0.938 centered=false
+[grab] unsafe range area=0.177 clip=true cx=77 w=147 h=278 -> backoff
+[grab] still too close (median=0.180 clipped=true), backing up again 1/2
+[time] frame=720 capture=23.4 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=720 skipped=1 delivery_age_us=41442 request_age_us=64835
+[FPS] 15.74 avg: 20.60 (63.5ms, control=1.2ms)
+[grab] still too close (median=0.177 clipped=true), backing up again 2/2
+[grab] backoff ended median=0.175 clipped=true blocked=true
+[detect] area=0.175 ema=0.175 cx=73 off=-274 w=147 h=274 conf=0.938 centered=false
+[grab] unsafe range area=0.170 clip=true cx=76 w=144 h=272 -> backoff
+[grab] backoff ended median=0.174 clipped=false blocked=false
+[detect] area=0.174 ema=0.174 cx=75 off=-272 w=150 h=268 conf=0.938 centered=false
+[grab] unsafe range area=0.176 clip=true cx=76 w=150 h=270 -> backoff
+[time] frame=750 capture=3.3 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=750 skipped=0 delivery_age_us=41552 request_age_us=44815
+[FPS] 22.97 avg: 20.68 (43.5ms, control=1.2ms)
+[grab] still too close (median=0.179 clipped=true), backing up again 1/2
+[grab] backoff ended median=0.189 clipped=false blocked=false
+[detect] area=0.187 ema=0.187 cx=85 off=-263 w=166 h=260 conf=0.961 centered=false
+[detect] area=0.189 ema=0.186 cx=83 off=-265 w=166 h=262 conf=0.961 centered=false
+[time] frame=780 capture=3.2 pre=7.1 fwd=30.7 post=1.1 ms
+[vision] seq=780 skipped=0 delivery_age_us=48681 request_age_us=51908
+[FPS] 22.99 avg: 20.73 (43.5ms, control=1.3ms)
+[detect] area=0.135 ema=0.145 cx=63 off=-281 w=126 h=246 conf=0.938 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=810 capture=20.9 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=810 skipped=0 delivery_age_us=41622 request_age_us=62565
+[FPS] 16.27 avg: 20.70 (61.5ms, control=1.6ms)
+[time] frame=840 capture=2.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=840 skipped=0 delivery_age_us=48881 request_age_us=51698
+[FPS] 23.21 avg: 20.64 (43.1ms, control=1.2ms)
+[detect] area=0.073 ema=0.073 cx=564 off=227 w=130 h=72 conf=0.609 centered=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[detect] area=0.019 ema=0.019 cx=227 off=-102 w=65 h=68 conf=0.910 centered=false
+[time] frame=870 capture=20.9 pre=7.1 fwd=30.7 post=1.1 ms
+[vision] seq=870 skipped=0 delivery_age_us=41689 request_age_us=62564
+[FPS] 16.29 avg: 20.54 (61.4ms, control=1.6ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=900 capture=21.0 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=900 skipped=0 delivery_age_us=48403 request_age_us=69409
+[FPS] 16.24 avg: 20.41 (61.6ms, control=1.6ms)
+[time] frame=930 capture=3.5 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=930 skipped=0 delivery_age_us=41699 request_age_us=45178
+[FPS] 22.82 avg: 20.44 (43.8ms, control=1.3ms)
+[detect] area=0.245 ema=0.216 cx=120 off=-230 w=239 h=236 conf=0.938 centered=false
+[grab] unsafe range area=0.079 clip=true cx=31 w=61 h=296 -> backoff
+[grab] backoff ended median=0.000 clipped=false blocked=false
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[time] frame=960 capture=20.3 pre=7.2 fwd=30.8 post=1.1 ms
+[search] sweep turn=40 shifts=0
+[vision] seq=960 skipped=0 delivery_age_us=49600 request_age_us=69890
+[FPS] 16.28 avg: 20.36 (61.4ms, control=2.1ms)
+[grab] unsafe range area=0.484 clip=true cx=166 w=330 h=338 -> backoff
+[grab] still too close (median=0.708 clipped=true), backing up again 1/2
+[grab] still too close (median=0.640 clipped=true), backing up again 2/2
+[grab] backoff ended median=0.575 clipped=true blocked=true
+[time] frame=990 capture=20.9 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=990 skipped=0 delivery_age_us=41603 request_age_us=62476
+[FPS] 16.31 avg: 20.26 (61.3ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1020 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1020 skipped=0 delivery_age_us=48675 request_age_us=69512
+[FPS] 16.30 avg: 20.14 (61.4ms, control=1.5ms)
+[time] frame=1050 capture=20.9 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1050 skipped=0 delivery_age_us=41624 request_age_us=62486
+[FPS] 16.31 avg: 20.04 (61.3ms, control=1.5ms)
+[time] frame=1080 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1080 skipped=0 delivery_age_us=48741 request_age_us=69577
+[FPS] 16.29 avg: 19.95 (61.4ms, control=1.5ms)
+[time] frame=1110 capture=20.9 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=1110 skipped=0 delivery_age_us=41651 request_age_us=62581
+[FPS] 16.29 avg: 19.86 (61.4ms, control=1.5ms)
+[time] frame=1140 capture=20.8 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1140 skipped=0 delivery_age_us=48644 request_age_us=69453
+[FPS] 16.31 avg: 19.78 (61.3ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1170 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1170 skipped=0 delivery_age_us=41617 request_age_us=62485
+[FPS] 16.30 avg: 19.69 (61.4ms, control=1.5ms)
+[time] frame=1200 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1200 skipped=0 delivery_age_us=48655 request_age_us=69508
+[FPS] 16.29 avg: 19.62 (61.4ms, control=1.5ms)
+[time] frame=1230 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1230 skipped=0 delivery_age_us=41680 request_age_us=62545
+[FPS] 16.30 avg: 19.55 (61.3ms, control=1.4ms)
+[time] frame=1260 capture=20.4 pre=7.2 fwd=44.2 post=1.1 ms
+[vision] seq=1260 skipped=0 delivery_age_us=62329 request_age_us=82772
+[FPS] 13.44 avg: 19.48 (74.4ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1290 capture=3.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1290 skipped=0 delivery_age_us=41657 request_age_us=45220
+[FPS] 22.68 avg: 19.53 (44.1ms, control=1.5ms)
+[time] frame=1320 capture=3.6 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1320 skipped=0 delivery_age_us=49698 request_age_us=53271
+[FPS] 22.68 avg: 19.57 (44.1ms, control=1.5ms)
+[detect] area=0.385 ema=0.383 cx=316 off=-39 w=298 h=278 conf=0.938 centered=false
+[detect] area=0.179 ema=0.186 cx=342 off=-6 w=202 h=204 conf=0.938 centered=true
+[time] frame=1350 capture=21.0 pre=7.1 fwd=30.7 post=1.1 ms
+[vision] seq=1350 skipped=0 delivery_age_us=41619 request_age_us=62588
+[FPS] 16.27 avg: 19.61 (61.4ms, control=1.6ms)
+[grab] unsafe range area=0.588 clip=true cx=344 w=368 h=318 -> backoff
+[grab] still too close (median=0.674 clipped=true), backing up again 1/2
+[grab] still too close (median=0.601 clipped=true), backing up again 2/2
+[grab] backoff ended median=0.562 clipped=true blocked=true
+[time] frame=1380 capture=3.5 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1380 skipped=0 delivery_age_us=49044 request_age_us=52568
+[FPS] 22.72 avg: 19.61 (44.0ms, control=1.5ms)
+[time] frame=1410 capture=3.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1410 skipped=0 delivery_age_us=41672 request_age_us=45266
+[FPS] 22.68 avg: 19.65 (44.1ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1440 capture=3.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1440 skipped=0 delivery_age_us=49132 request_age_us=52749
+[FPS] 22.69 avg: 19.67 (44.1ms, control=1.5ms)
+[time] frame=1470 capture=3.5 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1470 skipped=0 delivery_age_us=41679 request_age_us=45226
+[FPS] 22.65 avg: 19.70 (44.1ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=1500 capture=3.5 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=1500 skipped=0 delivery_age_us=49270 request_age_us=52812
+[FPS] 22.71 avg: 19.73 (44.0ms, control=1.5ms)
+[time] frame=1530 capture=3.6 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1530 skipped=0 delivery_age_us=41697 request_age_us=45262
+[FPS] 22.68 avg: 19.77 (44.1ms, control=1.5ms)
+[time] frame=1560 capture=3.5 pre=7.2 fwd=30.7 post=1.1 ms
+[detect] missed 1/8 frames, holding
+[vision] seq=1560 skipped=0 delivery_age_us=50346 request_age_us=53873
+[FPS] 22.49 avg: 19.80 (44.5ms, control=2.0ms)
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=1590 capture=21.0 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1590 skipped=0 delivery_age_us=41642 request_age_us=62650
+[FPS] 16.26 avg: 19.75 (61.5ms, control=1.6ms)
+[detect] area=0.094 ema=0.094 cx=575 off=235 w=130 h=166 conf=0.797 centered=false
+[time] frame=1620 capture=20.7 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1620 skipped=0 delivery_age_us=49650 request_age_us=70310
+[FPS] 16.39 avg: 19.74 (61.0ms, control=1.3ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[grab] unsafe range area=0.074 clip=true cx=609 w=62 h=274 -> backoff
+[grab] backoff ended median=0.091 clipped=false blocked=false
+[detect] area=0.087 ema=0.087 cx=602 off=263 w=76 h=264 conf=0.910 centered=false
+[time] frame=1650 capture=20.9 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1650 skipped=0 delivery_age_us=41748 request_age_us=62623
+[FPS] 16.28 avg: 19.69 (61.4ms, control=1.6ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=1680 capture=3.2 pre=7.1 fwd=30.7 post=1.1 ms
+[vision] seq=1680 skipped=0 delivery_age_us=48976 request_age_us=52187
+[FPS] 22.87 avg: 19.67 (43.7ms, control=1.6ms)
+[time] frame=1710 capture=20.9 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=1710 skipped=0 delivery_age_us=41516 request_age_us=62358
+[FPS] 16.38 avg: 19.68 (61.0ms, control=1.2ms)
+[detect] area=0.131 ema=0.131 cx=74 off=-269 w=148 h=204 conf=0.797 centered=false
+[detect] area=0.391 ema=0.360 cx=155 off=-200 w=300 h=279 conf=0.938 centered=false
+[grab] unsafe range area=0.313 clip=true cx=119 w=238 h=304 -> backoff
+[grab] still too close (median=0.178 clipped=true), backing up again 1/2
+[grab] still too close (median=0.187 clipped=true), backing up again 2/2
+[time] frame=1740 capture=3.4 pre=7.3 fwd=30.7 post=1.1 ms
+[vision] seq=1740 skipped=1 delivery_age_us=41603 request_age_us=45023
+[FPS] 22.88 avg: 19.65 (43.7ms, control=1.2ms)
+[grab] backoff ended median=0.187 clipped=true blocked=true
+[time] frame=1770 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1770 skipped=0 delivery_age_us=41698 request_age_us=62583
+[FPS] 16.28 avg: 19.61 (61.4ms, control=1.5ms)
+[time] frame=1800 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1800 skipped=0 delivery_age_us=48648 request_age_us=69484
+[FPS] 16.30 avg: 19.56 (61.3ms, control=1.5ms)
+[time] frame=1830 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=1830 skipped=0 delivery_age_us=41654 request_age_us=62490
+[FPS] 16.28 avg: 19.51 (61.4ms, control=1.5ms)
+[time] frame=1860 capture=20.8 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1860 skipped=0 delivery_age_us=47059 request_age_us=67814
+[FPS] 16.32 avg: 19.47 (61.3ms, control=1.5ms)
+[time] frame=1890 capture=3.6 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1890 skipped=0 delivery_age_us=41610 request_age_us=45169
+[FPS] 22.68 avg: 19.49 (44.1ms, control=1.5ms)
+[time] frame=1920 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1920 skipped=0 delivery_age_us=48754 request_age_us=52106
+[FPS] 22.83 avg: 19.52 (43.8ms, control=1.5ms)
+[time] frame=1950 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=1950 skipped=0 delivery_age_us=41561 request_age_us=44871
+[FPS] 22.87 avg: 19.54 (43.7ms, control=1.4ms)
+[time] frame=1980 capture=42.0 pre=7.1 fwd=30.8 post=1.1 ms
+[vision] seq=1980 skipped=0 delivery_age_us=48932 request_age_us=90933
+[FPS] 12.12 avg: 19.56 (82.5ms, control=1.5ms)
+[time] frame=2010 capture=3.3 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2010 skipped=0 delivery_age_us=41679 request_age_us=44970
+[FPS] 22.82 avg: 19.60 (43.8ms, control=1.5ms)
+[time] frame=2040 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2040 skipped=0 delivery_age_us=48764 request_age_us=52074
+[FPS] 22.83 avg: 19.63 (43.8ms, control=1.5ms)
+[time] frame=2070 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2070 skipped=0 delivery_age_us=41651 request_age_us=44918
+[FPS] 22.85 avg: 19.64 (43.8ms, control=1.5ms)
+[time] frame=2100 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2100 skipped=0 delivery_age_us=48685 request_age_us=51975
+[FPS] 22.86 avg: 19.68 (43.8ms, control=1.5ms)
+[time] frame=2130 capture=3.3 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2130 skipped=0 delivery_age_us=41707 request_age_us=45036
+[FPS] 22.79 avg: 19.71 (43.9ms, control=1.5ms)
+[time] frame=2160 capture=3.3 pre=7.2 fwd=35.2 post=1.1 ms
+[vision] seq=2160 skipped=0 delivery_age_us=53154 request_age_us=56463
+[FPS] 20.73 avg: 19.72 (48.2ms, control=1.5ms)
+[time] frame=2190 capture=3.3 pre=7.3 fwd=30.8 post=1.1 ms
+[vision] seq=2190 skipped=0 delivery_age_us=41792 request_age_us=45067
+[FPS] 22.77 avg: 19.75 (43.9ms, control=1.5ms)
+[time] frame=2220 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2220 skipped=0 delivery_age_us=48853 request_age_us=52152
+[FPS] 22.82 avg: 19.77 (43.8ms, control=1.5ms)
+[time] frame=2250 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2250 skipped=0 delivery_age_us=41638 request_age_us=44956
+[FPS] 22.84 avg: 19.79 (43.8ms, control=1.5ms)
+[time] frame=2280 capture=3.3 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2280 skipped=0 delivery_age_us=48913 request_age_us=52178
+[FPS] 22.87 avg: 19.81 (43.7ms, control=1.5ms)
+[time] frame=2310 capture=3.3 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2310 skipped=0 delivery_age_us=41738 request_age_us=45001
+[FPS] 22.81 avg: 19.83 (43.8ms, control=1.5ms)
+[time] frame=2340 capture=3.3 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2340 skipped=0 delivery_age_us=49039 request_age_us=52333
+[FPS] 22.78 avg: 19.85 (43.9ms, control=1.5ms)
+[time] frame=2370 capture=3.4 pre=7.2 fwd=36.6 post=1.2 ms
+[vision] seq=2370 skipped=0 delivery_age_us=47601 request_age_us=50956
+[FPS] 20.07 avg: 19.87 (49.8ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=2400 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2400 skipped=0 delivery_age_us=48692 request_age_us=69630
+[FPS] 16.27 avg: 19.84 (61.5ms, control=1.5ms)
+[time] frame=2430 capture=10.9 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2430 skipped=0 delivery_age_us=41604 request_age_us=52545
+[FPS] 19.46 avg: 19.80 (51.4ms, control=1.5ms)
+[time] frame=2460 capture=3.4 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2460 skipped=0 delivery_age_us=48764 request_age_us=52179
+[FPS] 22.77 avg: 19.82 (43.9ms, control=1.5ms)
+[time] frame=2490 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2490 skipped=0 delivery_age_us=41722 request_age_us=62612
+[FPS] 16.28 avg: 19.81 (61.4ms, control=1.6ms)
+[time] frame=2520 capture=20.8 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2520 skipped=0 delivery_age_us=48750 request_age_us=69599
+[FPS] 16.29 avg: 19.77 (61.4ms, control=1.5ms)
+[camera] frame failed: I/O error (os error 5) consecutive=1
+[time] frame=2550 capture=20.7 pre=7.2 fwd=30.7 post=1.1 ms
+[vision] seq=2550 skipped=0 delivery_age_us=41593 request_age_us=62339
+[FPS] 16.35 avg: 19.73 (61.2ms, control=1.5ms)
+[time] frame=2580 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2580 skipped=0 delivery_age_us=48748 request_age_us=69601
+[FPS] 16.25 avg: 19.70 (61.6ms, control=1.6ms)
+[detect] missed 1/8 frames, holding
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=-40 shifts=0
+[time] frame=2610 capture=3.2 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2610 skipped=0 delivery_age_us=41556 request_age_us=44778
+[FPS] 22.99 avg: 19.69 (43.5ms, control=1.2ms)
+[grab] unsafe range area=0.980 clip=true cx=322 w=636 h=355 -> backoff
+[grab] backoff ended median=0.000 clipped=false blocked=false
+[time] frame=2640 capture=3.1 pre=7.1 fwd=30.8 post=1.1 ms
+[detect] missed 1/8 frames, holding
+[vision] seq=2640 skipped=0 delivery_age_us=49538 request_age_us=52590
+[FPS] 22.68 avg: 19.71 (44.1ms, control=2.1ms)
+[detect] missed 2/8 frames, holding
+[detect] missed 3/8 frames, holding
+[detect] missed 4/8 frames, holding
+[detect] missed 5/8 frames, holding
+[detect] missed 6/8 frames, holding
+[detect] missed 7/8 frames, holding
+[detect] missed 8/8 frames, holding
+[search] sweep turn=40 shifts=0
+[time] frame=2670 capture=20.9 pre=7.2 fwd=30.8 post=1.1 ms
+[vision] seq=2670 skipped=0 delivery_age_us=41657 request_age_us=62531
+[FPS] 16.29 avg: 19.72 (61.4ms, control=1.5ms)
+[grab] unsafe range area=0.055 clip=true cx=45 w=90 h=140 -> backoff

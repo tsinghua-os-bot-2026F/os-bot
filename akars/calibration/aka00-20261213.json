@@ -39,6 +39,6 @@
     "bucket_apparent_size": {"bucket_diameter_mm": 330.0, "bucket_height_mm": 340.0}
   },
   "firmware": {"wheel_diameter_mm": 62.0, "wheel_base_mm": 175.0, "ppr": 4680},
-  "wheel_check": {"source": "wheels-20261214.json", "encoder_left_sign": -1, "encoder_right_sign": 1, "wheel_base_mm": null, "calibrated": false},
+  "wheel_check": {"source": "wheels-20261214.json", "turn_source": "turns-20261214.json", "encoder_left_sign": -1, "encoder_right_sign": 1, "wheel_diameter_mm": 62.698674, "wheel_base_mm": 205.6654, "calibrated": false},
   "reference_run": "hunt-gaCMMh"
 }
