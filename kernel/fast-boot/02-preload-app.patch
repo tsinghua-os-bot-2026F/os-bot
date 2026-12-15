@@ -1,0 +1,218 @@
+diff --git a/os/arceos/modules/axruntime/src/lib.rs b/os/arceos/modules/axruntime/src/lib.rs
+--- a/os/arceos/modules/axruntime/src/lib.rs
++++ b/os/arceos/modules/axruntime/src/lib.rs
+@@ -181,8 +181,18 @@
+         "starry_entry",
+         "pseudofs_ready",
+         "model_prestaged",
++        "app_prestage_begin",
++        "app_prestaged",
+         "init_exec",
+         "akars_exec",
++        "akars_load_begin",
++        "akars_maps_begin",
++        "akars_mapped",
++        "akars_populated",
++        "akars_image_ready",
++        "interp_mapped",
++        "interp_populated",
++        "interp_image_ready",
+         "akars_elf_ready",
+         "akars_exec_ready",
+     ];
+diff --git a/os/StarryOS/configs/board/aka-00-sg2002.toml b/os/StarryOS/configs/board/aka-00-sg2002.toml
+--- a/os/StarryOS/configs/board/aka-00-sg2002.toml
++++ b/os/StarryOS/configs/board/aka-00-sg2002.toml
+@@ -1,5 +1,6 @@
+ features = [
+   "starry-kernel/boot-model-lab",
++  "starry-kernel/boot-app-lab",
+   "starry-kernel/quiet-boot",
+   "starry-kernel/sg2002",
+   "axplat-dyn/thead-mae",
+diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -15,6 +15,7 @@
+ 
+ [features]
+ boot-model-lab = []
++boot-app-lab = ["boot-model-lab", "quiet-boot"]
+ quiet-boot = ["ax-runtime/quiet-boot"]
+ aka00-wired = ["ax-driver/cvitek-eth", "ax-runtime/aka00-wired"]
+ default = ["dynamic_debug"]
+diff --git a/os/StarryOS/kernel/src/entry.rs b/os/StarryOS/kernel/src/entry.rs
+--- a/os/StarryOS/kernel/src/entry.rs
++++ b/os/StarryOS/kernel/src/entry.rs
+@@ -18,21 +18,20 @@
+     tracepoint::tracepoint_init,
+ };
+ 
+-/// Laboratory only. This path lives in the freshly mounted tmpfs. The
+-/// application still uses its configured disk model unless explicitly opted in.
++/// Populate a new per-boot file before the first user process can run.
++/// Publish the file length only after all bytes have been copied.
+ #[cfg(feature = "boot-model-lab")]
+-fn stage_lab_model() -> ax_errno::AxResult<()> {
+-    const MODEL: &[u8; 3_540_016] = include_bytes!("tennis-v4-lab.cvimodel");
++fn stage_boot_file(path: &str, bytes: &[u8], mode: u32) -> ax_errno::AxResult<()> {
+     let file = ax_fs_ng::vfs::OpenOptions::new()
+         .write(true)
+         .create(true)
+         .create_new(true)
+-        .mode(0o400)
+-        .open(&FS_CONTEXT.lock(), "/tmp/tennis-v4-lab.cvimodel")?
++        .mode(mode)
++        .open(&FS_CONTEXT.lock(), path)?
+         .into_file()?;
+     let mut offset = 0;
+-    while offset < MODEL.len() {
+-        let n = file.write_at(&MODEL[offset..], offset as u64)?;
++    while offset < bytes.len() {
++        let n = file.write_at(&bytes[offset..], offset as u64)?;
+         if n == 0 {
+             return Err(ax_errno::AxError::Io);
+         }
+@@ -59,11 +58,24 @@
+     #[cfg(feature = "quiet-boot")]
+     ax_runtime::bootdiag::mark("pseudofs_ready");
+     #[cfg(feature = "boot-model-lab")]
+-    if let Err(err) = stage_lab_model() {
++    if let Err(err) = stage_boot_file(
++        "/tmp/tennis-v4-lab.cvimodel",
++        include_bytes!("tennis-v4-lab.cvimodel"),
++        0o400,
++    ) {
+         warn!("Model staging failed: {err:?}");
+     }
+     #[cfg(feature = "quiet-boot")]
+     ax_runtime::bootdiag::mark("model_prestaged");
++    #[cfg(feature = "boot-app-lab")]
++    {
++        ax_runtime::bootdiag::mark("app_prestage_begin");
++        const APP: &[u8; 2_345_936] = include_bytes!("akars-637df8f5.bin");
++        match stage_boot_file("/tmp/akars-637df8f5", APP, 0o500) {
++            Ok(()) => ax_runtime::bootdiag::mark("app_prestaged"),
++            Err(err) => warn!("Controller staging failed: {err:?}"),
++        }
++    }
+     spawn_alarm_task();
+     pseudofs::usbfs::start_event_pump();
+ 
+diff --git a/os/StarryOS/kernel/src/syscall/task/execve.rs b/os/StarryOS/kernel/src/syscall/task/execve.rs
+--- a/os/StarryOS/kernel/src/syscall/task/execve.rs
++++ b/os/StarryOS/kernel/src/syscall/task/execve.rs
+@@ -113,7 +113,7 @@
+         }
+     };
+     #[cfg(feature = "quiet-boot")]
+-    let is_akars = path == "/root/akars";
++    let is_akars = matches!(path.as_str(), "/root/akars" | "/tmp/akars-637df8f5");
+     #[cfg(feature = "quiet-boot")]
+     if is_akars {
+         ax_runtime::bootdiag::mark("akars_exec");
+diff --git a/os/StarryOS/kernel/src/mm/loader.rs b/os/StarryOS/kernel/src/mm/loader.rs
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -162,6 +162,7 @@
+     base: usize,
+     entry: &'a ElfCacheEntry,
+     user_linked: bool,
++    _trace: Option<[&'static str; 3]>,
+ ) -> AxResult<ELFParser<'a>> {
+     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
+     let cache = entry.borrow_cache();
+@@ -234,6 +235,11 @@
+         )?;
+     }
+ 
++    #[cfg(feature = "quiet-boot")]
++    if let Some(names) = _trace {
++        ax_runtime::bootdiag::mark(names[0]);
++    }
++
+     // Apply relocations for static-pie binaries
+     // On non-riscv64 architectures, apply_relocations() is a no-op stub.
+     if elf_parser.headers().header.pt1.class() == xmas_elf::header::Class::SixtyFour {
+@@ -257,11 +263,19 @@
+                     uspace.populate_area(seg_start, seg_size, mapping_flags(seg.flags))?;
+                 }
+             }
++            #[cfg(feature = "quiet-boot")]
++            if let Some(names) = _trace {
++                ax_runtime::bootdiag::mark(names[1]);
++            }
+             // A PT_INTERP executable and its loader are relocated by the user
+             // linker. Only static PIE uses the kernel relocation pass.
+             // Keep PT_LOAD resident to avoid cold faults in the control loop.
+             if !user_linked {
+                 apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
++            }
++            #[cfg(feature = "quiet-boot")]
++            if let Some(names) = _trace {
++                ax_runtime::bootdiag::mark(names[2]);
+             }
+         }
+     }
+@@ -557,7 +571,7 @@
+         Self(LRUCache::new())
+     }
+ 
+-    fn load(&mut self, uspace: &mut AddrSpace, loc: Location) -> AxResult<LoadResult> {
++    fn load(&mut self, uspace: &mut AddrSpace, loc: Location, trace: bool) -> AxResult<LoadResult> {
+         if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
+             match ElfCacheEntry::load(loc)? {
+                 Ok(e) => {
+@@ -609,7 +623,17 @@
+             (entry, None)
+         };
+ 
+-        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_some())?;
++        #[cfg(feature = "quiet-boot")]
++        if trace {
++            ax_runtime::bootdiag::mark("akars_maps_begin");
++        }
++        let elf = map_elf(
++            uspace,
++            crate::config::USER_SPACE_BASE,
++            elf,
++            ldso.is_some(),
++            trace.then_some(["akars_mapped", "akars_populated", "akars_image_ready"]),
++        )?;
+         let ldso = if ldso.is_some() {
+             let max_end = uspace
+                 .areas()
+@@ -617,8 +641,16 @@
+                 .max()
+                 .unwrap_or(crate::config::USER_SPACE_BASE);
+             let interp_base = (max_end + 0x100000 - 1) & !(0x100000 - 1);
+-            ldso.map(|elf| map_elf(uspace, interp_base, elf, true))
+-                .transpose()?
++            ldso.map(|elf| {
++                map_elf(
++                    uspace,
++                    interp_base,
++                    elf,
++                    true,
++                    trace.then_some(["interp_mapped", "interp_populated", "interp_image_ready"]),
++                )
++            })
++            .transpose()?
+         } else {
+             None
+         };
+@@ -703,7 +735,13 @@
+         return load_user_app(uspace, sh, "/bin/sh", &new_args, envs);
+     }
+ 
+-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc)? } {
++    let trace =
++        cfg!(feature = "quiet-boot") && matches!(path, "/root/akars" | "/tmp/akars-637df8f5");
++    #[cfg(feature = "quiet-boot")]
++    if trace {
++        ax_runtime::bootdiag::mark("akars_load_begin");
++    }
++    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc, trace)? } {
+         Ok((entry, auxv)) => (entry, auxv),
+         Err(data) => {
+             if data.starts_with(b"#!") {

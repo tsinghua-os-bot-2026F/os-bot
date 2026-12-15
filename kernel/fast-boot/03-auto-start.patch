@@ -1,0 +1,85 @@
+diff --git a/usr/bin/chenlongos-init b/usr/bin/chenlongos-init
+--- a/usr/bin/chenlongos-init
++++ b/usr/bin/chenlongos-init
+@@ -12,12 +12,34 @@
+ # One start per boot. An operator stop or a hardware fault must not respawn hunt.
+ echo '[boot] automatic hunt, red bucket deposit'
+ unset AKARS_NO_BUCKET
+-model_complete() {
+-    set -- $(/bin/busybox ls -ln /tmp/tennis-v4-lab.cvimodel)
+-    [ "$#" -ge 5 ] && [ "$5" = 3540016 ]
+-}
+-if [ -z "${AKARS_MODEL:-}" ] && [ -r /tmp/tennis-v4-lab.cvimodel ] && model_complete; then
++# Check all three sizes in the existing BusyBox invocation. The
++# on-card program stays authoritative for maintenance and fallback.
++unset AKARS_BOOT_RAM
++model_ok=0
++ram_ok=0
++disk_ok=0
++while read -r perms links uid gid bytes rest; do
++    case "$bytes $rest" in
++        "3540016 "*/tmp/tennis-v4-lab.cvimodel) model_ok=1 ;;
++        "2345936 "*/tmp/akars-637df8f5) ram_ok=1 ;;
++        "2345936 "*/root/akars) disk_ok=1 ;;
++    esac
++done <<BOOT_FILES
++$(/bin/busybox ls -ln /tmp/tennis-v4-lab.cvimodel /tmp/akars-637df8f5 /root/akars 2>/dev/null)
++BOOT_FILES
++if [ -z "${AKARS_MODEL:-}" ] && [ -r /tmp/tennis-v4-lab.cvimodel ] && [ "$model_ok" = 1 ]; then
+     export AKARS_MODEL=/tmp/tennis-v4-lab.cvimodel
++fi
++# Only a successfully staged, per-boot executable is eligible. Never
++# attempt a second launch if a running controller exits or faults.
++if [ "$disk_ok$ram_ok" = 11 ] && [ ! -e /root/disable-ram-app ] &&
++    [ -x /tmp/akars-637df8f5 ] && [ -r /proc/aka00_boot ]; then
++    while read -r tag phase value; do
++        if [ "$phase" = app_prestaged ]; then
++            export AKARS_BOOT_RAM=1
++            break
++        fi
++    done < /proc/aka00_boot
+ fi
+ read -r BD_hook_done _bd_idle < /proc/uptime || BD_hook_done=na
+ export BD_init_script BD_hook_done
+diff --git a/etc/init.d/chenlongos-akars b/etc/init.d/chenlongos-akars
+--- a/etc/init.d/chenlongos-akars
++++ b/etc/init.d/chenlongos-akars
+@@ -12,12 +12,19 @@
+ AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
+ PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
+ LOG="$AKARS_HOME/akars-boot.log"
++RAM_APP=/tmp/akars-637df8f5
++controller_bin="$AKARS_HOME/akars"
++if [ "$AKARS_HOME" = /root ] && [ "${AKARS_BOOT_RAM:-}" = 1 ] && [ -x "$RAM_APP" ]; then
++    controller_bin="$RAM_APP"
++fi
++unset AKARS_BOOT_RAM
+ 
+ running() {
+     [ -f "$PIDFILE" ] || return 1
+     pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+     case "$pid" in ''|0*|1|*[!0-9]*) return 1 ;; esac
+-    [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = "$AKARS_HOME/akars" ]
++    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
++    [ "$exe" = "$AKARS_HOME/akars" ] || { [ "$AKARS_HOME" = /root ] && [ "$exe" = "$RAM_APP" ]; }
+ }
+ 
+ stop_akars() {
+@@ -43,7 +50,7 @@
+     if [ -f "$LOG" ]; then
+         mv -f "$LOG" "$AKARS_HOME/akars-boot.prev.log" || exit 1
+     fi
+-    echo "[boot] hunt-fix model=$MODEL motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
++    echo "[boot] hunt-fix model=$MODEL motor=$AKARS_MOTOR arm=$AKARS_ARM executable=$controller_bin" >"$LOG" || exit 1
+     if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$MODEL" ] || [ ! -r "$AKARS_HOME/akars.toml" ]; then
+         echo "[boot] missing executable, model or configuration" >>"$LOG"
+         sync
+@@ -56,7 +63,7 @@
+ [bootdiag] hook_done mono_s=${BD_hook_done:-na}
+ [bootdiag] service_start mono_s=${BD_service_start:-na}
+ [bootdiag] before_launch mono_s=${BD_before_launch:-na}" >>"$LOG"
+-    setsid nohup "$AKARS_HOME/akars" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
++    setsid nohup "$controller_bin" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
+         --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
+         >>"$LOG" 2>&1 </dev/null &
+     controller=$!

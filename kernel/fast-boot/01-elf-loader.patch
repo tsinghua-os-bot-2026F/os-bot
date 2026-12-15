@@ -1,0 +1,213 @@
+diff --git a/os/StarryOS/kernel/src/mm/loader.rs b/os/StarryOS/kernel/src/mm/loader.rs
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -1,4 +1,8 @@
+ //! User address space management.
++
++#[cfg(target_arch = "riscv64")]
++#[path = "records.rs"]
++mod records;
+ 
+ use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec, vec::Vec};
+ use core::{ffi::CStr, iter, mem::size_of};
+@@ -157,6 +161,7 @@
+     uspace: &mut AddrSpace,
+     base: usize,
+     entry: &'a ElfCacheEntry,
++    user_linked: bool,
+ ) -> AxResult<ELFParser<'a>> {
+     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
+     let cache = entry.borrow_cache();
+@@ -252,7 +257,12 @@
+                     uspace.populate_area(seg_start, seg_size, mapping_flags(seg.flags))?;
+                 }
+             }
+-            apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
++            // A PT_INTERP executable and its loader are relocated by the user
++            // linker. Only static PIE uses the kernel relocation pass.
++            // Keep PT_LOAD resident to avoid cold faults in the control loop.
++            if !user_linked {
++                apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
++            }
+         }
+     }
+ 
+@@ -308,13 +318,22 @@
+     let dyn_offset = dynamic_ph.offset as usize;
+     let dyn_size = dynamic_ph.file_size as usize;
+ 
+-    if dyn_offset + dyn_size > (cache.location().len().unwrap_or(0) as usize) {
++    // The cache and the mapped image share a single file-length snapshot.
++    let file_len = usize::try_from(cache.len()).map_err(|_| AxError::InvalidData)?;
++    if dyn_offset > file_len || dyn_size > file_len - dyn_offset {
+         debug!("Dynamic section extends beyond file");
+         return Err(AxError::InvalidData);
+     }
+ 
+     let mut dyn_data = vec![0u8; dyn_size];
+-    cache.read_at(&mut dyn_data, dyn_offset as u64)?;
++    // ax-io appends to a Vec and reports its *growth* as remaining_mut.
++    // Only a slice bounds this read to PT_DYNAMIC and fills index zero.
++    if cache.read_at(&mut dyn_data[..], dyn_offset as u64)? != dyn_size {
++        return Err(AxError::InvalidData);
++    }
++    let mut relocations = records::ElfRecords::default();
++    let mut symbols = records::ElfRecords::default();
++    let read = |dst: &mut [u8], at: u64| cache.read_at(dst, at);
+     let entry_size = 16; // sizeof(Dynamic<u64>) = 16 bytes
+     let num_entries = dyn_size / entry_size;
+ 
+@@ -351,18 +370,18 @@
+         let rela_offset = vaddr_to_file_offset(rela_addr, ph).ok_or(AxError::InvalidData)?;
+         let rela_entry_size = 24; // sizeof(Rela<u64>) = 24 bytes
+         let rela_count = rela_size as usize / rela_entry_size;
++        let table_end = rela_offset
++            .checked_add(rela_size as usize)
++            .filter(|end| *end <= file_len)
++            .ok_or(AxError::InvalidData)?;
+         let mut copy_count: usize = 0;
+ 
+         debug!("Processing {} RELATIVE relocations", rela_count);
+ 
+         for i in 0..rela_count {
+             let entry_offset = rela_offset + i * rela_entry_size;
+-            if entry_offset + rela_entry_size > (cache.location().len().unwrap_or(0) as usize) {
+-                break;
+-            }
+-
+-            let mut entry_data = vec![0u8; rela_entry_size];
+-            cache.read_at(&mut entry_data, entry_offset as u64)?;
++            let entry_data =
++                relocations.get(entry_offset, table_end, read, AxError::InvalidData)?;
+ 
+             // Rela entry: offset (8 bytes) + info (8 bytes) + addend (8 bytes)
+             let offset = u64::from_le_bytes(entry_data[0..8].try_into().unwrap()) as usize;
+@@ -389,13 +408,11 @@
+ 
+                     let sym_file_offset =
+                         vaddr_to_file_offset(symtab_addr, ph).ok_or(AxError::InvalidData)?;
+-                    let sym_entry_offset = sym_file_offset + sym_idx * 24;
+-                    let file_len = cache.location().len().unwrap_or(0) as usize;
+-                    if sym_entry_offset + 24 > file_len {
+-                        continue;
+-                    }
+-                    let mut sym_data = vec![0u8; 24];
+-                    cache.read_at(&mut sym_data, sym_entry_offset as u64)?;
++                    let sym_entry_offset = sym_file_offset
++                        .checked_add(sym_idx * 24)
++                        .ok_or(AxError::InvalidData)?;
++                    let sym_data =
++                        symbols.get(sym_entry_offset, file_len, read, AxError::InvalidData)?;
+                     let st_value = u64::from_le_bytes(sym_data[8..16].try_into().unwrap());
+                     if st_value == 0 {
+                         continue;
+@@ -425,17 +442,17 @@
+         let jmprel_offset = vaddr_to_file_offset(jmprel_addr, ph).ok_or(AxError::InvalidData)?;
+         let rela_entry_size = 24; // sizeof(Rela<u64>) = 24 bytes
+         let jmprel_count = jmprel_size as usize / rela_entry_size;
++        let table_end = jmprel_offset
++            .checked_add(jmprel_size as usize)
++            .filter(|end| *end <= file_len)
++            .ok_or(AxError::InvalidData)?;
+ 
+         debug!("Processing {} JUMP_SLOT relocations", jmprel_count);
+ 
+         for i in 0..jmprel_count {
+             let entry_offset = jmprel_offset + i * rela_entry_size;
+-            if entry_offset + rela_entry_size > (cache.location().len().unwrap_or(0) as usize) {
+-                break;
+-            }
+-
+-            let mut entry_data = vec![0u8; rela_entry_size];
+-            cache.read_at(&mut entry_data, entry_offset as u64)?;
++            let entry_data =
++                relocations.get(entry_offset, table_end, read, AxError::InvalidData)?;
+ 
+             // Rela entry: offset (8 bytes) + info (8 bytes) + addend (8 bytes)
+             let offset = u64::from_le_bytes(entry_data[0..8].try_into().unwrap()) as usize;
+@@ -457,13 +474,11 @@
+                     // Read symbol from .dynsym
+                     let sym_file_offset =
+                         vaddr_to_file_offset(symtab_addr, ph).ok_or(AxError::InvalidData)?;
+-                    let sym_entry_offset = sym_file_offset + sym_idx * 24;
+-                    let file_len = cache.location().len().unwrap_or(0) as usize;
+-                    if sym_entry_offset + 24 > file_len {
+-                        continue;
+-                    }
+-                    let mut sym_data = vec![0u8; 24];
+-                    cache.read_at(&mut sym_data, sym_entry_offset as u64)?;
++                    let sym_entry_offset = sym_file_offset
++                        .checked_add(sym_idx * 24)
++                        .ok_or(AxError::InvalidData)?;
++                    let sym_data =
++                        symbols.get(sym_entry_offset, file_len, read, AxError::InvalidData)?;
+                     let st_value = u64::from_le_bytes(sym_data[8..16].try_into().unwrap());
+ 
+                     if st_value == 0 {
+@@ -594,7 +609,7 @@
+             (entry, None)
+         };
+ 
+-        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf)?;
++        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_some())?;
+         let ldso = if ldso.is_some() {
+             let max_end = uspace
+                 .areas()
+@@ -602,7 +617,7 @@
+                 .max()
+                 .unwrap_or(crate::config::USER_SPACE_BASE);
+             let interp_base = (max_end + 0x100000 - 1) & !(0x100000 - 1);
+-            ldso.map(|elf| map_elf(uspace, interp_base, elf))
++            ldso.map(|elf| map_elf(uspace, interp_base, elf, true))
+                 .transpose()?
+         } else {
+             None
+diff --git a/os/StarryOS/kernel/src/mm/records.rs b/os/StarryOS/kernel/src/mm/records.rs
+new file mode 100644
+--- /dev/null
++++ b/os/StarryOS/kernel/src/mm/records.rs
+@@ -0,0 +1,44 @@
++//! Read ELF64 Rela and Sym records in bounded batches. No global state or locks.
++use alloc::vec::Vec;
++
++const RECORD_SIZE: usize = 24;
++const MAX_BATCH: usize = 128 * RECORD_SIZE;
++
++/// A per-table buffer. Symbol lookups must not evict a batch of relocations.
++#[derive(Default)]
++pub(super) struct ElfRecords {
++    bytes: Vec<u8>,
++    start: usize,
++}
++
++impl ElfRecords {
++    /// Return one complete entry. A failed/short read invalidates the batch.
++    pub(super) fn get<E>(
++        &mut self,
++        offset: usize,
++        end: usize,
++        read: impl FnOnce(&mut [u8], u64) -> Result<usize, E>,
++        invalid: E,
++    ) -> Result<&[u8], E> {
++        let remaining = end.saturating_sub(offset);
++        if remaining < RECORD_SIZE {
++            return Err(invalid);
++        }
++        if offset < self.start
++            || offset - self.start > self.bytes.len().saturating_sub(RECORD_SIZE)
++            || self.bytes.is_empty()
++        {
++            let count = remaining.min(MAX_BATCH);
++            self.bytes.resize(count, 0);
++            match read(&mut self.bytes, offset as u64) {
++                Ok(n) if n == count => self.start = offset,
++                result => {
++                    self.bytes.clear();
++                    return Err(result.err().unwrap_or(invalid));
++                }
++            }
++        }
++        let index = offset - self.start;
++        Ok(&self.bytes[index..index + RECORD_SIZE])
++    }
++}
