@@ -1,0 +1,24 @@
+diff --git a/os/arceos/modules/axruntime/build.rs b/os/arceos/modules/axruntime/build.rs
+--- a/os/arceos/modules/axruntime/build.rs
++++ b/os/arceos/modules/axruntime/build.rs
+@@ -15,5 +15,5 @@
+ const DEFAULT_CPU_CAPACITY: usize = 16;
+ const DEFAULT_TASK_STACK_SIZE: usize = 0x40000;
+-const DEFAULT_TICKS_PER_SEC: usize = 100;
++const DEFAULT_TICKS_PER_SEC: usize = 1000;
+ 
+ fn main() -> Result<()> {
+@@ -226,3 +226,3 @@
+                 "#[cfg(feature = \"irq\")]\n",
+-                "pub const TICKS_PER_SEC: usize = 100usize;\n",
++                "pub const TICKS_PER_SEC: usize = 1000usize;\n",
+             ))
+diff --git a/os/arceos/modules/axtask/src/api.rs b/os/arceos/modules/axtask/src/api.rs
+--- a/os/arceos/modules/axtask/src/api.rs
++++ b/os/arceos/modules/axtask/src/api.rs
+@@ -49,4 +49,4 @@
+     if #[cfg(feature = "sched-rr")] {
+-        const MAX_TIME_SLICE: usize = 5;
++        const MAX_TIME_SLICE: usize = 1;
+         pub(crate) type AxTask = ax_sched::RRTask<TaskInner, MAX_TIME_SLICE>;
+         pub(crate) type Scheduler = ax_sched::RRScheduler<TaskInner, MAX_TIME_SLICE>;

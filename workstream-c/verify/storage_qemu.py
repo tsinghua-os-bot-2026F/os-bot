@@ -31,10 +31,12 @@ def debugfs(image, command, write=False):
     return subprocess.run(args, capture_output=True, check=True).stdout
 
 
-def boot(kernel, image, log):
+def boot(kernel, image, log, *, icount=False):
     args = ['qemu-system-riscv64', '-machine', 'virt', '-cpu', 'thead-c906', '-m', '512M',
             '-nographic', '-monitor', 'none', '-no-reboot', '-net', 'none', '-kernel', kernel,
             '-device', 'virtio-blk-pci,drive=disk0', '-drive', f'id=disk0,if=none,format=raw,file={image}']
+    if icount:
+        args += ['-icount', 'shift=3,align=off,sleep=off']
     with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         deadline = time.monotonic() + 100
         output = bytearray()

@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Pull','Push','Wired')][string]$Direction,
     [switch]$CheckOnly,
-    [switch]$R3
+    [switch]$R3,
+    [switch]$Hybrid,
+    [switch]$Feedback
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -14,6 +16,8 @@ $guard = $null
 function Invoke-Stage([string]$Stage) {
     $program = if ($Direction -eq 'Wired') { 'card-tools/wired.py' } else { 'card-tools/stage.py' }
     if ($R3) { $Stage += '-r3' }
+    if ($Hybrid) { $Stage += '-hybrid' }
+    if ($Feedback) { $Stage += '-feedback' }
     & wsl.exe -d Ubuntu --cd $root --exec python3 -I -B -u $program $Stage $stamp
     if ($LASTEXITCODE -ne 0) { throw "处理镜像失败：$Stage。未继续执行后续步骤。" }
 }
@@ -35,7 +39,11 @@ function Invoke-Device([string]$Task) {
 }
 
 try {
+    if ($Feedback -and ($Direction -ne 'Wired' -or $Hybrid -or $R3)) { throw '-Feedback 仅适用于 Wired，单独选择即可。' }
+    if ($Feedback) { Write-Host '已选择 wired-feedback，写入 1 ms 调度、相机曝光内核及配套 akars。' }
     if ($R3 -and $Direction -ne 'Wired') { throw '-R3 仅适用于 Wired。' }
+    if ($Hybrid -and ($Direction -ne 'Wired' -or $R3)) { throw '-Hybrid 仅适用于 Wired，已含 R3，请勿同时指定 -R3。' }
+    if ($Hybrid) { Write-Host '已选择 wired-hybrid，更新待机入口和模型选择脚本。保留有线 SSH，抓球仅手动启动，关闭自动预热。' }
     if ($R3) { Write-Host '已选择 wired-r3 合并测试版，尚待实车验证。' }
     $store = Get-CardBackupStore
     $jobDir = Join-Path $store $stamp
@@ -56,8 +64,12 @@ try {
         if ((Read-Host '输入 READ 继续，其他输入取消') -cne 'READ') { Write-Host '已取消。'; return }
     } elseif ($Direction -eq 'Wired') {
         $mode = 'wired'
-        Write-Host '12  SG2002 有线调试版。上电待机，启动 SSH 和单机 DHCP，仅限网线直连电脑。'
-        Write-Host '以本次卡内系统为基础，保留小车应用、配置和模型，安装有线内核及调试工具。'
+        Write-Host 'SG2002 有线调试版。上电待机，启动 SSH 和单机 DHCP，仅限网线直连电脑。'
+        if ($Feedback) {
+            Write-Host '更新 /root/akars 和有线待机系统，沿用卡内配置、标定和模型。'
+        } else {
+            Write-Host '以本次卡内系统为基础，保留小车应用、配置和模型，安装有线内核及调试工具。'
+        }
         Write-Host '备份和候选镜像含小车主机密钥，请保存在本机。写入前还要核对目标磁盘。'
     } else {
         Write-Host '从本地 OS 写回小车卡。将完整替换 100 MiB 根分区，并同步启动文件。'
@@ -78,7 +90,9 @@ try {
     if ($Direction -eq 'Pull') {
         Invoke-Device 'Read'
         Invoke-Stage 'pull'
-        if (Test-Path -LiteralPath (Join-Path $jobDir 'wired-only')) {
+        if (Test-Path -LiteralPath (Join-Path $jobDir 'race-only')) {
+            Write-Host "比赛版读卡完成。原卡和日志保存在 $jobDir 和 $jobDir\logs。本地离线系统未改动。"
+        } elseif (Test-Path -LiteralPath (Join-Path $jobDir 'wired-only')) {
             Write-Host "有线版读卡完成。原卡系统及本次日志保存在 $jobDir 和 $jobDir\logs。本地离线系统未改动。"
         } else {
             Write-Host "读卡完成。程序与配置在 $root\card-root\root，日志在 $root\card-logs。"

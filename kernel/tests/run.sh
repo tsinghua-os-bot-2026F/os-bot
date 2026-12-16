@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 mkdir -p .build-tools
 case "${1:-host}" in
     host)
+        "$HOME/.cargo/bin/rustc" +nightly-2026-05-28 --edition 2024 --test -D warnings \
+            tests/test-elf-records.rs -o .build-tools/elf-records
+        .build-tools/elf-records
         python3 -B tests/test-compare-runs.py -v
         bash tests/check-autotest-host.sh
         python3 tests/check-jpu-wait.py

@@ -138,7 +138,7 @@ pub struct BucketResult {
 }
 
 impl BucketResult {
-    pub(crate) fn bounds(self) -> crate::detector::Box2d {
+    pub fn bounds(self) -> crate::detector::Box2d {
         crate::detector::Box2d {
             x: self.cx as f32,
             y: self.cy as f32,
@@ -174,8 +174,7 @@ pub(crate) fn verify_components(
         if item.cls != 1 {
             continue;
         }
-        let Some(yolo_box) =
-            verified_yolo_bucket(view, std::slice::from_ref(item), None, cfg)
+        let Some(yolo_box) = verified_yolo_bucket(view, std::slice::from_ref(item), None, cfg)
         else {
             continue;
         };
@@ -1288,7 +1287,8 @@ fn uf_find(parent: &mut [i32], mut x: usize) -> usize {
 /// `[chassis] turn_reverse`：轮子通道与物理左右反接的底盘用它把差速镜像，
 /// 使修正朝物理上正确的一侧；死区/幅值/速度档与极性无关。
 fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32) -> (i32, i32) {
-    let cfg = config::get().bucket;
+    let settings = config::get();
+    let cfg = settings.bucket;
     let (approach_spd, brake_spd) = approach_speeds(&cfg);
     let half_w = half_w.max(1);
     let off = cx - half_w;
@@ -1300,6 +1300,15 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
     let bias = bias.clamp(-cfg.max_bias, cfg.max_bias) * polarity;
     let spd = if area_ratio >= cfg.area_brake {
         brake_spd
+    } else if settings.grab.settled_pickup {
+        let distance = ((cfg.area_brake - 0.04 - area_ratio) / 0.23).clamp(0., 1.);
+        let cruise = approach_spd.min(settings.chassis.chase_speed_mid);
+        let target = cruise + ((approach_spd - cruise) as f32 * distance).round() as i32;
+        if off.abs() > half_w / 3 {
+            cruise
+        } else {
+            target
+        }
     } else {
         approach_spd
     };
@@ -1457,6 +1466,7 @@ pub fn bbox_target_color_ratio(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BucketOutcome {
     Busy,
+    StopUnconfirmed,
     /// 放球完成，调用方负责复位球侧状态并回到追球。
     Finished,
 }
@@ -1484,6 +1494,7 @@ pub enum BucketPhase {
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
 #[derive(Clone, Copy, Debug)]
 pub struct BucketTrack {
+    exit_wheels: Option<(i32, i32)>,
     mapped: Option<Option<BucketResult>>,
     mapped_confirmed: bool,
     phase: BucketPhase,
@@ -1504,6 +1515,7 @@ impl Default for BucketTrack {
     fn default() -> Self {
         Self {
             mapped: None,
+            exit_wheels: None,
             mapped_confirmed: false,
             phase: BucketPhase::Idle,
             confirm: 0,
@@ -1520,6 +1532,9 @@ impl Default for BucketTrack {
 }
 
 impl BucketTrack {
+    pub(crate) fn set_exit_wheels(&mut self, wheels: Option<(i32, i32)>) {
+        self.exit_wheels = wheels;
+    }
     pub(crate) fn bind_frame(&mut self, candidate: Option<BucketResult>) {
         self.mapped = Some(candidate);
         self.mapped_confirmed = false;
@@ -1646,7 +1661,11 @@ impl BucketTrack {
                 let reached_dist = cfg.deposit_backoff_dist_mm > 0.0
                     && backed_mm.is_some_and(|d| d >= cfg.deposit_backoff_dist_mm);
                 if now < until && !reached_dist {
-                    motor.backward(config::get().chassis.backward_speed);
+                    if let Some((left, right)) = self.exit_wheels.take() {
+                        motor.drive(left, right);
+                    } else {
+                        motor.backward(config::get().chassis.backward_speed);
+                    }
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
@@ -1758,6 +1777,10 @@ impl BucketTrack {
         if direction != 0 {
             self.search_sign = direction.signum();
         }
+    }
+
+    pub(crate) fn search_sign(&self) -> i32 {
+        self.search_sign
     }
 
     pub fn frame_error(&mut self) {
@@ -1963,6 +1986,12 @@ impl BucketTrack {
             BucketPhase::Idle => BucketOutcome::Finished,
 
             BucketPhase::Braking { started, until } => {
+                let elapsed = now.saturating_duration_since(started);
+                let require_stop = cfg.stop_confirm_timeout_ms > 0;
+                if require_stop && elapsed >= Duration::from_millis(cfg.stop_confirm_timeout_ms) {
+                    motor.brake();
+                    return BucketOutcome::StopUnconfirmed;
+                }
                 let current = mapped.unwrap_or_else(|| {
                     vision.detect_with_cfg(
                         frame.pixels,
@@ -1998,9 +2027,8 @@ impl BucketTrack {
                 let stopped = cfg.instant_stop_release
                     && physically_stopped
                     && ready
-                    && now.saturating_duration_since(started)
-                        >= Duration::from_millis(cfg.min_brake_ms);
-                if now < until && !stopped {
+                    && elapsed >= Duration::from_millis(cfg.min_brake_ms);
+                if (require_stop || now < until) && !stopped {
                     motor.brake();
                     return BucketOutcome::Busy;
                 }
@@ -2337,8 +2365,7 @@ mod tests {
             ..hybrid_cfg()
         };
         let frame = bucket_frame();
-        rig.track
-            .bind_frame_confirmed(Some(sample_box(0.20)), true);
+        rig.track.bind_frame_confirmed(Some(sample_box(0.20)), true);
         hybrid_tick(&mut rig, &cfg, &frame, None, false);
         assert!(matches!(rig.track.phase(), BucketPhase::Approaching));
     }
@@ -2490,6 +2517,69 @@ mod tests {
             theta,
         );
     }
+    #[test]
+    fn p0_release_waits_for_stop_past_nominal_brake_or_aborts_without_opening() {
+        let now = Instant::now();
+        let full = bucket_frame();
+        for profile in [
+            include_str!("../profiles/06-p0.toml"),
+            include_str!("../profiles/07-p1.toml"),
+        ] {
+            let cfg = toml::from_str::<config::Config>(profile).unwrap().bucket;
+            for confirm in [true, false] {
+                let mut rig = Rig::new();
+                let braking = BucketPhase::Braking {
+                    started: now,
+                    until: now + Duration::from_millis(cfg.brake_ms),
+                };
+                rig.track.phase = braking;
+                crate::commands::take();
+                for elapsed in [99, 350, 355, 614, 756] {
+                    rig.track.bind_frame(Some(sample_box(1.)));
+                    step_feedback(
+                        &mut rig,
+                        &full,
+                        &cfg,
+                        now + Duration::from_millis(elapsed),
+                        elapsed == 99,
+                        None,
+                    );
+                    assert_eq!(rig.track.phase(), braking);
+                    assert!(!rig.motor.is_commanding_motion());
+                }
+                let elapsed = if confirm {
+                    800
+                } else {
+                    cfg.stop_confirm_timeout_ms
+                };
+                rig.track.bind_frame(Some(sample_box(1.)));
+                let result = rig.track.step_with_feedback(
+                    view(&full),
+                    &mut rig.motor,
+                    &mut rig.arm,
+                    now + Duration::from_millis(elapsed),
+                    &mut BucketVision::default(),
+                    &cfg,
+                    confirm,
+                    None,
+                );
+                if confirm {
+                    assert_eq!(result, BucketOutcome::Busy);
+                    assert!(matches!(
+                        rig.track.phase(),
+                        BucketPhase::DepositRelease { .. }
+                    ));
+                } else {
+                    assert_eq!(result, BucketOutcome::StopUnconfirmed);
+                    assert_eq!(rig.track.phase(), braking);
+                    assert!(crate::commands::take()
+                        .iter()
+                        .all(|event| !matches!(event, crate::commands::Event::Servo(_))));
+                }
+            }
+        }
+    }
+
     #[test]
     fn bucket_braking_instant_stop_respects_min_brake_ms_and_ready() {
         let now = Instant::now();

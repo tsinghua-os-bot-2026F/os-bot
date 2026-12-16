@@ -33,7 +33,7 @@ def records(stream, *, strict=False):
                     raise ValueError("invalid map object")
         for field in ("ms", "epoch", "target", "switches", "misses", "drops", "releases", "lost", "sectors"):
             row[field] = int(row[field])
-        for field in ("frames", "corrections", "pending", "carried"):
+        for field in ("frames", "corrections", "pending", "carried", "heading_locks", "contact_loops", "route_solves"):
             row[field] = int(row.get(field, 0))
         for field in ("x", "y", "heading", "path_mm", "bearing", "fov", "yaw", "error_mm"):
             row[field] = float(row[field])
@@ -48,7 +48,7 @@ def summary(data):
     last = data[-1]
     seconds = (last["ms"] - data[0]["ms"]) / 1000
     searching = sum(max(0, after["ms"] - before["ms"]) for before, after in zip(data, data[1:])
-                    if before["reason"] in ("explore", "memory", "full_scan") and before["phase"] != "observe"
+                    if before["reason"] in ("explore", "memory", "full_scan", "assist_turn") and before["phase"] != "observe"
                     and before["guidance"].startswith("Rotate")) / 1000
     fps = (last["frames"] - data[0]["frames"]) / seconds if seconds and last["frames"] else None
     rate = f"{fps:.2f}" if fps is not None else "n/a"
@@ -56,6 +56,16 @@ def summary(data):
     print(f"samples={len(data)} duration_s={seconds:.2f} vision_fps={rate} path_mm={last['path_mm']:.0f} search_s={searching:.2f} "
           f"releases={last['releases']} misses={last['misses']} drops={last['drops']} switches={last['switches']} "
           f"resets={last['epoch']} corrections={last['corrections']} lost_pose_rows={bad_frames} dropped_rows={last['lost']}")
+    if 'reset_cause' in last:
+        print(f"heading_locks={last['heading_locks']} contact_loops={last['contact_loops']} route_solves={last['route_solves']}")
+    previous = 0
+    for sample in data:
+        difference = sample['epoch'] - previous
+        if difference > 0:
+            cause = sample.get('reset_cause') or 'Unknown'
+            print(f"reset_ms={sample['ms']} phase={sample['phase']} epoch={sample['epoch']} "
+                  f"last_cause={cause} skipped_epochs={difference - 1}")
+        previous = sample['epoch']
 
 
 def sample_summary(stream):

@@ -2,6 +2,31 @@
 
 板载以太网调试使用 `bash build.sh wired`，产物在 `out/wired`。`wired-qemu` 仅用于模拟网络和根分区回归。部署和故障定位见[有线调试说明](../有线调试说明.md)。
 
+## wired-hybrid 混合加载
+
+板端构建在 `wired-r3` 的有线、相机和存储补丁后应用 `kernel/patches/elf-loader.patch` 与 `kernel/patches/boot-model.patch`。QEMU 构建在 `wired-qemu` 上使用相同的加载器和模型。控制程序、共享库和标定继续从文件系统加载，内核内置一份按 SHA-256 锁定的 384 模型。构建会校验补丁标记、模型正文和 FIT。`WS_C_BUILD` 应指向 Git 工作树外的专用 Linux 构建目录。产物位于 `out/wired-hybrid` 和 `out/wired-hybrid-qemu`，不会覆盖已有有线内核。
+
+动态程序和解释器保留 `PT_LOAD` 预填充，由用户态链接器执行重定位。静态 PIE 继续由内核重定位，动态表、符号表和 RELA 分别按最多 128 条记录读取。解释器路径优先复用读入的文件头。再次执行 `akars` 时重读 ELF 头，避免同名程序热更新后复用旧头。`/proc/aka00_loader` 给出启动后的内核计时。当前固件上电读取的 FIT 会随内置模型增大，调试服务还会核对卡上模型内容，测量时要计入这些开销。
+
+在仓库根目录运行以下命令。需要已有 WSL 构建工具、`aka00-rootfs.img` 和 P0/P1 源码。`hybrid_qemu.py` 的最后一个参数是可选对照内核，传入后会交替各启动三次。脚本默认使用 `~/workstream-c/cross/riscv64-linux-musl-gcc`，可用 `CC_RISCV` 指定交叉编译器。
+
+```bash
+bash akars/scripts/race-p0-p1.sh
+bash workstream-c/build.sh wired-qemu
+bash workstream-c/build.sh wired-hybrid-qemu
+bash workstream-c/build.sh wired-hybrid
+bash workstream-c/verify/check-r3.sh
+out=workstream-c/out/wired-hybrid-qemu
+python3 -IB workstream-c/verify/hybrid_qemu.py "$out/starryos.bin" aka00-rootfs.img akars/target/round6/p0-p1/akars "$out" workstream-c/out/wired-qemu/starryos.bin
+python3 -IB workstream-c/verify/storage_qemu.py "$out/starryos.bin" aka00-rootfs.img "$out/storage"
+```
+
+`check-r3.sh` 在隔离目录用构建后的 R3 源码运行主机测试，包含 ELF 批量读取、相机恢复、JPU、DMA 及存储回归。请在板端内核构建完成后执行，沿用同一 `WS_C_BUILD`。
+
+QEMU 回归只修改临时根分区副本。本机 QEMU 10.2.1 的 `thead-c906` 在原卡 libc 的 `memcpy+0x28` 遇到 `th.vsetvli` 非法指令。对照内核与混合内核在同一地址返回 132，车上程序与 P0/P1 均可复现。动态测试在副本中换用工具链 `usr/lib64/lp64d/libc.so`，两组使用同一份库。该替换不进入写卡流程。
+
+P0/P1 真程序只执行 `map-check`。启停测试使用无设备访问的进程替身，SSH 启动分支使用标记脚本。测试覆盖 257 条静态 PIE 重定位、损坏 ELF、同名替换、待机、并发启动互斥、启动中停车、重启和模型回退。`map-check` 计时取虚拟机 `/proc/uptime` 的差值，精度为 10 毫秒，包含用户态程序与配置读取，不包含固件、模型选择、TPU 和运动。板端网络、原卡动态库和上电到首帧的物理时间需用实车确认。
+
 ## wired-r3 合并测试版
 
 在本目录执行 `bash build.sh wired-r3`，随后用同一 `WS_C_BUILD` 运行 `bash verify/check-r3.sh`。构建从固定提交展开，依次合入 Phase 0、存储、有线补丁和 `kernel/` 的 v3-r3 组件。`out/wired-r3` 与 `out/wired` 分开保存。`kernel/` 继续提供独立的取帧实验和 SD 导出镜像。

@@ -159,6 +159,36 @@ fn tuning() -> UvcImageTuning {
 }
 
 #[test]
+fn wired_feedback_exposure_roundtrip() {
+    let mut entities = controls();
+    entities.ct_controls = 0x0002_002a;
+    entities.pu_controls = 0x0000_157f;
+    CAM.with_borrow_mut(|cam| {
+        *cam = Default::default();
+        cam.values.extend([
+            ((5, 2, 0x84), 0x09),
+            ((5, 4, 0x82), 1),
+            ((5, 4, 0x83), 333),
+            ((9, 10, 0x87), 4500),
+        ]);
+    });
+    for exposure in [Some(80), Some(120), None] {
+        let tune = UvcImageTuning { exposure_time_100us: exposure, ..Default::default() };
+        let result = uvc_init_camera_controls(3, 64, &entities, &tune);
+        assert_eq!(result.flags, if exposure.is_some() { 1 } else { 0 });
+        assert_eq!(result.exposure_100us, exposure.unwrap_or(0));
+        CAM.with_borrow(|cam| {
+            let mode = cam.values[&(5, 2, 0x81)];
+            assert_eq!(mode, if exposure.is_some() { 1 } else { 8 });
+            assert_eq!(cam.values[&(9, 11, 0x81)], 1);
+            assert!(!cam.requests.iter().any(|(setup, _)| setup[5] == 5 && setup[3] == 3));
+            eprintln!("mock UVC requested={exposure:?} readback_100us={} mode={mode} awb=1",
+                result.exposure_100us);
+        });
+    }
+}
+
+#[test]
 fn exposure_width_shutter_fallback_gain_clamp_and_awb_order() {
     CAM.with_borrow_mut(|cam| {
         cam.values.extend([
@@ -263,7 +293,9 @@ fn first_soi_same_fid_delay_wrap_and_reset() {
         let same: &[u8] = &[2, 2, 255, 216, 1, 255, 217];
         let flip: &[u8] = &[2, 3, 255, 216, 2, 255, 217];
         assert_eq!(capture(0x3fef, &[same]), Ok(5));
-        assert_eq!(capture(0x0f, &[same]), Err(error::UsbError::Timeout));
+        // The mock increments the microframe counter before delivering the packet.
+        // EOF was at 0x3ff0, so starting at 0x0e delivers at a delta of 31.
+        assert_eq!(capture(0x0e, &[same]), Err(error::UsbError::Timeout));
         assert_eq!(capture(0x10, &[&[7, 0], &[2, 0, 255], same]), Ok(5));
         assert_eq!(LAST_WAIT_UFRAMES.load(Ordering::Relaxed), 3);
         assert_eq!(capture(0x13, &[same, flip]), Ok(5));
@@ -339,6 +371,7 @@ fn auto_ae_fallback_survives_quirky_get_res_and_manual_to_auto_priority() {
     });
 }
 
+#[cfg(not(feature = "wired-feedback"))]
 #[test]
 fn dma_pool_and_bbc_padding_stay_in_bounds() {
     mem::init_jpu_memory();

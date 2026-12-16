@@ -1,0 +1,6 @@
+features = [
+  "ax-driver/serial",
+  "ax-driver/virtio-blk",
+]
+log = "Info"
+target = "riscv64gc-unknown-none-elf"

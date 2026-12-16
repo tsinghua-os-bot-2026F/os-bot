@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p race/build
+exec 8>race/build/build.lock
+flock -n 8 || { echo '已有比赛版构建在运行。'; exit 1; }
+export CARGO_BUILD_JOBS=5
+AKARS_OUTPUT_DIR="$PWD/race/build/app" bash akars/scripts/race-p0-p1.sh
+bash workstream-c/build.sh race
+WS_C_BUILD="$HOME/.cache/aka00-race-race" bash workstream-c/verify/check-r3.sh
+bash workstream-c/build.sh race-qemu
+python3 -IBu race/package.py
+python3 -IBu race/test.py

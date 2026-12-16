@@ -14,11 +14,40 @@ AKARS_MOTOR="${AKARS_MOTOR:-/dev/ttyS1}"
 AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
 PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
 LOG="$AKARS_HOME/akars-boot.log"
+STARTING=/tmp/aka00-akars-starting
+STOPPING=/tmp/aka00-akars-stopping
 
-file_stamp() {
-    # shellcheck disable=SC2046
-    set -- $(ls -lL "$1" 2>/dev/null || true)
-    [ "$#" -ge 8 ] && printf '%s:%s:%s:%s\n' "$5" "$6" "$7" "$8"
+claim_transition() {
+    transition=$1
+    if ! /bin/busybox mkdir "$transition" 2>/dev/null; then
+        echo "akars transition busy: $transition" >&2
+        return 1
+    fi
+    trap '/bin/busybox rmdir "$transition"' EXIT
+}
+
+select_model() {
+    RUN_MODEL="$MODEL"
+    model_src=sd
+    [ -f "$MODEL" ] && [ -r "$MODEL" ] || return 1
+    [ -s "$MODEL" ] || [ "$(/bin/busybox head -c 8 "$MODEL" 2>/dev/null)" = CviModel ] || return 1
+    [ -z "${AKARS_MODEL:-}" ] && [ ! -e "$AKARS_HOME/disable-ram-model" ] || return 0
+    embedded=/tmp/aka00-384-20411c19.cvimodel
+    if [ -s "$embedded" ] && [ "$(readlink -f "$MODEL" 2>/dev/null)" = /root/tennis384-raw.cvimodel ]; then
+        if [ "${AKARS_PIN_EMBEDDED:-0}" = 1 ]; then
+            expected=20411c19cbff6f2cb1db656fac98dc8be8c9ad06b9f77839e9eca35885f5ba98
+            actual=$(/bin/busybox sha256sum "$embedded") || return 0
+            [ "${actual%% *}" = "$expected" ] || return 0
+        else
+            /bin/busybox cmp -s "$MODEL" "$embedded" || return 0
+        fi
+        RUN_MODEL="$embedded"
+        model_src=kernel
+    elif [ -r "$WARM_DIR/active.cvimodel" ] && [ -r "$WARM_DIR/model.meta" ] &&
+        /bin/busybox cmp -s "$MODEL" "$WARM_DIR/active.cvimodel"; then
+        RUN_MODEL="$WARM_DIR/active.cvimodel"
+        model_src=ram
+    fi
 }
 
 uptime_sec() {
@@ -32,11 +61,7 @@ uptime_sec() {
 }
 
 controller_alive() {
-    exe=$(readlink "/proc/$1/exe" 2>/dev/null || true)
-    case "$exe" in
-        "$AKARS_HOME/akars"|"$WARM_DIR/akars") ;;
-        *) return 1 ;;
-    esac
+    [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$AKARS_HOME/akars" ] || return 1
     ! grep -Eq '^State:[[:space:]]*Z' "/proc/$1/status" 2>/dev/null
 }
 
@@ -80,44 +105,36 @@ start_akars() {
         echo "akars already running (pid=$pid), no new controller started" >&2
         return 1
     fi
+    if /bin/busybox pidof akars >/dev/null 2>&1; then
+        echo 'untracked akars process, refusing a second controller' >&2
+        return 1
+    fi
     cd "$AKARS_HOME" || exit 1
     if [ -f "$LOG" ]; then
         mv -f "$LOG" "$AKARS_HOME/akars-boot.prev.log" || exit 1
     fi
-    if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$MODEL" ] || [ ! -r "$AKARS_HOME/akars.toml" ]; then
+    up_start=$(uptime_sec)
+    if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$AKARS_HOME/akars.toml" ] || ! select_model; then
         echo "[boot] missing executable, model or configuration" >>"$LOG"
         sync
         exit 1
     fi
     RUN_BIN="$AKARS_HOME/akars"
-    bin_src=sd
-    if [ -x "$WARM_DIR/akars" ] && [ -r "$WARM_DIR/bin.meta" ]; then
-        want_bin=$(file_stamp "$AKARS_HOME/akars" || true)
-        got_bin=$(cat "$WARM_DIR/bin.meta" 2>/dev/null || true)
-        if [ -n "$want_bin" ] && [ "$got_bin" = "$want_bin" ]; then
-            RUN_BIN="$WARM_DIR/akars"
-            bin_src=ram
-        fi
-    fi
-    RUN_MODEL="$MODEL"
-    model_src=sd
-    if [ -r "$WARM_DIR/active.cvimodel" ] && [ -r "$WARM_DIR/model.meta" ]; then
-        want_model=$(file_stamp "$MODEL" || true)
-        got_model=$(cat "$WARM_DIR/model.meta" 2>/dev/null || true)
-        if [ -n "$want_model" ] && [ "$got_model" = "$want_model" ]; then
-            RUN_MODEL="$WARM_DIR/active.cvimodel"
-            model_src=ram
-        fi
-    fi
-    up_start=$(uptime_sec)
-    echo "[boot] hunt-fix uptime=$up_start bin=$RUN_BIN($bin_src) model=$RUN_MODEL($model_src) motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
+    echo "[boot] hunt-fix uptime=$up_start bin=$RUN_BIN model=$RUN_MODEL($model_src) motor=$AKARS_MOTOR arm=$AKARS_ARM" >"$LOG" || exit 1
     mkdir -p "${PIDFILE%/*}" || exit 1
+    if [ -d "$STOPPING" ]; then
+        echo 'akars start cancelled by stop' >&2
+        return 1
+    fi
     : >"$PIDFILE" || exit 1
     setsid nohup "$RUN_BIN" hunt "$RUN_MODEL" --config "$AKARS_HOME/akars.toml" \
         --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
         >>"$LOG" 2>&1 </dev/null &
     controller=$!
-    echo "$controller" >"$PIDFILE"
+    if ! echo "$controller" >"$PIDFILE"; then
+        kill -TERM "$controller" 2>/dev/null || true
+        return 1
+    fi
     attempts=0
     until controller_alive "$controller"; do
         if [ ! -d "/proc/$controller" ] || [ "$attempts" -ge 15 ]; then
@@ -130,26 +147,50 @@ start_akars() {
 }
 
 case "${1:-status}" in
-    start)
+    model-path)
+        select_model || exit 1
+        printf '%s\n' "$RUN_MODEL"
+        ;;
+    start|restart)
+        claim_transition "$STARTING" || exit 1
+        [ ! -d "$STOPPING" ] || exit 1
+        if [ "$1" = restart ]; then
+            stop_akars || exit 1
+        fi
         start_akars || exit 1
         ;;
     stop)
+        if ! claim_transition "$STOPPING"; then
+            if running; then kill -TERM "$pid" || exit 1; fi
+            exit 1
+        fi
+        if [ -d "$STARTING" ] && running; then
+            kill -TERM "$pid" 2>/dev/null || true
+        fi
+        polls=0
+        while [ -d "$STARTING" ]; do
+            if [ "$polls" -ge 100 ]; then
+                trap - EXIT
+                echo 'akars start still pending, further starts blocked until reboot' >&2
+                exit 1
+            fi
+            sleep 0.1 2>/dev/null || sleep 1
+            polls=$((polls + 1))
+        done
         stop_akars || exit 1
-        ;;
-    restart)
-        stop_akars || exit 1
-        start_akars || exit 1
         ;;
     status)
         if running; then
             echo "akars running (pid=$pid, model=$MODEL)"
+        elif [ -d "$STARTING" ] || [ -d "$STOPPING" ]; then
+            echo 'akars busy (start/stop pending)'
         else
             echo "akars stopped (model=$MODEL)"
             exit 1
         fi
         ;;
     *)
-        echo "Usage: $0 [start|stop|restart|status]" >&2
+        echo "Usage: $0 [start|stop|restart|status|model-path]" >&2
         exit 2
         ;;
 esac

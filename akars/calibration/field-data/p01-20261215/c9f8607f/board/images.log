@@ -1,0 +1,51 @@
+akars: OK
+route_bench: OK
+map_frames: OK
+06-p0.toml: OK
+07-p1.toml: OK
+p01-field.sh: OK
+06-p0.toml [map] observe_only=false calibrated=false smart_ready=false assist_ready=true
+07-p1.toml [map] observe_only=false calibrated=false smart_ready=false assist_ready=true
+检查通过，未启动运动或采集。
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+B120--30.jpg buckets=0 balls=1 forward_us=8921
+  ball score=0.739 center=(208.2,190.3) size=29.8x30.0
+B120-0.jpg buckets=0 balls=1 forward_us=8659
+  ball score=0.739 center=(327.7,191.3) size=32.9x30.7
+B120-30.jpg buckets=0 balls=1 forward_us=8672
+  ball score=0.827 center=(455.0,193.7) size=30.0x31.2
+B30--30.jpg buckets=0 balls=0 forward_us=8678
+B30-00.jpg buckets=0 balls=1 forward_us=8674
+  ball score=0.958 center=(327.8,203.8) size=111.5x108.5
+B30-30.jpg buckets=0 balls=0 forward_us=8680
+B60--30.jpg buckets=0 balls=1 forward_us=8735
+  ball score=0.827 center=(80.0,191.5) size=53.5x53.7
+B60-0.jpg buckets=0 balls=1 forward_us=8701
+  ball score=0.827 center=(333.2,194.6) size=63.7x60.9
+B60-30.jpg buckets=0 balls=1 forward_us=8802
+  ball score=0.827 center=(568.3,197.6) size=56.7x53.8
+Bgood.jpg buckets=0 balls=1 forward_us=8820
+  ball score=0.914 center=(332.4,177.9) size=563.1x350.0
+K30--30.jpg buckets=1 balls=0 forward_us=8840
+  center=(47,136) size=94x252 area=0.067 map_rejected
+K30-30.jpg buckets=1 balls=0 forward_us=8867
+  center=(588,131) size=104x262 area=0.097 map_rejected
+K30.jpg buckets=1 balls=0 forward_us=8827
+  center=(302,135) size=388x270 area=0.410 map_rejected
+K60--30.jpg buckets=1 balls=0 forward_us=8702
+  center=(111,113) size=222x226 area=0.173 map_rejected
+K60-30.jpg buckets=1 balls=0 forward_us=8827
+  center=(532,116) size=216x232 area=0.188 map_rejected
+K60.jpg buckets=1 balls=0 forward_us=8831
+  center=(323,113) size=246x226 area=0.190 distance_mm=711.2 bearing_deg=0.7
+K90--30.jpg buckets=1 balls=0 forward_us=8785
+  center=(167,119) size=190x190 area=0.122 distance_mm=1001.4 bearing_deg=17.8
+K90-30.jpg buckets=1 balls=0 forward_us=8835
+  center=(491,125) size=190x186 area=0.125 distance_mm=922.7 bearing_deg=-17.8
+K90.jpg buckets=1 balls=0 forward_us=8841
+  center=(331,127) size=182x178 area=0.106 distance_mm=918.7 bearing_deg=-0.2
+Kmin.jpg buckets=1 balls=0 forward_us=8823
+  center=(320,180) size=640x360 area=1.000 map_rejected
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144

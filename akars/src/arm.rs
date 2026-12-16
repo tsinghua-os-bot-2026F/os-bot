@@ -78,6 +78,10 @@ impl Arm {
         self.send_angles_batch(&[(servo_id, angle, time_ms)]);
     }
 
+    pub fn set_angles(&mut self, specs: &[(i32, f32, i32)]) {
+        self.send_angles_batch(specs);
+    }
+
     fn send_angles_batch(&mut self, specs: &[(i32, f32, i32)]) {
         use std::io::Write;
         let max_angle = config::get().arm.angle_max;
@@ -86,9 +90,10 @@ impl Arm {
         for &(servo_id, angle, time_ms) in specs {
             let clamped = angle.clamp(0.0, max_angle);
             let pulse = angle_to_pulse(clamped);
+            let time = time_ms.clamp(0, 9999);
             let start = len;
             let mut cursor = io::Cursor::new(&mut buf[start..]);
-            if write!(cursor, "#{servo_id:03}P{pulse:04}T{time_ms}!").is_ok() {
+            if write!(cursor, "#{servo_id:03}P{pulse:04}T{time:04}!").is_ok() {
                 let written = cursor.position() as usize;
                 len += written;
                 #[cfg(test)]
@@ -105,11 +110,11 @@ impl Arm {
     }
 
     pub fn release_torque(&mut self, servo_id: i32) {
-        self.send_command(&format!("#{servo_id:03}PULK"));
+        self.send_command(&format!("#{servo_id:03}PULK!"));
     }
 
     pub fn restore_torque(&mut self, servo_id: i32) {
-        self.send_command(&format!("#{servo_id:03}PULR"));
+        self.send_command(&format!("#{servo_id:03}PULR!"));
     }
 
     /// 跑完整条抓取序列,并返回夹爪闭合后的判定(见 [`GrabVerdict`])。
@@ -126,6 +131,10 @@ impl Arm {
     pub(crate) fn pre_lower(&mut self) {
         let cfg = config::get().arm;
         let time = move_time(cfg.lower_time_ms, cfg.grab_move_time_ms);
+        let [s0, s1, open] = Self::pre_lower_angles(&cfg);
+        self.send_angles_batch(&[(0, s0, time), (1, s1, time), (2, open, time)]);
+    }
+    pub(crate) fn pre_lower_angles(cfg: &config::ArmConfig) -> [f32; 3] {
         let s0 = if cfg.servo0_pre_lower >= 0.0 {
             cfg.servo0_pre_lower
         } else {
@@ -136,7 +145,7 @@ impl Arm {
         } else {
             cfg.servo1_ready + (cfg.servo1_grab - cfg.servo1_ready) * 0.7
         };
-        self.send_angles_batch(&[(0, s0, time), (1, s1, time), (2, cfg.id2_angle_open, time)]);
+        [s0, s1, cfg.id2_angle_open]
     }
     pub(crate) fn lower(&mut self) {
         let cfg = config::get().arm;
@@ -170,6 +179,26 @@ impl Arm {
         let cfg = config::get().arm;
         let time = move_time(cfg.lift_time_ms, cfg.grab_move_time_ms);
         self.send_angles_batch(&[(0, cfg.servo0_lift, time), (1, cfg.servo1_lift, time)]);
+    }
+    pub(crate) fn lift_holding(&mut self, cfg: &config::ArmConfig) {
+        let time = move_time(cfg.lift_time_ms, cfg.grab_move_time_ms);
+        let held = cfg.id2_angle_close - cfg.held_tighten_deg.clamp(0., 3.);
+        eprintln!("[arm] verified hold target={held:.1} deg");
+        self.send_angles_batch(&[
+            (0, cfg.servo0_lift, time),
+            (1, cfg.servo1_lift, time),
+            (2, held, 200),
+        ]);
+    }
+
+    pub(crate) fn lower_blocked(&mut self, cfg: &config::ArmConfig) -> bool {
+        let timeout = Duration::from_millis(36);
+        let base = self.read_pulse_timeout(0, timeout);
+        let elbow = self.read_pulse_timeout(1, timeout);
+        let blocked = base.is_some_and(|pulse| pulse_to_angle(pulse, cfg) < cfg.servo0_grab - 10.)
+            || elbow.is_some_and(|pulse| pulse_to_angle(pulse, cfg) < cfg.servo1_grab - 13.);
+        eprintln!("[arm] lower base={base:?} elbow={elbow:?} obstructed={blocked}");
+        blocked
     }
     pub(crate) fn verify_once(&mut self) -> GrabVerdict {
         self.claw_verdict()
@@ -205,6 +234,13 @@ impl Arm {
     ///
     /// 无回包、回包不是位置、或 `[arm] grab_verify = false` 时返回 `None`。
     pub fn read_pulse(&mut self, servo_id: i32) -> Option<i32> {
+        #[cfg(test)]
+        if self.port.is_none() && servo_id == CLAW_SERVO_ID {
+            return self.read_claw_pulse_fast(
+                Duration::from_millis(READ_POSITION_TIMEOUT_MS),
+                &config::get().arm,
+            );
+        }
         self.read_pulse_timeout(servo_id, Duration::from_millis(READ_POSITION_TIMEOUT_MS))
     }
     pub(crate) fn read_claw_pulse_fast(
@@ -525,5 +561,29 @@ mod tests {
         );
         // 读不到位置:无法判定,交给调用方按"夹住"保持旧行为。
         assert_eq!(claw_verdict_from_pulse(None, &cfg), GrabVerdict::Unknown);
+    }
+
+    #[test]
+    fn servo_time_is_zero_padded_to_four_digits_for_zp10s() {
+        let mut arm = super::Arm::mock();
+        crate::commands::take();
+        arm.set_angle(2, 40.0, 160);
+        arm.set_angle(0, 150.0, 500);
+        arm.set_angle(1, 20.0, 1000);
+        let events = crate::commands::take();
+        let cmds: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                crate::commands::Event::Servo(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cmds.len(), 3);
+        assert!(cmds[0].ends_with("T0160!"), "got {}", cmds[0]);
+        assert!(cmds[1].ends_with("T0500!"), "got {}", cmds[1]);
+        assert!(cmds[2].ends_with("T1000!"), "got {}", cmds[2]);
+        for cmd in cmds {
+            assert_eq!(cmd.len(), 15, "ZP10S frame must be 15 ASCII bytes: {cmd}");
+        }
     }
 }

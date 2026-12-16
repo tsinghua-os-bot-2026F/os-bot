@@ -18,11 +18,13 @@ pub(crate) mod commands {
 pub mod arm;
 pub mod bucket;
 pub mod camera;
+mod command_trace;
 pub mod config;
 pub mod detector;
 pub mod frame_feed;
 pub mod geometry;
 pub mod image_bridge;
+pub mod lag_cal;
 pub mod linux;
 pub mod motor;
 pub mod navigation;
@@ -31,6 +33,7 @@ pub mod pinmux;
 pub mod planner;
 mod race_trace;
 pub mod robot;
+pub mod route;
 pub mod serial;
 pub mod tpu;
 #[cfg(feature = "web")]

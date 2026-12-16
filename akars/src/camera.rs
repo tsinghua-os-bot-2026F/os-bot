@@ -270,7 +270,11 @@ impl UsbCamera {
         }
         let err = io::Error::last_os_error();
         if unsupported(&err) {
-            self.try_set_exposure_lock(ctrl.exp_lock != 0)
+            if ctrl.exp_lock == ctrl.wb_lock {
+                self.try_set_exposure_lock(ctrl.exp_lock != 0)
+            } else {
+                Ok(false)
+            }
         } else {
             Err(err)
         }
@@ -287,7 +291,8 @@ impl UsbCamera {
 
     pub fn prepare(&mut self, config: &ChassisConfig) -> io::Result<()> {
         let explicit_manual =
-            config.lock_exposure && config.cam_exposure_100us != 0 && config.cam_wb_temp_k != 0;
+            config.lock_exposure && config.cam_exposure_100us != 0
+                && (config.cam_auto_wb || config.cam_wb_temp_k != 0);
         if !explicit_manual {
             if let Err(err) = self.try_set_exposure_lock(false) {
                 eprintln!("[camera] auto AE/WB unavailable: {err}");
@@ -308,12 +313,13 @@ impl UsbCamera {
                 }
             }
             let result = if config.cam_exposure_100us != 0
+                || config.cam_auto_wb
                 || config.cam_gain != 0
                 || config.cam_wb_temp_k != 0
             {
                 self.try_set_uvc_ctrl(&CameraUvcCtrl {
                     exp_lock: 1,
-                    wb_lock: 1,
+                    wb_lock: u8::from(!config.cam_auto_wb),
                     exposure_100us: config.cam_exposure_100us,
                     gain: config.cam_gain,
                     wb_temp_k: config.cam_wb_temp_k,

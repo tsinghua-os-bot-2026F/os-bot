@@ -3,10 +3,10 @@ use crate::{
     config::{Config, ScanMode},
     detector::{Box2d, Detection},
     frame_feed::Stamp,
-    geometry::{Kind, Pose},
+    geometry::{Kind, Point, Pose},
     odometry::{wrap_angle, Alignment, Localizer, Quality},
     planner::{path_clear_to, shift_clear, NavigationTarget, Planner},
-    world_map::{Id, Observation, State, WorldMap, BALLS, BUCKETS},
+    world_map::{Id, Observation, State, Visibility, WorldMap, BALLS, BUCKETS},
 };
 use std::{
     f32::consts::TAU,
@@ -26,6 +26,7 @@ pub struct Sector {
 pub enum Guidance {
     #[default]
     Legacy,
+    Search,
     Visual(usize),
     Hold,
     Rotate(i32),
@@ -33,10 +34,20 @@ pub enum Guidance {
     Arc(i32, i32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitCommand {
+    Straight,
+    Arc(i32, i32),
+    Blocked,
+    FeedbackLost,
+    InsufficientDistance,
+}
+
 impl fmt::Display for Guidance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::Legacy => write!(f, "Legacy"),
+            Self::Search => write!(f, "Search"),
             Self::Visual(index) => write!(f, "Visual({index})"),
             Self::Hold => write!(f, "Hold"),
             Self::Rotate(speed) => write!(f, "Rotate({speed})"),
@@ -83,7 +94,13 @@ pub struct Spatial {
     pub misses: u32,
     pub drops: u32,
     pub corrections: u32,
+    pub heading_locks: u32,
+    pub contact_loops: u32,
+    pub exit_target: Option<Id>,
     pub frames: u64,
+    // Once a predicted view is empty, finish this search using live detections.
+    visual_search: Option<Kind>,
+    last_frame: Option<Stamp>,
     dropped_at: Option<Instant>,
     confirm_since: Option<Instant>,
     observed_pick: Option<Option<Id>>,
@@ -95,6 +112,7 @@ struct VisualFallback {
     last: Option<(Instant, Box2d, u16)>,
     source: Option<usize>,
     bounds: Option<(Box2d, i32)>,
+    near: bool,
 }
 
 impl VisualFallback {
@@ -107,26 +125,49 @@ impl VisualFallback {
     ) {
         self.source = None;
         self.bounds = None;
-        let mut candidates = candidates.filter(|(_, bounds, _)| bounds.w > 0. && bounds.h > 0.);
-        let Some((index, bounds, near)) = candidates.next() else {
+        self.near = false;
+        let fresh_last = self.last.filter(|(last, _, _)| {
+            now.saturating_duration_since(*last) < Duration::from_millis(250)
+        });
+        let mut total = 0usize;
+        let mut sole = None;
+        let mut best_near: Option<(usize, Box2d, f32, f32)> = None;
+        for (index, bounds, near) in
+            candidates.filter(|(_, bounds, _)| bounds.w > 0. && bounds.h > 0.)
+        {
+            total += 1;
+            if total == 1 {
+                sole = Some((index, bounds, near));
+            }
+            if near {
+                let iou = fresh_last.map_or(0., |(_, previous, _)| {
+                    crate::detector::cal_iou(previous, bounds)
+                });
+                let matched = if iou > 0.25 { iou } else { 0. };
+                let area = bounds.w * bounds.h;
+                let better = best_near.is_none_or(|(_, _, prev_match, prev_area)| {
+                    matched > prev_match || (matched == prev_match && area > prev_area)
+                });
+                if better {
+                    best_near = Some((index, bounds, matched, area));
+                }
+            }
+        }
+        let Some((index, bounds, near)) = best_near
+            .map(|(index, bounds, _, _)| (index, bounds, true))
+            .or_else(|| (total == 1).then_some(sole).flatten())
+        else {
             self.last = None;
             return;
         };
-        if candidates.next().is_some() {
-            self.last = None;
-            return;
-        }
-        let streak = self
-            .last
-            .filter(|(last, previous, _)| {
-                now.saturating_duration_since(*last) < Duration::from_millis(250)
-                    && crate::detector::cal_iou(*previous, bounds) > 0.25
-            })
+        let streak = fresh_last
+            .filter(|(_, previous, _)| crate::detector::cal_iou(*previous, bounds) > 0.25)
             .map_or(1, |(_, _, count)| count.saturating_add(1));
         self.last = Some((now, bounds, streak));
         if near || streak >= confirmations.max(2) {
             self.source = Some(index);
             self.bounds = Some((bounds, frame_width));
+            self.near = near;
         }
     }
 }
@@ -139,6 +180,16 @@ pub struct Sightings<'a> {
     pub buckets: Option<&'a [BucketResult]>,
     pub ball_conf: f32,
     pub carrying: bool,
+}
+
+pub(crate) fn outside_buckets(bounds: Box2d, buckets: &[BucketResult]) -> bool {
+    !buckets.iter().any(|bucket| {
+        bounds.w < bucket.w as f32 * 0.65
+            && bounds.h < bucket.h as f32 * 0.65
+            && (bounds.x - bucket.cx as f32).abs() < bucket.w as f32 * 0.42
+            && bounds.y >= bucket.y as f32 - bounds.h * 0.25
+            && bounds.y + 0.5 * bounds.h < (bucket.y + bucket.h) as f32
+    })
 }
 
 impl Spatial {
@@ -177,6 +228,8 @@ impl Spatial {
     }
 
     pub fn forget(&mut self) {
+        self.exit_target = None;
+        self.visual_search = None;
         self.world.reset_coordinates();
         self.plan.clear();
         self.nav = Navigation::default();
@@ -196,7 +249,9 @@ impl Spatial {
 
     pub(crate) fn reject_frame(&mut self, cause: Alignment, now: Instant, cfg: &Config) {
         self.world.begin_frame(now, cfg);
+        let visual_search = self.visual_search;
         self.end_selection();
+        self.visual_search = visual_search;
         self.alignment = cause;
         self.quality = Quality::Lost;
         self.guidance = Guidance::Hold;
@@ -220,7 +275,12 @@ impl Spatial {
         let exposed = middle
             .checked_sub(Duration::from_millis(cfg.localization.frame_delay_ms))
             .ok_or(Alignment::OutOfHistory)?;
-        let pose = self.local.aligned_pose(exposed, cfg)?;
+        let pose = match self.local.aligned_pose(exposed, cfg) {
+            Err(Alignment::FutureImage) if cfg.world_map.assist_only => {
+                return Err(Alignment::PoseGap);
+            }
+            result => result?,
+        };
         if self.quality == Quality::Lost {
             return Err(Alignment::LostPose);
         }
@@ -228,10 +288,12 @@ impl Spatial {
     }
 
     pub fn observe(&mut self, input: Sightings<'_>, now: Instant, cfg: &Config) {
+        self.last_frame = Some(input.stamp);
         self.frames = self.frames.saturating_add(1);
         for fallback in &mut self.visual {
             fallback.source = None;
             fallback.bounds = None;
+            fallback.near = false;
         }
         self.world.begin_frame(now, cfg);
         self.quality = self.local.quality(now, cfg);
@@ -246,8 +308,35 @@ impl Spatial {
         };
         self.alignment = Alignment::Ok;
         let (width, height) = (input.frame.width, input.frame.height);
-        let blurred = (self.local.odom.omega_rad_s.abs() * 0.018).min(0.35);
+        let omega_rad_s = self.local.odom.omega_rad_s;
+        let blurred = (omega_rad_s.abs() * 0.018).min(0.35);
         if let Some(items) = input.buckets {
+            let bearing = |item: BucketResult| {
+                let camera = cfg.camera;
+                let horizontal = item.cx as f32 * camera.image_width / width as f32;
+                camera.yaw_deg.to_radians() + ((camera.cx - horizontal) / camera.fx).atan()
+            };
+            if cfg.assist()
+                && cfg.planner.bearing_lock
+                && items.len() == 1
+                && self.local.odom.omega_rad_s.abs() < 0.65
+                && width > 0
+            {
+                let item = items[0];
+                if item.x > 2
+                    && item.x + item.w < width - 2
+                    && item.w >= width / 12
+                    && item.w <= width / 2
+                    && item.area_ratio < 0.25
+                {
+                    if let Some(turn) = self.world.bearing_update(pose, bearing(item), now, cfg) {
+                        self.local.lock_heading(turn);
+                        pose = self.local.pose_at(exposed, cfg).unwrap_or(pose);
+                        self.heading_locks = self.heading_locks.saturating_add(1);
+                        self.corrections = self.corrections.saturating_add(1);
+                    }
+                }
+            }
             self.visual[1].observe(
                 items
                     .iter()
@@ -281,19 +370,77 @@ impl Spatial {
                 pose = self.local.pose_at(exposed, cfg).unwrap_or(pose);
                 self.corrections = self.corrections.saturating_add(1);
             }
-            self.world
-                .observe(Kind::Bucket, &batch[..count], pose, now, cfg);
+            let clipped_bearing = match items {
+                [item]
+                    if cfg.assist()
+                        && cfg.planner.contact_loop
+                        && !input.carrying
+                        && count == 0
+                        && width > 0
+                        && height > 0
+                        && item.w >= width / 2
+                        && item.area_ratio >= 0.25
+                        && (item.y <= 1
+                            || item.y + item.h >= height - 2
+                            || item.x <= 1
+                            || item.x + item.w >= width - 1) =>
+                {
+                    Some(bearing(*item))
+                }
+                _ => None,
+            };
+            // A bucket slipping out of view can still produce one red component
+            // long after its full width is unavailable for ranging. Suppress a miss
+            // only for a unique matching track, without moving or refreshing it.
+            let edge_bucket = match items {
+                [item]
+                    if cfg.navigation.scan_speed > 0
+                        && cfg.assist()
+                        && !input.carrying
+                        && width > 0
+                        && count == 0
+                        && item.area_ratio >= 0.04
+                        && item.w >= width / 10
+                        && (item.x <= 2 || item.x + item.w >= width - 2) =>
+                {
+                    let mut matches = self.world.objects().filter(|track| {
+                        if track.kind != Kind::Bucket || !track.eligible(now, cfg) {
+                            return false;
+                        }
+                        let (distance, angle) = pose.relative(track.position);
+                        let camera = cfg.camera;
+                        let angle = wrap_angle(angle - camera.yaw_deg.to_radians());
+                        let x = (camera.cx - camera.fx * angle.tan()) * width as f32
+                            / camera.image_width;
+                        let pad = width as f32 * 0.05;
+                        distance <= 1200.
+                            && angle.abs() < std::f32::consts::FRAC_PI_2
+                            && x >= item.x as f32 - pad
+                            && x <= (item.x + item.w) as f32 + pad
+                    });
+                    let first = matches.next().map(|track| track.id);
+                    first.filter(|_| matches.next().is_none())
+                }
+                _ => None,
+            };
+            self.world.observe_motion(
+                Kind::Bucket,
+                &batch[..count],
+                pose,
+                Visibility {
+                    omega_rad_s,
+                    clipped_bearing,
+                    defer_miss: self.nav.field_turn_id(cfg)
+                        .filter(|id| self.world.get(*id).is_some_and(|track| track.kind == Kind::Bucket))
+                        .or(edge_bucket),
+                },
+                now,
+                cfg,
+            );
         }
         if let Some(items) = input.balls {
-            let outside_bucket = |bounds: Box2d| {
-                !input.buckets.unwrap_or_default().iter().any(|bucket| {
-                    bounds.w < bucket.w as f32 * 0.65
-                        && bounds.h < bucket.h as f32 * 0.65
-                        && (bounds.x - bucket.cx as f32).abs() < bucket.w as f32 * 0.42
-                        && bounds.y >= bucket.y as f32 - bounds.h * 0.25
-                        && bounds.y + 0.5 * bounds.h < (bucket.y + bucket.h) as f32
-                })
-            };
+            let outside_bucket =
+                |bounds| outside_buckets(bounds, input.buckets.unwrap_or_default());
             let visible = items.iter().enumerate().filter(|(_, item)| {
                 item.cls == 0
                     && !input.carrying
@@ -346,8 +493,18 @@ impl Spatial {
                     }
                 }
             }
-            self.world
-                .observe(Kind::Ball, &batch[..count], pose, now, cfg);
+            self.world.observe_motion(
+                Kind::Ball,
+                &batch[..count],
+                pose,
+                Visibility {
+                    omega_rad_s,
+                    clipped_bearing: None,
+                    defer_miss: self.nav.field_turn_id(cfg),
+                },
+                now,
+                cfg,
+            );
         }
         if (input.balls.is_some() && !input.carrying) || (input.buckets.is_some() && input.carrying)
         {
@@ -361,8 +518,34 @@ impl Spatial {
         }
     }
 
+    pub(crate) fn control(
+        &mut self,
+        kind: Kind,
+        freeze: bool,
+        now: Instant,
+        cfg: &Config,
+    ) -> Guidance {
+        let command = self.decide(kind, freeze, now, cfg);
+        let finished = Instant::now();
+        if cfg.map_control()
+            && self
+                .last_frame
+                .is_some_and(|stamp| Self::expired(stamp, finished))
+        {
+            self.reject_frame(Alignment::StaleImage, finished, cfg);
+            return Guidance::Hold;
+        }
+        command
+    }
+
     pub fn decide(&mut self, kind: Kind, freeze: bool, now: Instant, cfg: &Config) -> Guidance {
         let mut params = *cfg;
+        let field_search = cfg.navigation.scan_speed > 0 && cfg.assist();
+        let turning_to = self.nav.field_turn_id(cfg);
+        if self.visual_search == Some(kind) {
+            // Filter only invisible candidates. Still rank detections in the current view.
+            params.navigation.memory_guided_search = false;
+        }
         if self.local.resets != 0 {
             params.planner.arena_bounds_mm = [0.; 4];
         }
@@ -375,24 +558,24 @@ impl Spatial {
             let dx = bounds.x * scale_x - cfg.camera.cx;
             (-dx / cfg.camera.fx.max(1.)).atan() + cfg.camera.yaw_deg.to_radians()
         });
-        let nearby = fallback.source.filter(|source| {
-            !self.world.objects().any(|item| {
-                if item.kind != kind {
-                    return false;
-                }
-                if item.source == Some(*source) {
-                    return true;
-                }
-                if item.state != State::Cooldown {
-                    return false;
-                }
-                let (dist, bearing) = pose.relative(item.position);
-                dist < 750.
-                    && fallback_bearing
-                        .is_none_or(|vis| wrap_angle(bearing - vis).abs() < 0.42)
-            })
+        let cooldown_near = self.world.objects().any(|item| {
+            if item.kind != kind || item.state != State::Cooldown {
+                return false;
+            }
+            let (dist, bearing) = pose.relative(item.position);
+            dist < 750.
+                && fallback_bearing.is_some_and(|vis| wrap_angle(bearing - vis).abs() < 0.42)
         });
-        if cfg.smart() {
+        let assist = cfg.assist();
+        let nearby = fallback.source.filter(|source| {
+            !cooldown_near
+                && !self.world.objects().any(|item| {
+                    item.kind == kind
+                        && item.source == Some(*source)
+                        && (!assist || item.eligible(now, cfg) || item.state == State::Cooldown)
+                })
+        });
+        if cfg.map_control() {
             self.observed_pick = None;
         }
         let waiting = self
@@ -413,12 +596,45 @@ impl Spatial {
                 && pose.position.distance(item.position) < 400.
         });
         let mut command = Guidance::Legacy;
-        if self.quality == Quality::Lost {
+        if assist
+            && matches!(
+                self.alignment,
+                Alignment::StaleImage | Alignment::FutureImage
+            )
+        {
+            self.reject_frame(self.alignment, now, cfg);
+            return self.guidance;
+        }
+        let interrupted = turning_to.is_some_and(|id| {
+            self.quality != Quality::Good
+                || self
+                    .world
+                    .get(id)
+                    .is_none_or(|item| item.kind != kind || !item.eligible(now, cfg))
+        });
+        if interrupted && !freeze {
+            self.visual_search = Some(kind);
+            self.reason = "assist_interrupted";
+            self.target = None;
+            self.plan.clear();
+            self.nav.clear_search();
+            command = Guidance::Hold;
+        } else if self.quality == Quality::Lost {
             self.reason = "vision_only";
             self.target = None;
             self.plan.clear();
             self.nav.clear_search();
-        } else if recovering && !close_seen && nearby.is_none() {
+        } else if assist && freeze && previous.is_none() {
+            self.reason = "visual_final";
+            self.target = None;
+            self.nav.clear_search();
+        } else if let Some(source) = nearby.filter(|_| assist && !freeze && fallback.near) {
+            self.reason = "visual_close";
+            self.target = None;
+            self.plan.clear();
+            self.nav.clear_search();
+            command = Guidance::Visual(source);
+        } else if !assist && recovering && !close_seen && nearby.is_none() {
             self.reason = "drop_recovery";
             command = if now.saturating_duration_since(self.dropped_at.unwrap())
                 < Duration::from_millis(250)
@@ -427,7 +643,8 @@ impl Spatial {
             } else {
                 Guidance::Rotate(fine_turn_speed(cfg, Kind::Ball))
             };
-        } else if kind == Kind::Ball
+        } else if !assist
+            && kind == Kind::Ball
             && self.quality == Quality::Good
             && self.nav.start_full(now, cfg)
         {
@@ -436,9 +653,15 @@ impl Spatial {
             command = Guidance::Rotate(base_turn_speed(cfg, Kind::Ball).min(45));
         } else {
             self.dropped_at = None;
-            self.target = self
-                .plan
-                .choose(&self.world, kind, pose, self.quality, now, freeze, cfg);
+            self.target = self.plan.choose(
+                &self.world,
+                kind,
+                pose,
+                self.quality,
+                now,
+                freeze || turning_to.is_some(),
+                cfg,
+            );
             if let Some(target) = self.target {
                 self.reason = if freeze {
                     "final_lock"
@@ -455,6 +678,7 @@ impl Spatial {
                         crate::config::Strategy::Nearest => "nearest",
                         crate::config::Strategy::RoundTrip => "round_trip",
                         crate::config::Strategy::EstimatedTime => "estimated_time",
+                        crate::config::Strategy::Global => "global",
                     }
                 };
                 if let Some(entry) = self.world.change(target.id) {
@@ -464,24 +688,88 @@ impl Spatial {
                         State::Selected
                     };
                 }
-                command = self.nav.guide_with_world(
-                    target,
-                    pose,
-                    &self.world,
-                    self.local.odom.omega_rad_s,
-                    now,
-                    cfg,
-                );
-                if freeze && target.source.is_none() {
-                    command = Guidance::Hold;
+                if assist && freeze && target.source.is_none() {
+                    self.nav.clear_search();
+                    if let Some(source) = nearby.filter(|_| {
+                        fallback.near
+                            && fallback_bearing.is_some_and(|vis| {
+                                wrap_angle(target.bearing_rad - vis).abs() < 0.45
+                            })
+                    }) {
+                        self.reason = "visual_close";
+                        command = Guidance::Visual(source);
+                    } else {
+                        command = Guidance::Search;
+                    }
+                } else {
+                    let bypass = if !freeze
+                        && self.quality == Quality::Good
+                        && cfg.planner.tangent_avoidance
+                    {
+                        self.nav.bypass(target, pose, &self.world, now, cfg)
+                    } else {
+                        self.nav.waypoint = None;
+                        None
+                    };
+                    command = bypass.unwrap_or_else(|| {
+                        self.nav.guide_with_world(
+                            target,
+                            pose,
+                            &self.world,
+                            self.local.odom.omega_rad_s,
+                            now,
+                            cfg,
+                        )
+                    });
+                    if bypass.is_some() {
+                        self.reason = "bucket_detour";
+                        if field_search && turning_to.is_some() {
+                            self.visual_search = Some(kind);
+                            self.nav.clear_search();
+                            self.plan.clear();
+                            self.target = None;
+                            command = Guidance::Hold;
+                        }
+                    } else if freeze && target.source.is_none() {
+                        command = Guidance::Hold;
+                    } else if assist && target.source.is_none() {
+                        self.reason = if command == Guidance::Hold {
+                            "assist_brake"
+                        } else {
+                            "assist_turn"
+                        };
+                    }
                 }
                 if let Some(id) = self.nav.lost.take() {
-                    if let Some(item) = self.world.change(id) {
-                        item.state = State::Lost;
-                    }
+                    self.world.lose_target(id);
                     self.plan.clear();
-                    self.reason = "search_timeout";
+                    if field_search {
+                        self.visual_search = Some(kind);
+                    }
+                    self.reason = if assist && self.nav.reached_view {
+                        "assist_unseen"
+                    } else {
+                        "search_timeout"
+                    };
                     self.target = None;
+                }
+            } else if assist {
+                self.nav.clear_search();
+                self.plan.clear();
+                let blocked = self.world.objects().any(|item| {
+                    item.kind == kind && item.state == State::Cooldown && item.visible()
+                });
+                if blocked || cooldown_near {
+                    self.reason = "cooldown";
+                    command = Guidance::Search;
+                } else {
+                    self.reason = if freeze {
+                        "visual_final"
+                    } else if self.visual_search == Some(kind) {
+                        "visual_search"
+                    } else {
+                        "vision_only"
+                    };
                 }
             } else if freeze && previous.is_some() {
                 command = Guidance::Hold;
@@ -508,6 +796,9 @@ impl Spatial {
                 command = self.nav.explore(pose, &self.world, now, cfg, kind);
             }
         }
+        if let (Some(id), Guidance::Visual(_)) = (turning_to, command) {
+            eprintln!("[map-turn] visual kind={kind:?} id={id}");
+        }
         if previous != self.plan.locked {
             if let Some(item) = previous.and_then(|id| self.world.change(id)) {
                 if matches!(item.state, State::Approaching | State::Selected) {
@@ -519,12 +810,40 @@ impl Spatial {
                 self.plan.locked, self.reason, self.quality
             );
         }
-        self.guidance = if cfg.smart() {
+        self.guidance = if cfg.map_control() {
             command
         } else {
             Guidance::Legacy
         };
         self.guidance
+    }
+
+    pub fn continue_bucket(
+        &mut self,
+        previous: Option<BucketResult>,
+        buckets: &[BucketResult],
+        frame: FrameView<'_>,
+        braking: bool,
+        now: Instant,
+        cfg: &Config,
+    ) -> bool {
+        let Some(last) = previous else {
+            return braking;
+        };
+        let near = braking || last.area_ratio >= cfg.bucket.area_brake * 0.55;
+        if (near || last.area_ratio > 0.04) && self.plan.locked.is_some() && cfg.map_control() {
+            let mut consistent = buckets.iter().enumerate().filter(|(_, item)| {
+                (item.cx - last.cx).abs() <= frame.width / 5
+                    && (item.cy - last.cy).abs() <= frame.height / 3
+                    && item.w * 2 >= last.w
+                    && item.w <= last.w * 2
+            });
+            let source = consistent.next().map(|(index, _)| index);
+            if consistent.next().is_none() {
+                self.near_match(Kind::Bucket, source, now);
+            }
+        }
+        near
     }
 
     pub fn near_match(&mut self, kind: Kind, index: Option<usize>, now: Instant) {
@@ -557,12 +876,72 @@ impl Spatial {
         changed
     }
 
+    pub(crate) fn reset_visual_track(
+        &mut self,
+        previous: Option<Box2d>,
+        current: Option<Box2d>,
+        cfg: &Config,
+    ) -> bool {
+        let old_id = self.last_control;
+        let changed = self.changed();
+        if !cfg.assist() || !changed {
+            return changed;
+        }
+        if self.last_control.is_none() {
+            return false;
+        }
+        old_id.is_some()
+            || !previous
+                .zip(current)
+                .is_some_and(|(old, new)| crate::detector::cal_iou(old, new) > 0.28)
+    }
+
     pub fn start_grab(&mut self) {
-        let actual = self.observed_pick.take().unwrap_or(self.plan.locked);
-        if let Some(item) = actual
-            .and_then(|id| self.world.change(id))
-            .filter(|entry| entry.kind == Kind::Ball && entry.visible())
-        {
+        let pose = self.local.odom.pose();
+        let claw = pose.project(crate::geometry::Point {
+            forward: 145.,
+            left: 0.,
+        });
+        let near_claw = |entry: &crate::world_map::Object| {
+            let (dist, bearing) = pose.relative(entry.position);
+            dist <= 420. && bearing.abs() < 0.55 && claw.distance(entry.position) <= 280.
+        };
+        let mut candidate = match self.observed_pick.take() {
+            Some(Some(id)) => Some(id),
+            Some(None) => None,
+            None => self.plan.locked,
+        };
+        if candidate.is_some_and(|id| {
+            !self.world.get(id).is_some_and(|entry| {
+                entry.kind == Kind::Ball
+                    && !matches!(
+                        entry.state,
+                        State::Carried | State::Deposited | State::PendingGrab
+                    )
+                    && (entry.visible() || (self.quality != Quality::Lost && near_claw(entry)))
+            })
+        }) {
+            candidate = None;
+        }
+        if candidate.is_none() && self.quality != Quality::Lost {
+            candidate = self
+                .world
+                .objects()
+                .filter(|entry| {
+                    entry.kind == Kind::Ball
+                        && !matches!(
+                            entry.state,
+                            State::Carried | State::Deposited | State::PendingGrab
+                        )
+                        && near_claw(entry)
+                })
+                .min_by(|a, b| {
+                    claw.distance(a.position)
+                        .total_cmp(&claw.distance(b.position))
+                })
+                .map(|entry| entry.id);
+        }
+        if let Some(item) = candidate.and_then(|id| self.world.change(id)) {
             self.pending = Some(item.id);
             item.state = State::PendingGrab;
         }
@@ -570,6 +949,7 @@ impl Spatial {
     }
 
     pub fn end_selection(&mut self) {
+        self.visual_search = None;
         if let Some(entry) = self.plan.locked.and_then(|id| self.world.change(id)) {
             if matches!(entry.state, State::Selected | State::Approaching) {
                 entry.state = State::Confirmed;
@@ -638,14 +1018,70 @@ impl Spatial {
     }
 
     pub fn delivered(&mut self, cfg: &Config) {
-        let bucket = if cfg.smart() { self.plan.locked } else { None };
+        self.release_at(Instant::now(), false, cfg);
+    }
+
+    pub fn release_at(&mut self, now: Instant, stopped: bool, cfg: &Config) {
+        let pose = self.local.odom.pose();
+        let bucket = if cfg.assist() && cfg.planner.contact_loop && stopped {
+            let mut candidates = self.world.objects().filter(|item| {
+                let (range, angle) = pose.relative(item.position);
+                item.kind == Kind::Bucket
+                    && item.visible()
+                    && item.eligible(now, cfg)
+                    && (170.0..=550.).contains(&range)
+                    && angle.abs() <= 0.3
+            });
+            let candidate = candidates.next().map(|item| item.id);
+            candidate.filter(|id| {
+                candidates.next().is_none() && self.plan.locked.is_none_or(|locked| locked == *id)
+            })
+        } else if cfg.map_control() {
+            self.plan.locked.filter(|id| {
+                self.world
+                    .get(*id)
+                    .is_some_and(|item| item.kind == Kind::Bucket)
+            })
+        } else {
+            None
+        };
         eprintln!(
             "[map] release_command ball={:?} bucket={:?}",
             self.world.carried, bucket
         );
+        if cfg.assist()
+            && cfg.planner.contact_loop
+            && stopped
+            && self.world.carried.is_some()
+            && self.quality != Quality::Lost
+            && self.alignment == Alignment::Ok
+        {
+            if let Some(shift) = bucket.and_then(|id| self.world.contact_update(id, pose, now, cfg))
+            {
+                self.local.correct(pose, shift, 0., true);
+                self.local.anchor_at_deposit(cfg);
+                self.contact_loops = self.contact_loops.saturating_add(1);
+                self.corrections = self.corrections.saturating_add(1);
+                eprintln!("[map] contact bucket={bucket:?} shift={shift:?}");
+            }
+        }
         self.world.release(bucket, self.local.odom.pose(), cfg);
-        self.local.anchor_at_deposit(cfg);
+        if cfg.smart() {
+            self.local.anchor_at_deposit(cfg);
+        }
         self.end_selection();
+        self.exit_target =
+            if cfg.map_control() && cfg.planner.smart_exit && self.quality == Quality::Good {
+                let pose = self.local.odom.pose();
+                let after_exit = Pose {
+                    position: pose.project(Point::polar(-cfg.bucket.deposit_backoff_dist_mm, 0.)),
+                    ..pose
+                };
+                crate::route::solve(&self.world, after_exit, Kind::Ball, now, cfg)
+                    .and_then(|choice| choice.ball)
+            } else {
+                None
+            };
     }
 
     pub fn allow_extra_inference(&self, sequence: u64, cfg: &Config) -> bool {
@@ -655,15 +1091,116 @@ impl Spatial {
             && cfg.world_map.inference_budget_ms > 0
             && self.inference_ms <= cfg.world_map.inference_budget_ms
     }
+
+    pub fn exit_command(
+        &self,
+        backed_mm: f32,
+        elapsed: Duration,
+        now: Instant,
+        cfg: &Config,
+    ) -> ExitCommand {
+        if !cfg.map_control() || !cfg.planner.smart_exit {
+            return ExitCommand::Straight;
+        }
+        if !backed_mm.is_finite()
+            || !self
+                .local
+                .odom
+                .has_fresh_velocity(now, Duration::from_millis(160))
+        {
+            return ExitCommand::FeedbackLost;
+        }
+        if elapsed >= Duration::from_millis(cfg.bucket.deposit_backoff_ms) {
+            return if backed_mm < cfg.planner.exit_straight_mm {
+                ExitCommand::InsufficientDistance
+            } else {
+                ExitCommand::Straight
+            };
+        }
+        if backed_mm >= cfg.bucket.deposit_backoff_dist_mm
+            || self.quality == Quality::Lost
+            || self.local.quality(now, cfg) == Quality::Lost
+        {
+            return ExitCommand::Straight;
+        }
+        let pose = self.local.odom.pose();
+        let horizon = (cfg.bucket.deposit_backoff_dist_mm - backed_mm).min(160.)
+            + self.local.odom.reverse_braking_mm(
+                cfg.chassis.brake_decel_mm_s2,
+                cfg.chassis.brake_lookahead_ms,
+            );
+        let clear = |heading| {
+            let end = pose.project(Point::polar(-horizon, heading));
+            let edge = self.local.resets == 0
+                && crate::planner::clearance(end, cfg.planner.arena_bounds_mm)
+                    .is_some_and(|distance| distance < cfg.planner.clearance_mm.max(150.));
+            !edge
+                && !self.world.objects().any(|item| {
+                    if !item.eligible(now, cfg) {
+                        return false;
+                    }
+                    let (along, gap) =
+                        crate::route::segment_distance(pose.position, end, item.position);
+                    let safe = if item.kind == Kind::Bucket {
+                        crate::route::radius(item, cfg)
+                    } else {
+                        180.
+                    };
+                    along > 0. && gap < safe
+                })
+        };
+        if !clear(0.) {
+            return ExitCommand::Blocked;
+        }
+        if self.quality != Quality::Good
+            || self.local.quality(now, cfg) != Quality::Good
+            || backed_mm < cfg.planner.exit_straight_mm
+            || elapsed < Duration::from_millis(400)
+            || self.local.odom.v_mm_s >= -5.
+        {
+            return ExitCommand::Straight;
+        }
+        let Some(target) = self
+            .exit_target
+            .and_then(|id| self.world.get(id))
+            .filter(|item| item.kind == Kind::Ball && item.eligible(now, cfg))
+        else {
+            return ExitCommand::Straight;
+        };
+        let (_, angle) = pose.relative(target.position);
+        if angle.abs() < 0.45 || !clear(angle.signum() * 0.3) {
+            return ExitCommand::Straight;
+        }
+        let fast = -cfg.chassis.backward_speed.clamp(24, 42);
+        let slow = if angle.abs() >= 1.1 { 0 } else { fast / 2 };
+        if (angle > 0.) != cfg.chassis.turn_reverse {
+            ExitCommand::Arc(fast, slow)
+        } else {
+            ExitCommand::Arc(slow, fast)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Detour {
+    target: Id,
+    obstacle: Id,
+    point: Point,
+    started: Instant,
+    last_progress: Instant,
+    remaining_mm: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Navigation {
+    waypoint: Option<Detour>,
     pub sectors: [Sector; 24],
     pub covered: u32,
     pub initial_complete: bool,
     scan_since: Option<Instant>,
     searching: Option<(Id, Instant)>,
+    assist_turn: Option<AssistTurn>,
+    reached_view: bool,
     pub lost: Option<Id>,
     shift_until: Option<Instant>,
     shifts: u8,
@@ -671,7 +1208,23 @@ pub struct Navigation {
     pub last_seen: Option<(Instant, i32)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AssistTurn {
+    id: Id,
+    since: Instant,
+    direction: i32,
+    brake_since: Option<Instant>,
+    resumes: u8,
+    slow: bool,
+}
+
 impl Navigation {
+    fn field_turn_id(&self, cfg: &Config) -> Option<Id> {
+        self.assist_turn
+            .filter(|_| cfg.navigation.scan_speed > 0 && cfg.assist())
+            .map(|turn| turn.id)
+    }
+
     pub fn observe(&mut self, pose: Pose, now: Instant, ball: bool, bucket: bool, cfg: &Config) {
         let count = cfg.navigation.sector_count.clamp(4, 24);
         let field = (cfg.camera.image_width * 0.43 / cfg.camera.fx).atan();
@@ -709,7 +1262,10 @@ impl Navigation {
     }
 
     pub fn clear_search(&mut self) {
+        self.waypoint = None;
         self.searching = None;
+        self.assist_turn = None;
+        self.reached_view = false;
         self.lost = None;
         self.shift_until = None;
         self.paused_until = None;
@@ -731,6 +1287,116 @@ impl Navigation {
         self.guide_inner(target, None, omega, now, cfg)
     }
 
+    pub fn bypass(
+        &mut self,
+        target: NavigationTarget,
+        pose: Pose,
+        world: &WorldMap,
+        now: Instant,
+        cfg: &Config,
+    ) -> Option<Guidance> {
+        use crate::route::{radius, segment_distance, tangent_waypoint};
+        if !cfg.map_control() || !cfg.planner.tangent_avoidance || target.distance_mm < 450. {
+            self.waypoint = None;
+            return None;
+        }
+        let buckets = world.objects().filter(|item| {
+            item.kind == Kind::Bucket && item.id != target.id && item.eligible(now, cfg)
+        });
+        let Some(obstacle) =
+            crate::planner::first_obstruction(pose, target.position, target.id, world, now, cfg)
+        else {
+            self.waypoint = None;
+            return None;
+        };
+        if !cfg.smart() || cfg.planner.arena_bounds_mm == [0.; 4] {
+            self.waypoint = None;
+            return Some(Guidance::Search);
+        }
+        let safe = radius(obstacle, cfg);
+        let previous = self
+            .waypoint
+            .filter(|entry| entry.target == target.id && entry.obstacle == obstacle.id);
+        let cleared = |waypoint: Point| {
+            !crate::planner::clearance(waypoint, cfg.planner.arena_bounds_mm)
+                .is_some_and(|margin| margin < cfg.planner.clearance_mm.max(150.))
+                && buckets.clone().all(|other| {
+                    let required = radius(other, cfg);
+                    segment_distance(pose.position, waypoint, other.position).1 >= required
+                        && segment_distance(waypoint, target.position, other.position).1 >= required
+                })
+        };
+        let point = previous
+            .map(|entry| entry.point)
+            .filter(|point| cleared(*point))
+            .or_else(|| {
+                [-1., 1.]
+                    .into_iter()
+                    .filter_map(|side| {
+                        tangent_waypoint(
+                            pose.position,
+                            target.position,
+                            obstacle.position,
+                            safe + 30.,
+                            side,
+                        )
+                    })
+                    .filter(|point| cleared(*point))
+                    .min_by(|first, second| {
+                        let length = |point: Point| {
+                            pose.position.distance(point) + target.position.distance(point)
+                        };
+                        length(*first).total_cmp(&length(*second))
+                    })
+            });
+        let timeout = Duration::from_millis(cfg.navigation.search_timeout_ms);
+        if point.is_none()
+            || previous.is_some_and(|entry| {
+                now.saturating_duration_since(entry.last_progress) >= timeout
+                    || now.saturating_duration_since(entry.started) >= timeout * 3
+            })
+        {
+            self.waypoint = None;
+            self.lost = Some(target.id);
+            return Some(Guidance::Hold);
+        }
+        let waypoint = point?;
+        let (distance, angle) = pose.relative(waypoint);
+        let mut detour = previous.unwrap_or(Detour {
+            target: target.id,
+            obstacle: obstacle.id,
+            point: waypoint,
+            started: now,
+            last_progress: now,
+            remaining_mm: distance,
+        });
+        if detour.point != waypoint {
+            detour.point = waypoint;
+            detour.remaining_mm = distance;
+        } else if distance <= detour.remaining_mm - 40. {
+            detour.remaining_mm = distance;
+            detour.last_progress = now;
+        }
+        self.waypoint = Some(detour);
+        if distance < 55. {
+            return Some(Guidance::Hold);
+        }
+        if angle.abs() > 0.10 {
+            let speed = fine_turn_speed(cfg, target.kind);
+            return Some(Guidance::Rotate(if angle > 0. { -speed } else { speed }));
+        }
+        let step = pose.project(Point::polar(distance.min(180.), 0.));
+        if !crate::planner::clearance(step, cfg.planner.arena_bounds_mm)
+            .is_some_and(|margin| margin >= cfg.planner.clearance_mm.max(150.))
+            || buckets.clone().any(|other| {
+                segment_distance(pose.position, step, other.position).1 < radius(other, cfg)
+            })
+        {
+            return Some(Guidance::Hold);
+        }
+        Some(Guidance::Shift(shift_drive_speed(cfg)))
+    }
+
     pub fn guide_with_world(
         &mut self,
         target: NavigationTarget,
@@ -740,7 +1406,8 @@ impl Navigation {
         now: Instant,
         cfg: &Config,
     ) -> Guidance {
-        let clear = path_clear_to(pose, target.position, target.id, world, now, cfg);
+        let clear = !cfg.world_map.assist_only
+            && path_clear_to(pose, target.position, target.id, world, now, cfg);
         self.guide_inner(target, Some(clear), omega, now, cfg)
     }
 
@@ -760,6 +1427,9 @@ impl Navigation {
             self.shifts = 0;
             self.last_seen = Some((now, direction));
             return Guidance::Visual(index);
+        }
+        if cfg.world_map.assist_only {
+            return self.turn_to_view(target, omega, now, cfg);
         }
         if self.searching.is_none_or(|(id, _)| id != target.id) {
             self.searching = Some((target.id, now));
@@ -815,6 +1485,108 @@ impl Navigation {
         Guidance::Rotate(direction * speed)
     }
 
+    fn turn_to_view(
+        &mut self,
+        target: NavigationTarget,
+        omega: f32,
+        now: Instant,
+        cfg: &Config,
+    ) -> Guidance {
+        let angle = wrap_angle(target.bearing_rad - cfg.camera.yaw_deg.to_radians()).to_degrees();
+        if !angle.is_finite() || !omega.is_finite() {
+            self.clear_search();
+            return Guidance::Hold;
+        }
+        if self.assist_turn.is_none_or(|turn| turn.id != target.id) {
+            self.assist_turn = Some(AssistTurn {
+                id: target.id,
+                since: now,
+                direction: if angle > 0. { -1 } else { 1 },
+                brake_since: None,
+                resumes: 0,
+                slow: false,
+            });
+            if cfg.navigation.scan_speed > 0 {
+                eprintln!("[map-turn] start kind={:?} id={} angle_deg={angle:.1} distance_mm={:.0}", target.kind, target.id, target.distance_mm);
+            }
+        }
+        let turn = self.assist_turn.as_mut().unwrap();
+        let elapsed = now.saturating_duration_since(turn.since);
+        let nav = cfg.navigation;
+        let toward = -turn.direction as f32;
+        let overshot = angle * toward < 0. && angle.abs() < 90.;
+        let forward_angle = if overshot {
+            0.
+        } else if angle * toward >= 0. {
+            angle.abs()
+        } else {
+            360. - angle.abs()
+        };
+        let closing = (omega.to_degrees() * toward).max(0.);
+        let remaining = forward_angle - closing * nav.turn_brake_ms as f32 * 0.001;
+        if turn.brake_since.is_some()
+            && !overshot
+            && closing < 10.
+            && forward_angle > nav.visual_align_angle_deg + 10.
+            && turn.resumes < 2
+        {
+            // Premature brake (e.g. noisy omega spike or high-friction under-coast) stopped
+            // well short of camera view: resume in the same direction without reversing.
+            turn.brake_since = None;
+            turn.resumes = turn.resumes.saturating_add(1);
+        }
+        if overshot || remaining <= nav.visual_align_angle_deg {
+            turn.brake_since.get_or_insert(now);
+        }
+        let reached = turn.brake_since.is_some_and(|start| {
+            let settle = nav.turn_brake_ms.max(180);
+            let wait = now.saturating_duration_since(start);
+            if nav.scan_speed > 0 {
+                omega.abs() <= 0.25
+                    && wait >= Duration::from_millis(settle + cfg.localization.frame_delay_ms)
+            } else {
+                wait >= Duration::from_millis(settle)
+            }
+        });
+        if elapsed >= Duration::from_millis(nav.search_timeout_ms) || reached {
+            if nav.scan_speed > 0 {
+                eprintln!("[map-turn] fallback kind={:?} id={} reached={reached} angle_deg={angle:.1} elapsed_ms={}", target.kind, target.id, elapsed.as_millis());
+            }
+            self.clear_target();
+            self.reached_view = reached;
+            self.lost = Some(target.id);
+            return Guidance::Hold;
+        }
+        if turn.brake_since.is_some() {
+            return Guidance::Hold;
+        }
+        let cruise = match target.kind {
+            Kind::Ball => cfg.chassis.idle_speed,
+            Kind::Bucket => cfg.bucket.search_speed,
+        };
+        let speed = if nav.scan_speed > 0 {
+            // Account for both coast and map error. Latch the reduction so a slower
+            // angular velocity cannot accelerate the robot at the edge of the image.
+            let half_view = (cfg.camera.image_width * 0.5 / cfg.camera.fx).atan().to_degrees();
+            let error = target.uncertainty.atan2(target.distance_mm.max(1.)).to_degrees();
+            turn.slow |= remaining <= (half_view + error).max(nav.slow_turn_angle_deg);
+            if !turn.slow {
+                cruise
+            } else if target.kind == Kind::Ball {
+                nav.scan_speed.min(cruise)
+            } else {
+                (cruise * 3 / 4).max(1)
+            }
+        } else if elapsed < Duration::from_millis(150) && omega.abs() < 0.4 {
+            (cruise + 22).min(85.max(cruise)).min(100)
+        } else if remaining <= nav.slow_turn_angle_deg {
+            (cruise * 3 / 4).max(1)
+        } else {
+            cruise
+        };
+        Guidance::Rotate(turn.direction * speed)
+    }
+
     pub fn explore(
         &mut self,
         pose: Pose,
@@ -823,6 +1595,9 @@ impl Navigation {
         cfg: &Config,
         kind: Kind,
     ) -> Guidance {
+        if cfg.world_map.assist_only {
+            return Guidance::Legacy;
+        }
         if self.paused_until.is_some_and(|until| now < until) {
             return Guidance::Hold;
         }

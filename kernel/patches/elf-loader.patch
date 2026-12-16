@@ -1,0 +1,424 @@
+diff --git a/os/StarryOS/kernel/src/mm/loader.rs b/os/StarryOS/kernel/src/mm/loader.rs
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -1,4 +1,11 @@
+ //! User address space management.
++
++#[cfg(target_arch = "riscv64")]
++#[path = "records.rs"]
++mod records;
++#[path = "metrics.rs"]
++mod metrics;
++pub(crate) use metrics::{loader_metrics, record_model};
+ 
+ use alloc::{borrow::ToOwned, collections::VecDeque, string::String, vec, vec::Vec};
+ use core::{ffi::CStr, iter, mem::size_of};
+@@ -157,9 +164,38 @@
+     uspace: &mut AddrSpace,
+     base: usize,
+     entry: &'a ElfCacheEntry,
++    user_linked: bool,
+ ) -> AxResult<ELFParser<'a>> {
+     let elf_parser = ELFParser::new(entry.borrow_elf(), base).map_err(|_| AxError::InvalidData)?;
+     let cache = entry.borrow_cache();
++
++    let file_len = cache.len();
++    let header = &elf_parser.headers().header.pt2;
++    let entry_addr = header.entry_point();
++    let ph_start = header.ph_offset();
++    let ph_end = ph_start + u64::from(header.ph_count()) * u64::from(header.ph_entry_size());
++    let mut mapped_phdr = false;
++    let mut mapped_entry = false;
++    for segment in &elf_parser.headers().ph {
++        let kind = segment.get_type();
++        let load = kind == Ok(xmas_elf::program::Type::Load);
++        if segment.offset > file_len
++            || segment.file_size > file_len - segment.offset
++            || ((load || kind == Ok(xmas_elf::program::Type::Tls))
++                && segment.file_size > segment.mem_size)
++        {
++            return Err(AxError::InvalidData);
++        }
++        if load {
++            mapped_phdr |= segment.offset <= ph_start && ph_end <= segment.offset + segment.file_size;
++            mapped_entry |= segment.flags.is_execute()
++                && entry_addr >= segment.virtual_addr
++                && entry_addr - segment.virtual_addr < segment.file_size;
++        }
++    }
++    if !mapped_phdr || !mapped_entry {
++        return Err(AxError::InvalidData);
++    }
+ 
+     // PT_TLS init image may extend beyond the last PT_LOAD's file range.
+     // This assumes the PT_TLS file data is contiguous with and immediately
+@@ -188,10 +224,19 @@
+         .iter()
+         .filter(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Load))
+         .collect();
+-    let last_load_idx = load_segments.len().wrapping_sub(1);
++    let last_load_idx = load_segments.len().checked_sub(1).ok_or(AxError::InvalidData)?;
+ 
+     for (i, ph) in load_segments.iter().enumerate() {
+-        let vaddr = ph.virtual_addr as usize + elf_parser.base();
++        if ph.mem_size == 0 {
++            continue;
++        }
++        let vaddr = (ph.virtual_addr as usize)
++            .checked_add(elf_parser.base())
++            .ok_or(AxError::InvalidData)?;
++        let end = vaddr.checked_add(ph.mem_size as usize).ok_or(AxError::InvalidData)?;
++        if end > USER_SPACE_BASE + USER_SPACE_SIZE {
++            return Err(AxError::InvalidData);
++        }
+         debug!(
+             "Mapping ELF segment: [{:#x?}, {:#x?}) flags: {}",
+             vaddr,
+@@ -199,7 +244,9 @@
+             ph.flags
+         );
+         let seg_pad = vaddr.align_offset_4k();
+-        assert_eq!(seg_pad, ph.offset as usize % PAGE_SIZE_4K);
++        if seg_pad != ph.offset as usize % PAGE_SIZE_4K {
++            return Err(AxError::InvalidData);
++        }
+ 
+         let seg_align_size =
+             (ph.mem_size as usize + seg_pad + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+@@ -238,12 +285,7 @@
+             #[cfg(target_arch = "riscv64")]
+             {
+                 // Populate PT_LOAD segments so relocation writes can access pages
+-                for seg in elf_parser
+-                    .headers()
+-                    .ph
+-                    .iter()
+-                    .filter(|p| p.get_type() == Ok(xmas_elf::program::Type::Load))
+-                {
++                for seg in load_segments.iter().filter(|seg| seg.mem_size != 0) {
+                     let seg_start =
+                         VirtAddr::from_usize(base + seg.virtual_addr as usize).align_down_4k();
+                     let seg_pad = (base + seg.virtual_addr as usize).align_offset_4k();
+@@ -252,7 +294,9 @@
+                     uspace.populate_area(seg_start, seg_size, mapping_flags(seg.flags))?;
+                 }
+             }
+-            apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
++            if !user_linked {
++                apply_relocations(uspace, base, entry.borrow_cache(), &elf_parser.headers().ph)?;
++            }
+         }
+     }
+ 
+@@ -275,9 +319,8 @@
+         }
+         let seg_vaddr = seg.virtual_addr as usize;
+         let seg_filesz = seg.file_size as usize;
+-        if vaddr >= seg_vaddr && vaddr < seg_vaddr + seg_filesz {
+-            let offset_in_segment = vaddr - seg_vaddr;
+-            return Some(seg.offset as usize + offset_in_segment);
++        if let Some(delta) = vaddr.checked_sub(seg_vaddr).filter(|delta| *delta < seg_filesz) {
++            return (seg.offset as usize).checked_add(delta);
+         }
+     }
+     None
+@@ -308,15 +351,13 @@
+     let dyn_offset = dynamic_ph.offset as usize;
+     let dyn_size = dynamic_ph.file_size as usize;
+ 
+-    if dyn_offset + dyn_size > (cache.location().len().unwrap_or(0) as usize) {
+-        debug!("Dynamic section extends beyond file");
+-        return Err(AxError::InvalidData);
+-    }
+-
+-    let mut dyn_data = vec![0u8; dyn_size];
+-    cache.read_at(&mut dyn_data, dyn_offset as u64)?;
+-    let entry_size = 16; // sizeof(Dynamic<u64>) = 16 bytes
+-    let num_entries = dyn_size / entry_size;
++    let file_len = usize::try_from(cache.len()).map_err(|_| AxError::InvalidData)?;
++    let dyn_end = records::table_end(dyn_offset, dyn_size, 16, file_len)
++        .ok_or(AxError::InvalidData)?;
++    let mut dynamic = records::Records::<16>::default();
++    let mut relocations = records::Records::<24>::default();
++    let mut symbols = records::Records::<24>::default();
++    let read = |dst: &mut [u8], at: u64| cache.read_at(dst, at);
+ 
+     // Parse dynamic entries using byte-by-byte reading
+     let mut rela_addr: u64 = 0;
+@@ -326,9 +367,8 @@
+     let mut symtab_addr: u64 = 0;
+     let mut strtab_addr: u64 = 0;
+ 
+-    for i in 0..num_entries {
+-        let offset = i * entry_size;
+-        let entry_data = &dyn_data[offset..offset + entry_size];
++    for offset in (dyn_offset..dyn_end).step_by(16) {
++        let entry_data = dynamic.get(offset, dyn_end, read, AxError::InvalidData)?;
+ 
+         // Dynamic entry: tag (8 bytes) + value (8 bytes)
+         let tag = u64::from_le_bytes(entry_data[0..8].try_into().unwrap());
+@@ -341,7 +381,9 @@
+             2 => jmprel_size = value,  // DT_PLTRELSZ
+             6 => symtab_addr = value,  // DT_SYMTAB
+             5 => strtab_addr = value,  // DT_STRTAB
+-            0 => break,                // DT_NULL
++            9 | 11 if value != 24 => return Err(AxError::InvalidData),
++            20 if value != 7 => return Err(AxError::InvalidData),
++            0 => break,
+             _ => {}
+         }
+     }
+@@ -351,18 +393,16 @@
+         let rela_offset = vaddr_to_file_offset(rela_addr, ph).ok_or(AxError::InvalidData)?;
+         let rela_entry_size = 24; // sizeof(Rela<u64>) = 24 bytes
+         let rela_count = rela_size as usize / rela_entry_size;
++        let table_end = records::table_end(rela_offset, rela_size as usize, 24, file_len)
++            .ok_or(AxError::InvalidData)?;
+         let mut copy_count: usize = 0;
+ 
+         debug!("Processing {} RELATIVE relocations", rela_count);
+ 
+         for i in 0..rela_count {
+             let entry_offset = rela_offset + i * rela_entry_size;
+-            if entry_offset + rela_entry_size > (cache.location().len().unwrap_or(0) as usize) {
+-                break;
+-            }
+-
+-            let mut entry_data = vec![0u8; rela_entry_size];
+-            cache.read_at(&mut entry_data, entry_offset as u64)?;
++            let entry_data =
++                relocations.get(entry_offset, table_end, read, AxError::InvalidData)?;
+ 
+             // Rela entry: offset (8 bytes) + info (8 bytes) + addend (8 bytes)
+             let offset = u64::from_le_bytes(entry_data[0..8].try_into().unwrap()) as usize;
+@@ -374,8 +414,8 @@
+             match reloc_type {
+                 R_RISCV_RELATIVE => {
+                     // *(base + offset) = base + addend
+-                    let target = base + offset;
+-                    let value = (base as i64 + addend) as u64;
++                    let target = base.checked_add(offset).ok_or(AxError::InvalidData)?;
++                    let value = (base as u64).wrapping_add_signed(addend);
+                     uspace.write(VirtAddr::from_usize(target), &value.to_le_bytes())?;
+                     debug!("RELATIVE: [{:#x}] = {:#x}", target, value);
+                 }
+@@ -389,19 +429,17 @@
+ 
+                     let sym_file_offset =
+                         vaddr_to_file_offset(symtab_addr, ph).ok_or(AxError::InvalidData)?;
+-                    let sym_entry_offset = sym_file_offset + sym_idx * 24;
+-                    let file_len = cache.location().len().unwrap_or(0) as usize;
+-                    if sym_entry_offset + 24 > file_len {
+-                        continue;
+-                    }
+-                    let mut sym_data = vec![0u8; 24];
+-                    cache.read_at(&mut sym_data, sym_entry_offset as u64)?;
++                    let sym_entry_offset = sym_file_offset
++                        .checked_add(sym_idx * 24)
++                        .ok_or(AxError::InvalidData)?;
++                    let sym_data =
++                        symbols.get(sym_entry_offset, file_len, read, AxError::InvalidData)?;
+                     let st_value = u64::from_le_bytes(sym_data[8..16].try_into().unwrap());
+                     if st_value == 0 {
+                         continue;
+                     }
+-                    let target = base + offset;
+-                    let value = (base as i64 + st_value as i64 + addend) as u64;
++                    let target = base.checked_add(offset).ok_or(AxError::InvalidData)?;
++                    let value = (base as u64).wrapping_add(st_value).wrapping_add_signed(addend);
+                     uspace.write(VirtAddr::from_usize(target), &value.to_le_bytes())?;
+                 }
+                 R_RISCV_COPY => {
+@@ -425,17 +463,15 @@
+         let jmprel_offset = vaddr_to_file_offset(jmprel_addr, ph).ok_or(AxError::InvalidData)?;
+         let rela_entry_size = 24; // sizeof(Rela<u64>) = 24 bytes
+         let jmprel_count = jmprel_size as usize / rela_entry_size;
++        let table_end = records::table_end(jmprel_offset, jmprel_size as usize, 24, file_len)
++            .ok_or(AxError::InvalidData)?;
+ 
+         debug!("Processing {} JUMP_SLOT relocations", jmprel_count);
+ 
+         for i in 0..jmprel_count {
+             let entry_offset = jmprel_offset + i * rela_entry_size;
+-            if entry_offset + rela_entry_size > (cache.location().len().unwrap_or(0) as usize) {
+-                break;
+-            }
+-
+-            let mut entry_data = vec![0u8; rela_entry_size];
+-            cache.read_at(&mut entry_data, entry_offset as u64)?;
++            let entry_data =
++                relocations.get(entry_offset, table_end, read, AxError::InvalidData)?;
+ 
+             // Rela entry: offset (8 bytes) + info (8 bytes) + addend (8 bytes)
+             let offset = u64::from_le_bytes(entry_data[0..8].try_into().unwrap()) as usize;
+@@ -457,20 +493,18 @@
+                     // Read symbol from .dynsym
+                     let sym_file_offset =
+                         vaddr_to_file_offset(symtab_addr, ph).ok_or(AxError::InvalidData)?;
+-                    let sym_entry_offset = sym_file_offset + sym_idx * 24;
+-                    let file_len = cache.location().len().unwrap_or(0) as usize;
+-                    if sym_entry_offset + 24 > file_len {
+-                        continue;
+-                    }
+-                    let mut sym_data = vec![0u8; 24];
+-                    cache.read_at(&mut sym_data, sym_entry_offset as u64)?;
++                    let sym_entry_offset = sym_file_offset
++                        .checked_add(sym_idx * 24)
++                        .ok_or(AxError::InvalidData)?;
++                    let sym_data =
++                        symbols.get(sym_entry_offset, file_len, read, AxError::InvalidData)?;
+                     let st_value = u64::from_le_bytes(sym_data[8..16].try_into().unwrap());
+ 
+                     if st_value == 0 {
+                         continue;
+                     }
+-                    let target = base + offset;
+-                    let value = base as u64 + st_value;
++                    let target = base.checked_add(offset).ok_or(AxError::InvalidData)?;
++                    let value = (base as u64).wrapping_add(st_value);
+                     uspace.write(VirtAddr::from_usize(target), &value.to_le_bytes())?;
+                 }
+                 _ => {
+@@ -517,12 +551,37 @@
+         data.truncate(read);
+         match ElfCacheEntry::try_new_or_recover::<AxError>(cache.clone(), data, |data| {
++            if data.len() < 64
++                || (cfg!(target_arch = "riscv64")
++                    && (data[4] != 2 || data[5] != 1 || data[18..20] != 243u16.to_le_bytes()))
++            {
++                return Err(AxError::InvalidExecutable);
++            }
+             let builder = ELFHeadersBuilder::new(data).map_err(map_elf_error)?;
++            let header = xmas_elf::header::parse_header(data).map_err(map_elf_error)?;
++            let (stride, alignment) = match header.pt1.class() {
++                xmas_elf::header::Class::SixtyFour => (56, 8),
++                xmas_elf::header::Class::ThirtyTwo => (32, 4),
++                _ => return Err(AxError::InvalidExecutable),
++            };
++            let start = header.pt2.ph_offset();
++            let size = stride * u64::from(header.pt2.ph_count());
++            let length = cache.len();
++            if !(1..=65536).contains(&size)
++                || u64::from(header.pt2.ph_entry_size()) != stride
++                || !start.is_multiple_of(alignment)
++                || start > length
++                || size > length - start
++            {
++                return Err(AxError::InvalidExecutable);
++            }
+             let range = builder.ph_range();
+             if range.end as usize <= data.len() {
+                 builder.build(&data[range.start as usize..range.end as usize])
+             } else {
+                 let mut buf = vec![0; (range.end - range.start) as usize];
+-                cache.read_at(&mut buf[..], range.start)?;
++                if cache.read_at(&mut buf[..], range.start)? != buf.len() {
++                    return Err(AxError::InvalidData);
++                }
+                 builder.build(&buf)
+             }
+             .map_err(map_elf_error)
+@@ -529,6 +588,9 @@
+         }) {
+             Ok(e) => Ok(Ok(e)),
++            Err((_, heads)) if heads.data.starts_with(b"\x7fELF") => {
++                Err(AxError::InvalidData)
++            }
+             Err((_, heads)) => Ok(Err(heads.data)),
+         }
+     }
+ }
+@@ -545,8 +607,12 @@
+     fn load(&mut self, uspace: &mut AddrSpace, loc: Location) -> AxResult<LoadResult> {
+-        if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
++        let cached = self.0.touch(|entry| entry.borrow_cache().location().ptr_eq(&loc));
++        if !cached || loc.name() == "akars" {
+             match ElfCacheEntry::load(loc)? {
+-                Ok(e) => {
+-                    self.0.insert(e);
++                Ok(entry) if cached => {
++                    *self.0.front_mut().ok_or(AxError::InvalidData)? = entry;
++                }
++                Ok(entry) => {
++                    self.0.insert(entry);
+                 }
+                 Err(data) => {
+                     return Ok(Err(data));
+@@ -565,11 +631,23 @@
+             .find(|ph| ph.get_type() == Ok(xmas_elf::program::Type::Interp))
+         {
+             let cache = entry.borrow_cache();
+-            let mut data = vec![0; header.file_size as usize];
+-            let read = cache.read_at(&mut data[..], header.offset)?;
+-            assert_eq!(data.len(), read);
+-
+-            let ldso = CStr::from_bytes_with_nul(&data)
++            let end = header.offset.checked_add(header.file_size).ok_or(AxError::InvalidData)?;
++            if !(2..=4096).contains(&header.file_size) || end > cache.len() {
++                return Err(AxError::InvalidData);
++            }
++            let buffer;
++            let range = header.offset as usize..end as usize;
++            let data = if let Some(bytes) = entry.borrow_data().get(range) {
++                bytes
++            } else {
++                let mut bytes = vec![0; header.file_size as usize];
++                if cache.read_at(&mut bytes[..], header.offset)? != bytes.len() {
++                    return Err(AxError::InvalidData);
++                }
++                buffer = bytes;
++                &buffer[..]
++            };
++            let ldso = CStr::from_bytes_with_nul(data)
+                 .ok()
+                 .and_then(|cstr| cstr.to_str().ok())
+                 .ok_or(AxError::InvalidInput)?;
+@@ -581,6 +659,9 @@
+ 
+         let (elf, ldso) = if let Some(ldso) = ldso {
+             let loc = FS_CONTEXT.lock().resolve(ldso)?;
++            if entry.borrow_cache().location().ptr_eq(&loc) {
++                return Err(AxError::InvalidData);
++            }
+             if !self.0.touch(|e| e.borrow_cache().location().ptr_eq(&loc)) {
+                 let e = ElfCacheEntry::load(loc)?.map_err(|_| AxError::InvalidInput)?;
+                 self.0.insert(e);
+@@ -594,7 +675,7 @@
+             (entry, None)
+         };
+ 
+-        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf)?;
++        let elf = map_elf(uspace, crate::config::USER_SPACE_BASE, elf, ldso.is_some())?;
+         let ldso = if ldso.is_some() {
+             let max_end = uspace
+                 .areas()
+@@ -602,7 +683,7 @@
+                 .max()
+                 .unwrap_or(crate::config::USER_SPACE_BASE);
+             let interp_base = (max_end + 0x100000 - 1) & !(0x100000 - 1);
+-            ldso.map(|elf| map_elf(uspace, interp_base, elf))
++            ldso.map(|elf| map_elf(uspace, interp_base, elf, true))
+                 .transpose()?
+         } else {
+             None
+@@ -688,7 +769,19 @@
+         return load_user_app(uspace, sh, "/bin/sh", &new_args, envs);
+     }
+ 
+-    let (entry, auxv) = match { ELF_LOADER.lock().load(uspace, loc)? } {
++    let trace = (loc.name() == "akars" || path == "akars" || path.ends_with("/akars"))
++        .then(ax_runtime::hal::time::monotonic_time);
++    let loaded = ELF_LOADER.lock().load(uspace, loc)?;
++    if let Some(begin) = trace.filter(|_| loaded.is_ok()) {
++        let now = ax_runtime::hal::time::monotonic_time();
++        metrics::record_load(begin, now);
++        ax_println!(
++            "[aka00-elf] akars load_us={} ready_us={}",
++            now.saturating_sub(begin).as_micros(),
++            now.as_micros(),
++        );
++    }
++    let (entry, auxv) = match loaded {
+         Ok((entry, auxv)) => (entry, auxv),
+         Err(data) => {
+             if data.starts_with(b"#!") {

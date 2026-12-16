@@ -1,0 +1,149 @@
+from pathlib import Path
+import argparse
+import os
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from card import clean_copy, prepare, readback, restore
+from package import BUILD, HERE, RELEASE, ROOT, digest, require, stage, tools, validate
+
+sys.path.insert(0, str(ROOT / "workstream-c/verify"))
+from hybrid_qemu import put
+from storage_qemu import debugfs
+
+
+def boot(image, label, expected):
+    kernel = BUILD / "race-qemu/starryos.bin"
+    log = BUILD / f"qemu-{label}.log"
+    args = ["qemu-system-riscv64", "-machine", "virt", "-cpu", "thead-c906", "-m", "512M",
+            "-nographic", "-monitor", "none", "-no-reboot", "-net", "none", "-kernel", kernel,
+            "-device", "virtio-blk-pci,drive=disk0", "-drive", f"id=disk0,if=none,format=raw,file={image}"]
+    output = bytearray()
+    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+        try:
+            deadline = time.monotonic() + 100
+            with selectors.DefaultSelector() as events:
+                events.register(vm.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    if not events.select(1):
+                        continue
+                    data = os.read(vm.stdout.fileno(), 16384)
+                    if not data:
+                        break
+                    output.extend(data)
+                    if expected in output or b"panicked" in output or (
+                            b"[race] finished exit=" in output and output.endswith(b"\n")):
+                        break
+        finally:
+            vm.terminate()
+            vm.wait(timeout=10)
+            log.write_bytes(output)
+    require(expected in output and not any(bad in output for bad in
+            (b"panicked", b"wired12", b"dropbear", b"wlan0", b"eth0", b"DHCP")), f"启动失败，查看 {log}")
+    if label != "idle":
+        require(output.count(b"[race] saved") == 1, f"保存失败，查看 {log}")
+    clean_copy(image)
+    print("QEMU", label, "OK")
+
+
+def test_boot(work):
+    kernel = BUILD / "race-qemu/starryos.bin"
+    require((kernel.parent / "SHA256SUMS").read_text().strip() == digest(kernel) + "  starryos.bin"
+            and (HERE / "init.sh").read_bytes() in kernel.read_bytes(), "模拟内核启动脚本不一致")
+    toolchain = Path(os.environ.get("AKARS_TOOLCHAIN_DIR", Path.home() / ".cache" /
+                     "Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.4.0"))
+    image = work / "test.img"
+    shutil.copyfile(RELEASE / "rootfs.img", image)
+    put(image, work, "/lib/libc.so", (toolchain / "sysroot/usr/lib64/lp64d/libc.so").read_bytes())
+    print("仅在 QEMU 临时副本使用工具链 libc，保留发布包原车 libc。")
+    boot(image, "akars", b"[race] finished exit=1\r")
+    first = debugfs(image, "cat /root/race.log")
+    (BUILD / "qemu-hunt.log").write_bytes(first)
+    for token in (b"[run] mode=hunt", b"model=/tmp/aka00-384-20411c19.cvimodel",
+                  b"config=/root/akars.toml", b"frame_delay_ms=59", b"[motor] failed to open /dev/ttyS1",
+                  b"[race] exit=1 ", b"model_ok=true", b"akars_loads=1 "):
+        require(token in first, f"模拟执行缺少 {token!r}")
+    require(first.count(b"[run] mode=hunt") == 1, "控制器启动次数异常")
+    put(image, work, "/root/akars", b"""#!/bin/sh
+set -eu
+test "$*" = 'hunt /tmp/aka00-384-20411c19.cvimodel --config /root/akars.toml --motor /dev/ttyS1 --arm /dev/ttyS2 --stop-after-deposits 1'
+test -s /root/tennis384-raw.cvimodel
+echo test-control > "$AKARS_TRACE"
+echo test-map > "$AKARS_MAP_TRACE"
+echo RACE_ARGS_OK
+""")
+    boot(image, "success", b"[race] finished exit=0\r")
+    second = debugfs(image, "cat /root/race.log")
+    require(second.count(b"RACE_ARGS_OK") == 1 and b"[race] exit=0 " in second, "启动参数或退出码不匹配")
+    require(debugfs(image, "cat /root/race.log.prev") == first, "上一轮日志未保留")
+    for name in ("control", "map"):
+        require(debugfs(image, f"cat /root/{name}.csv") == f"test-{name}\n".encode(), f"缺少 {name} 记录")
+    debugfs(image, "rm /root/aka00-race-p0", True)
+    boot(image, "idle", b"[race] missing race files, idle")
+    require(debugfs(image, "cat /root/race.log") == second, "无标记时不应运行")
+
+
+def test_card(work, source):
+    require(source.is_file() and source.stat().st_size == 161 * stage.MIB, "需要一份 161 MiB 卡备份文件")
+    job, revert = work / "job", work / "restore"
+    job.mkdir()
+    revert.mkdir()
+    initial = digest(source)
+    shutil.copyfile(source, job / "before.img")
+    (job / "Backup.log").write_text(f"TEST SHA-256: {initial.upper()}\nTEST VERIFIED\n")
+    prepare(job)
+    ready = job / "ready.img"
+    readback(ready, work / "read")
+    require(digest(work / "read/akars.toml") == digest(RELEASE / "akars.toml"), "读卡配置不一致")
+    fat, root = stage.split_card(ready, work)
+    require(digest(root) == digest(RELEASE / "rootfs.img"), "根分区不一致")
+    for name in ("race.log", "race.log.prev", "control.csv", "map.csv"):
+        put(root, work, "/root/" + name, (name + "\n").encode())
+    stage.assemble(ready, revert / "before.img", fat, root)
+    readback(revert / "before.img", work / "logs")
+    for name in ("race.log", "race.log.prev", "control.csv", "map.csv"):
+        require((work / "logs" / name).read_text() == name + "\n", "读卡日志不一致")
+    previous_root = stage.ROOT
+    try:
+        stage.ROOT = work / "isolated"
+        stage.stage("pull", revert)
+        require((revert / "race-only").is_file() and not stage.ROOT.exists()
+                and (revert / "logs/race.log").read_text() == "race.log\n", "通用读卡未隔离比赛版")
+    finally:
+        stage.ROOT = previous_root
+    restore(revert, job)
+    require(digest(revert / "ready.img") == digest(source) == initial, "回退失败")
+    (job / "race-original.sha256").write_text("0" * 64)
+    try:
+        restore(revert, job)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("损坏的备份摘要未被拒绝")
+    print("模拟写入、读取日志、恢复和错误摘要拦截通过", initial)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image", type=Path)
+    options = parser.parse_args()
+    tools()
+    start = digest(RELEASE / "SHA256SUMS")
+    validate()
+    with tempfile.TemporaryDirectory(prefix="race-tests-") as temp:
+        work = Path(temp)
+        test_boot(work)
+        require(start == digest(RELEASE / "SHA256SUMS"), "测试期间发布包变动")
+        (RELEASE / "tested.sha256").write_text(start + "\n")
+        if options.image:
+            test_card(work, options.image)
+    print("PASS", start)
+
+
+if __name__ == "__main__":
+    main()

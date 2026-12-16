@@ -1,0 +1,46 @@
+diff --git a/os/StarryOS/kernel/src/entry.rs b/os/StarryOS/kernel/src/entry.rs
+--- a/os/StarryOS/kernel/src/entry.rs
++++ b/os/StarryOS/kernel/src/entry.rs
+@@ -18,6 +18,9 @@
+     tracepoint::tracepoint_init,
+ };
+ 
++#[path = "model.rs"]
++mod model;
++
+ /// Initialize and run initproc.
+ pub fn init(args: &[String], envs: &[String]) {
+     static_keys::global_init();
+@@ -32,6 +35,18 @@
+     pseudofs::usbfs::start_event_pump();
+ 
+     ax_alloc::register_page_reclaim_fn(ax_fs_ng::vfs::page_cache_reclaim);
++    let stage_begin = ax_runtime::hal::time::monotonic_time();
++    let staged = model::stage();
++    let ready = ax_runtime::hal::time::monotonic_time();
++    crate::mm::record_model(stage_begin, ready, staged.is_ok());
++    match staged {
++        Ok(()) => info!(
++            "[aka00-hybrid] model=20411c19 stage_us={} ready_us={}",
++            ready.saturating_sub(stage_begin).as_micros(),
++            ready.as_micros(),
++        ),
++        Err(error) => warn!("[aka00-hybrid] model unavailable: {error:?}"),
++    }
+ 
+     let loc = FS_CONTEXT
+         .lock()
+diff --git a/os/StarryOS/kernel/src/pseudofs/proc.rs b/os/StarryOS/kernel/src/pseudofs/proc.rs
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -1447,6 +1447,10 @@
+     root.add(
++        "aka00_loader",
++        SimpleFile::new_regular(fs.clone(), || Ok(crate::mm::loader_metrics())),
++    );
++    root.add(
+         "uptime",
+         SimpleFile::new_regular(fs.clone(), || {
+             let up = monotonic_time();
+             let secs = up.as_secs();
+             let cs = up.subsec_millis() / 10;

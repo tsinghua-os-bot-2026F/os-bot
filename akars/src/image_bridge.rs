@@ -1307,6 +1307,15 @@ pub fn save_yuv422p(
     height: i32,
     out_path: &Path,
 ) -> Result<(), ImageBridgeError> {
+    save_rgb_image(&rgb_from_yuv422p(yuv, width, height)?, out_path)
+}
+
+#[cfg(feature = "imaging")]
+pub(crate) fn rgb_from_yuv422p(
+    yuv: &[u8],
+    width: i32,
+    height: i32,
+) -> Result<RgbImage, ImageBridgeError> {
     let (w, h) = valid_dimensions(width, height)?;
     let plane = (w as usize) * (h as usize);
     let mut planar = vec![0u8; plane * 3];
@@ -1323,7 +1332,7 @@ pub fn save_yuv422p(
             );
         }
     }
-    save_rgb_image(&image, out_path)
+    Ok(image)
 }
 
 #[inline]
@@ -1756,7 +1765,8 @@ fn save_rgb_image(image: &RgbImage, out_path: &Path) -> Result<(), ImageBridgeEr
     let format = ImageFormat::from_path(out_path).map_err(ImageBridgeError::Save)?;
     if format == ImageFormat::Jpeg {
         let file = File::create(out_path).map_err(ImageBridgeError::Io)?;
-        JpegEncoder::new_with_quality(file, 95)
+        let mut output = std::io::BufWriter::with_capacity(32768, file);
+        JpegEncoder::new_with_quality(&mut output, 95)
             .encode(
                 image.as_raw(),
                 image.width(),
@@ -1764,7 +1774,7 @@ fn save_rgb_image(image: &RgbImage, out_path: &Path) -> Result<(), ImageBridgeEr
                 ExtendedColorType::Rgb8,
             )
             .map_err(ImageBridgeError::Save)?;
-        return Ok(());
+        return std::io::Write::flush(&mut output).map_err(ImageBridgeError::Io);
     }
     DynamicImage::ImageRgb8(image.clone())
         .save_with_format(out_path, format)
@@ -1793,6 +1803,49 @@ mod tests {
     use image::codecs::jpeg::JpegEncoder;
     #[cfg(feature = "imaging")]
     use image::{ExtendedColorType, Rgb, RgbImage};
+
+    #[test]
+    fn race_384_planes_match_generic_scaler() {
+        use super::{downsample_i422_chroma_to_i420, scale_i422_chroma_5_to_3_i420_strided,
+            scale_plane_5_to_3_strided, scale_plane_cached, InterpolationCache, PlaneWindow};
+        use std::{hint::black_box, time::Instant};
+        let mut seed = 617u32;
+        for (plane, width, stride, padding) in [("Y", 640, 384, 4), ("U", 320, 192, 2), ("V", 320, 192, 2)] {
+            let src: Vec<u8> = (0..width * 360).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            }).collect();
+            let chroma = plane != "Y";
+            let height = if chroma { 180 } else { 360 };
+            let reduced;
+            let input = if chroma {
+                let mut tmp = vec![0; width * height];
+                downsample_i422_chroma_to_i420(&src, &mut tmp, width, 360);
+                reduced = tmp;
+                &reduced
+            } else {
+                &src
+            };
+            let mut reference = vec![0xA5; stride * (height * 3 / 5 + 2 * padding)];
+            let mut actual = reference.clone();
+            scale_plane_cached(input, width, height,
+                &mut PlaneWindow { buf: &mut reference, stride, w: stride, h: height * 3 / 5, x: 0, y: padding },
+                &mut InterpolationCache::default(), &mut InterpolationCache::default());
+            let mut times = Vec::new();
+            for _ in 0..32 {
+                let start = Instant::now();
+                if chroma {
+                    scale_i422_chroma_5_to_3_i420_strided(black_box(&src), width, 360, black_box(&mut actual), stride, padding);
+                } else {
+                    scale_plane_5_to_3_strided(black_box(&src), width, 360, black_box(&mut actual), stride, padding);
+                }
+                times.push(start.elapsed().as_micros());
+            }
+            assert_eq!(actual.iter().zip(&reference).position(|(got, want)| got != want), None, "{plane}");
+            times.sort_unstable();
+            eprintln!("plane={plane} median_us={} p95_us={}", times[15], times[30]);
+        }
+    }
 
     #[test]
     fn packed_chroma_matches_every_byte_pair_and_tail() {

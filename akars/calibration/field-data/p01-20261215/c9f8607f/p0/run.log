@@ -1,0 +1,10 @@
+version: 1.4.0
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[observe] frame=1 ticks=(-465, 45) pose=Pose { position: Point { forward: 0.0, left: 0.0 }, heading: 0.0 } quality=Good detections=0 buckets=0 mapped=0 prediction=None
+[observe] frame=30 ticks=(-465, 45) pose=Pose { position: Point { forward: 0.0, left: 0.0 }, heading: 0.0 } quality=Good detections=0 buckets=0 mapped=0 prediction=None
+[observe] frame=60 ticks=(-465, 45) pose=Pose { position: Point { forward: 0.0, left: 0.0 }, heading: 0.0 } quality=Good detections=0 buckets=0 mapped=0 prediction=None
+[observe] frame=90 ticks=(-465, 45) pose=Pose { position: Point { forward: 0.0, left: 0.0 }, heading: 0.0 } quality=Good detections=0 buckets=0 mapped=0 prediction=None
+[observe] frame=120 ticks=(-465, 45) pose=Pose { position: Point { forward: 0.0, left: 0.0 }, heading: 0.0 } quality=Good detections=0 buckets=0 mapped=0 prediction=None
+[observe] usable_frames=120 skipped=0 encoder_errors=0 resets=0
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144

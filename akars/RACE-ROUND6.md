@@ -1,5 +1,7 @@
 # AKARS Round 6 空间记忆与自主选球、选桶
 
+2026 年 12 月 15 日的两个候选档、标定依据、板测结果与有线复测步骤见 [单球 P0 与多球 P1](RACE-P0-P1.md)。
+
 ## 先看运行方式
 
 `map-check` 仅检查一个配置。`map-observe` 读取摄像头、TPU 和左右轮编码器，只发送编码器查询，不初始化电机，不创建机械臂对象，不下发运动指令。在空闲设备上执行，避免与另一个 `akars`、相机采集或串口程序抢占同一设备。
@@ -8,9 +10,16 @@
 
 - `01-safe-baseline.toml` 和既有比赛档案保留原参数，默认禁用新地图。
 - `04-map-observe.toml` 沿用 01 的控制参数。可使用未标定的配置测试数据链路和确认检测框，距离和朝向仅供诊断。
-- `05-map-smart.toml` 请求地图控制。轮系和相机的 `calibrated` 初始都为 `false`。两项经过独立实测后才能在标定副本上分别设置为 `true`。`hunt` 在打开运动设备前检查配置、标定标志和抓取反馈开关。`map-check` 的 `smart_ready` 表示配置满足软件启动条件，精度和场地安全需要另行验证。
+- `05-map-smart.toml` 保留文件名，新版启用 `world_map.assist_only = true`。`map-check` 应显示 `observe_only=false calibrated=false smart_ready=false assist_ready=true`。`assist_ready` 表示可以使用地图辅助。`smart_ready` 对应独立的完整地图控制，仍需相机和轮系通过独立标定并开启抓取反馈。两项标定即使日后完成，保留 `assist_only = true` 仍只会运行辅助模式。
 - 这版 `hunt` 遇到配置缺失、解析失败、未知字段或地图参数越界会拒绝启动。运行时明确传 `--config`，保留原始配置以便恢复。
-- 两个新档案通过 `localization.enabled` 和 `world_map.enabled` 启动独立里程计。旧 `chassis.use_encoder_odom` 控制旧速度闭环等功能，可继续保持 `false`。默认电机速度与抓取动作沿用 01，05 另外开启 450 ms 运输夹爪复查。
+- 两个档案通过 `localization.enabled` 和 `world_map.enabled` 启动独立里程计。05 保持 `chassis.use_encoder_odom = false`，以免旧速度闭环或里程触发的动作介入。
+
+## 05 地图辅助
+
+- 地图按轮轴中点的运动更新已见球和桶的距离、方位。空爪选最近的有效球，持球选最近的有效桶。切换需要连续 3 帧至少 20% 的优势且超过估计误差，近场锁定。没有可用记忆时由 AKARS 自行视觉搜索。
+- 目标在视野外时按最短转角决定方向，一次粗转期间保持该方向。搜索速度设为 63，粗转起步低角速度时最多 150 ms 提到 85，预计剩余 30° 内降至 47。计入 110 ms 刹车提前量，剩余约 15° 或转过目标时停车等画面。停稳等候 180 ms 仍看不到，或粗转达 3.8 秒，就放弃该次记忆引导并重新选目标。地图不按估计距离前进，不执行盲移或全周扫描。
+- 当前帧看见选中目标就交给 AKARS 做对中、接近和刹车。抓球沿用画面占比 0.30 至 0.46 和对中确认，运输每 450 ms 复查持球。投放沿用红桶视觉确认和 0.90 占比。地图坐标、估算桶径和占位的 `deposit_rim_mm` 都不能触发夹爪或投放。
+- 定位失效时回退实时视觉，画面过期时停止追踪驱动。日志中 `assist_turn`、`assist_brake`、`assist_unseen`、`search_timeout` 分别表示粗转、停车等画面、未重见、搜索超时。`vision_only` 表示本次由视觉控制。
 
 ## 车端正式启动
 
@@ -27,8 +36,8 @@
 2. `src/geometry.rs` 对图像去畸变，按分辨率缩放，融合目标实际宽度与底部地面投影。桶坐标按桶底中心计算，包含从可见近缘到中心的半径修正。相机相对轮轴的平移和偏航只施加一次。拒绝严重裁切、退化或两种测距明显矛盾的坐标。连续出现的单个无法投影目标仍可交给视觉控制。近距离沿用抓取区域、刹车、对中和投放复核。
 3. `src/world_map.rs` 最多存 24 球和 8 桶。每帧按同类坐标残差、横向误差和尺度计算代价，排除超出匹配范围的组合，再用匈牙利算法做整帧一对一匹配。默认 3 帧确认，球和桶的记忆时间分别为 45 秒和 300 秒。已确认的目标突然跳变时，暂存候选位置，连续观测一致后才更新，期间暂停选择该目标。只有预计在视野内的目标才记漏检。稳定桶可小幅修正角度，两个分离且几何关系一致的桶还可修正平移。移动或歧义地标跳过修正。
 4. `src/planner.rs` 在已观察、有效、未冷却的目标中重新计算距离和相对方位。默认 `nearest` 在误差范围内优先当前可见、转角较小、置信度高的目标。新目标需连续 3 帧有至少 20% 且超过估计误差的优势才切换。近场锁定不主动换目标。选球 `round_trip` 比较车到球再到最近桶的总距离。`estimated_time` 加入转向、速度、拥挤、贴墙、障碍、定位误差和失败次数代价。每取一球、每次投放后重新规划，局部估计不保证整场全局最优。
-5. `src/navigation.rs` 对记忆中的目标只发转向或停车指令，目标重新可见才接入实时视觉。角速度用于提前减速。默认 `adaptive` 发现可靠目标就开始追踪，`full` 首次优先覆盖全周。24 个扇区按实际朝向和视场记录，扫描有时限。仅当明确填写 `arena_bounds_mm = [min_x, min_y, max_x, max_y]`、扫描完整且预测前进段留有余量，才允许最多两次短移位。默认全零禁用移位。地图只知道球桶和给定边界，无法识别人、线缆和任意障碍物。
-6. `src/robot.rs` 在追球、抓取、退让、转向、运输和离桶阶段更新定位。有最新帧时可在机械臂定时动作中观测桶，默认同步取帧不在定时动作中等待相机。运输途中只在推理耗时允许且远离刹车区时额外采样球。夹爪遮挡区和明显位于桶内的球会被过滤。夹爪确认前保持 `PendingGrab`，确认后为 `Carried`，连续两次失败默认冷却 10 秒。运输掉球后先搜掉球区域。执行松爪后记 `Deposited`，实际入桶数由录像核实。
+5. `src/navigation.rs` 在 05 中只对记忆目标给出粗转或停车指令。独立的完整控制模式还可进行扇区扫描和边界内短移位，05 禁用这些功能。地图无法识别人、线缆和任意障碍物。
+6. `src/robot.rs` 在追球、抓取、退让、转向、运输和离桶阶段更新定位。有最新帧时可在机械臂定时动作中观测桶，默认同步取帧不在定时动作中等待相机。运输途中只在推理耗时允许且远离刹车区时额外采样球。夹爪遮挡区和明显位于桶内的球会被过滤。夹爪确认前保持 `PendingGrab`，确认后为 `Carried`，连续两次失败默认冷却 10 秒。05 在运输掉球后重新选球。执行松爪后记 `Deposited`，实际入桶数由录像核实。
 7. 编码器仅接受校验通过的 `0x22`、8 字节数据帧。收到 0 或 1 字节的 ACK 时在同一个 15 ms 窗口继续等。单轮受驱动却持续无进展、计数突跳、长时间断采或累计误差超限会废弃旧目标坐标，保留正在夹持的球。定位受限时只用当前画面，失效时回退视觉控制。定位段变化后禁用使用旧边界的移位，重新建立坐标系后再启用边界。
 
 桶顶部被轻微裁切时，只有底边和左右两侧完整、可见高度与宽度推算的预期高度相符、地面和尺寸测距一致，才允许低权重入图。这类观测不用于地标校正。严重裁切或画面内只有局部色块时，保持视觉跟踪，不能据此确定桶的全局位置。
@@ -46,9 +55,11 @@ cargo +stable test --locked --offline
 cargo +stable clippy --locked --offline --all-targets -- -D warnings
 AKARS_HOST_CHECK="$CARGO_TARGET_DIR/debug/akars" ~/.cache/akars-tpu-venv/bin/python -B tests/test_map_tools.py
 export AKARS_TOOLCHAIN_DIR="$HOME/.cache/Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.4.0"
-AKARS_OUTPUT_DIR=target/round6 CARGO_NET_OFFLINE=true bash scripts/race-cross.sh
-sha256sum target/round6/akars profiles/04-map-observe.toml profiles/05-map-smart.toml
+bash scripts/round6-assist.sh
+(cd target/round6/assist-05 && sha256sum -c SHA256SUMS)
 ```
+
+`round6-assist.sh` 使用系统 Python 3.11 以上的 `tomllib` 复算五段轮距，核对本车轮系和相机参数，检查辅助配置，运行专项测试并交叉编译。输出 `target/round6/assist-05.tar.gz`，内含同版 `akars`、`05-map-smart.toml` 和 `SHA256SUMS`。本地构建不会连接小车或切换车端档位。新字段需要配套程序，勿把新 05 单独交给旧程序。
 
 离线桶检查接受 JPEG 或 PNG，打印每个红色区域的中心、尺寸、占比和投影状态。图片经过解码与 I422 转换，最终验收应再用实际相机帧验证。`map_rejected` 表示测距没有通过入图条件。
 
@@ -66,9 +77,9 @@ $cfg = 'C:\Users\HP\Desktop\os\card-tools\wired\ssh_config'
 $run = 'r6-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 ssh.exe -T -F $cfg aka00-wired "if sh /etc/init.d/chenlongos-akars status || pidof akars; then exit 1; fi; umask 077; mkdir /tmp/$run"
 if ($LASTEXITCODE -ne 0) { throw '车端未空闲或连接失败' }
-scp.exe -F $cfg .\akars\target\round6\akars .\akars\profiles\04-map-observe.toml .\akars\profiles\05-map-smart.toml "aka00-wired:/tmp/$run/"
+scp.exe -F $cfg .\akars\target\round6\assist-05\akars .\akars\profiles\04-map-observe.toml .\akars\target\round6\assist-05\05-map-smart.toml "aka00-wired:/tmp/$run/"
 if ($LASTEXITCODE -ne 0) { throw '传输失败' }
-Get-FileHash .\akars\target\round6\akars, .\akars\profiles\04-map-observe.toml, .\akars\profiles\05-map-smart.toml
+Get-FileHash .\akars\target\round6\assist-05\akars, .\akars\profiles\04-map-observe.toml, .\akars\target\round6\assist-05\05-map-smart.toml
 ssh.exe -T -F $cfg aka00-wired "cd /tmp/$run && sha256sum akars *.toml"
 ```
 
@@ -99,7 +110,7 @@ python.exe -B .\akars\scripts\map_view.py --trace "$dest\bucket.csv"
 
 2026 年 12 月 13 日的数据在 `calibration/aka00-20261213.json`。镜头中心离地 40 mm，镜头和车头参考线均在两前轮轴线前 30 mm。镜头与理想抓球点的横向偏移均为 0 mm。照片沿用同一次相机安装，距离从镜头的地面投影起量，终点为球心或桶中心的地面投影。前向坐标加 30 mm 换算到轮轴，横向坐标保持不变。文件名的横向偏移单位为厘米。根据照片，`B60-30` 在右侧，对应轮轴坐标 `(630, -300)` mm，`B60--30` 在左侧，对应 `(630, 300)` mm。桶的例子 `K90` 对应 `(930, 0)` mm。
 
-照片估计仅用于静态采集。用 7 个能看到球的已知位置拟合 `u = cx - fx × left / forward`，其中距离以相机为原点。先取 `fy = fx`，把俯仰影响合并到有效地平线，取 `bottom_v - fy × 40 / forward` 的中位数作为 `cy`。得到约 `fx = fy = 488`、`cx = 329`、`cy = 189` 像素。这里的 `pitch_deg = 0` 是拟合约定。相机实际俯仰角与镜头畸变尚未独立测定。三张 90 cm 完整桶图给出的外观等效宽高约为 330 和 340 mm，尚未用独立位置验证。中心距离不能直接当作桶近缘距离使用。
+照片估计用于静态采集和 05 地图粗估。用 7 个能看到球的已知位置拟合 `u = cx - fx × left / forward`，其中距离以相机为原点。先取 `fy = fx`，把俯仰影响合并到有效地平线，取 `bottom_v - fy × 40 / forward` 的中位数作为 `cy`。得到约 `fx = fy = 488`、`cx = 329`、`cy = 189` 像素。这里的 `pitch_deg = 0` 是拟合约定。相机实际俯仰角与镜头畸变尚未独立测定。三张 90 cm 完整桶图给出的外观等效宽高约为 330 和 340 mm，尚未用独立位置验证。中心距离不能直接当作桶近缘距离使用。
 
 实测网球直径为 60 mm，静态采集使用 `camera.ball_diameter_mm = 60.0`。最佳抓球位置的球心在镜头正前方约 115 mm，加上镜头相对前轮轴的 30 mm 前伸量，球心在轮轴坐标中约为 `(145, 0)` mm。记录中的 `grab_camera_forward_mm` 为镜头起量的实测值，`grab_forward_mm` 为换算结果。`Bgood.jpg` 保留作抓取姿态参考。画面上下均有裁切，已弃用据此推算的距离。
 
@@ -113,7 +124,27 @@ python.exe -B .\akars\scripts\map_view.py --trace "$dest\bucket.csv"
 
 ## 电机转向标定
 
+### 拔网线测量六段转角
+
+在平坦空地放好小车，清空车身和车轮周围，确认能随时断电。建议用固定的手机俯拍，在地面画参考线，每段记录车头从本段开始到停稳的角度变化。全程不要扶车、挪车或用手拉回起始方向。初始朝向在拔掉网线、车身停稳后记录。
+
+1. 在车端终端执行 `sh /root/r6/field.sh turns-auto`。等到显示“定时标定已启动”再拔网线。启动信息中的记录目录形如 `/root/r6/logs/turns-auto-XXXXXX`。如果 SSH 提前断开，先按可能已启动处理，保持距离，重新连接后查看状态，避免重复启动。
+2. 小车先等 30 秒，按 **左、右、左、右、左、右** 依次转动。每次制动、停稳并保存计数后，重新等满 30 秒再开始下一段。PWM 仍为 `44/35/29`。实测转角随地面变化，每段以车头实际转动量为准。预留约 3 分 10 秒，全程看护。第六次停稳后结束，无后续动作。
+3. **拔线仍会转动。** 终端关闭或按 `Ctrl+C` 无法停止已脱离终端的任务。在线时用 `sh /root/r6/field.sh turn-stop` 取消余下动作，现场确认车轮停转。离线需要中止或有异常时直接断电。断电后不自动续跑。单轮连续 300 ms 无有效进展、读数故障、转向超限或不对称度超过 20% 会中止整轮，不自动重试。
+4. 第六段停稳后接回网线，重新登录，执行 `sh /root/r6/field.sh turn-status` 查看本轮状态和六段原始计数。确认显示“六段均已完成”后运行 `sh /root/r6/field.sh turn-fit`，按顺序在一行输入六个正数角度，用空格分隔，最后按回车。左右均填正数，允许 60 至 150 度的小数，不带度数符号。程序自动为右转加负号。若某段打滑或测不准，请保留这轮记录，另开新一轮测量。
+5. `turn-fit` 只读采集结果并计算轮距，不发电机指令。默认读取最新一轮，也可用 `sh /root/r6/field.sh turn-fit turns-auto-XXXXXX` 指定终端显示过的记录编号。原始数据为 `raw.csv` 和 `motor.log`，完成时生成 `complete`。每次计算独立保存至该轮的 `fit-XXXXXX` 子目录，内含 `turns.csv`、`wheels.csv` 和 `result.txt`。重填角度不会覆盖原始数据，计算结果不会自动写入驾驶配置。
+
+定时采集进程由 `setsid nohup` 启动，等待脚本核对进程并发出本轮启动信号，10 秒未收到则取消。启动及段间等待使用单调时钟。2026 年 12 月 14 日更新前的独立程序和脚本分别备份为 `/root/r6/turn-timed-LAHlHB/previous-akars` 和 `/root/r6/turn-timed-LAHlHB/previous-field.sh`。本机模拟串口验证了终端断开后的六段完整时序、双向 PWM、取消、重复启动拦截和角度补录。车端验证了断开 SSH 后的后台存活和未收到启动信号时的退出，未在实车上启动这组六段动作。
+
+### 逐段在线确认
+
 2026 年 12 月 14 日新增独立入口 `sh /root/r6/field.sh turns`。程序只驱动底盘，使用本车的左负右正编码器方向、每转 4680 脉冲和每脉冲 0.042088396126 mm 的公共比例。手推直行的 12 段记录仍可用。此操作保留车端正式配置和地图开关。
+
+实车记录 `turns-KbEdIM` 中，两次握手成功，旧程序发出左右 PWM `-20/+20` 后 311 ms 内编码器仅增加 1 和 7 脉冲，触发无进展保护。新版 `turn-check` 显示 `PWM 44/35/29`。起步使用 44，在任一轮前进到 180 脉冲或起步满 150 ms 后的下一次控制更新切到 35。双轮平均达到 2100 脉冲降至 29，平均达到 2900 脉冲请求制动。单轮连续 300 ms 无有效进展仍会停止并报告左右增量。旧版独立程序备份在 `/root/r6/turn-update-FmaBfc/previous-akars`。
+
+2026 年 12 月 14 日拔线实测 `turns-auto-cKHkbg` 完成六段转向。首段偏差 13.48%，已从本地拟合中排除。第 2 至 6 段有效轮距中位数为 205.6654 mm，最大偏差为 1.4323%。本地 05 采用该轮距、62.698674 mm 等效轮径、左 −1 和右 +1 编码器符号。分段结果见 `calibration/turns-20261214.json`。实车独立验证尚未完成。
+
+首次复测先固定车身、架空两驱动轮，按下文步骤仅确认第一段 `L`，观察双轮方向和停车。停稳后在输入提示处用 `Q` 退出，架空数据不用于标定。若一侧不转、明显卡滞或仍无进展，停止重复试车，断电检查电机供电、接线、轮子和网线是否受阻。确认正常后再落地重新开始六段测量。
 
 1. 选择平坦、空旷的场地，安排人员看护并能随时断电。整理网线，给车身转动留出余量。先用 `sh /root/run.sh status` 检查正式控制器。若在运行，执行 `sh /root/run.sh stop`，确认车轮和机械臂静止。标定期间不要启动其他控制或采集程序。
 2. 可先执行 `sh /root/r6/field.sh turn-check` 检查程序和进程占用，这一步不打开串口。在交互终端执行 `sh /root/r6/field.sh turns`。记下新建的日志目录。可在地上标出参考线，用俯拍视频或量角器记录车头方向。

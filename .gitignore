@@ -33,9 +33,11 @@ Thumbs.db
 /boot.sd
 /starryos.uimg.orig
 /akars/.gitmodules
+/akars/calibration/field-data/grip-*/
 /workstream-c/out/**/*.log
 /workstream-c/out/**/verification/
 /workstream-c/out/wired-qemu/
+/workstream-c/out/wired-hybrid*/
 /workstream-c/out/**/starryos.elf*
 /workstream-c/out/**/boot.sd*
 /workstream-c/out/**/boot.txt

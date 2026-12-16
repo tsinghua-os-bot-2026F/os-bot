@@ -1,0 +1,208 @@
+[field] mode=run-p0 profile=06-p0.toml model=/tmp/aka00-384-20411c19.cvimodel
+[field] sha256=8fdef182010ee1f2c5d17285522b5bbc507ee1b0dbc883bd477b7eaa7ac05705 file=akars
+[field] sha256=50a7e493f585d68e2404e766b496262285d482848087bf11aa6547013cafbbf2 file=06-p0.toml
+[config] loaded 06-p0.toml
+[run] mode=hunt pid=258 config=06-p0.toml model=/tmp/aka00-384-20411c19.cvimodel camera=/dev/cvi-usb-camera0 motor=/dev/ttyS1 conf=0.500 iou=0.500 mapping=true assist=true smart=false frame_delay_ms=59
+[pinmux] UART1 pads routed (JTAG TMS/TCK -> UART1 TX/RX)
+[dbg][motor] port opened
+[pinmux] UART2 pads routed (IIC0 SCL/SDA -> UART2 TX/RX)
+version: 1.4.0
+[camera] opened /dev/cvi-usb-camera0: 640x360 format=1 connected=true
+[dbg][motor] settling remaining 37ms
+[motor] discarded 54 pending UART bytes before CMD_INIT
+[dbg][motor] sending CMD_INIT
+[motor] CMD_INIT ACK echo=0x01
+[motor] CMD_INIT: got ACK, ESP32 is responding
+[dbg][motor] CMD_INIT done, sending CMD_CONFIG
+[motor] CMD_CONFIG ACK echo=0x02
+[motor] CMD_CONFIG: got ACK
+[boot-timing] stage=init total=138.3ms cfg=27.7ms motor_open=1.7ms arm=1.6ms cam_open=0.3ms tpu=57.3ms io_wall=59.0ms motor_init=46.5ms
+[dbg] hardware ready, entering tennis hunter ...
+[bucket] classes=Some(1) vision=hsv
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[map] enabled observe_only=false calibrated=false control=true assist_only=true strategy=Nearest
+[hunt] latest_frame=false async_tpu=false mmap=false
+[hunt] far=70 near=20 sweep_ms=6500 grab=0.380..0.470 aim=44 width_range=true blind_turns=0 bucket=true
+[hunt] waiting for first frame
+[hunt] first frame seq=1 capture_us=41900
+[hunt] first inference OK detections=1
+[time] frame=1 capture=41.9 pre=9.1 fwd=8.8 post=1.4 ms
+[ball-candidate] seq=1 score=0.827 cx=307.7 cy=196.3 w=62.9 h=59.3 reason=valid
+[detect] area=0.016 ema=0.016 cx=307 off=-24 w=63 h=59 conf=0.827 centered=false
+[vision] seq=1 skipped=0 delivery_age_us=58075 request_age_us=99957
+[boot-timing] stage=hunter_ready total=323.8ms hunter=176.4ms prepare=63.7ms feed=0.0ms first_frame=42.1ms first_infer=23.6ms first_ctrl=35.7ms
+[hunt] ready pid=258 first_control_frame=1
+[FPS] 10.66 avg: 10.66 (93.8ms, control=32.6ms)
+[ball-candidate] seq=2 score=0.827 cx=308.1 cy=196.3 w=62.2 h=59.3 reason=valid
+[ball-candidate] seq=3 score=0.827 cx=307.8 cy=196.3 w=62.9 h=58.0 reason=valid
+[ball-candidate] seq=4 score=0.827 cx=307.9 cy=196.3 w=62.5 h=59.3 reason=valid
+[planner] kind=Ball previous=None target=Some(2) reason=nearest quality=Good
+[ball-candidate] seq=5 score=0.827 cx=308.5 cy=196.7 w=64.3 h=60.0 reason=valid
+[ball-candidate] seq=6 score=0.827 cx=307.8 cy=196.3 w=62.9 h=59.3 reason=valid
+[motor] first drive sent left_pwm=59 right_pwm=60
+[ball-candidate] seq=7 score=0.827 cx=308.0 cy=196.3 w=63.9 h=59.3 reason=valid
+[ball-candidate] seq=8 score=0.827 cx=308.1 cy=196.3 w=63.6 h=59.3 reason=valid
+[ball-candidate] seq=9 score=0.827 cx=307.3 cy=197.0 w=62.5 h=59.3 reason=valid
+[ball-candidate] seq=10 score=0.827 cx=305.9 cy=197.8 w=63.1 h=57.9 reason=valid
+[ball-candidate] seq=11 score=0.827 cx=303.0 cy=196.0 w=62.3 h=57.3 reason=valid
+[ball-candidate] seq=12 score=0.827 cx=302.2 cy=199.8 w=65.2 h=62.4 reason=valid
+[ball-candidate] seq=13 score=0.827 cx=305.7 cy=197.8 w=68.2 h=60.8 reason=valid
+[ball-candidate] seq=14 score=0.827 cx=302.1 cy=195.7 w=67.6 h=64.9 reason=valid
+[ball-candidate] seq=15 score=0.739 cx=301.1 cy=194.4 w=69.0 h=64.7 reason=valid
+[detect] area=0.019 ema=0.019 cx=301 off=-31 w=69 h=65 conf=0.739 centered=false
+[ball-candidate] seq=16 score=0.827 cx=300.0 cy=196.5 w=80.2 h=78.0 reason=valid
+[ball-candidate] seq=17 score=0.827 cx=300.8 cy=195.4 w=80.5 h=81.9 reason=valid
+[ball-candidate] seq=18 score=0.827 cx=299.1 cy=193.0 w=87.8 h=87.4 reason=valid
+[ball-candidate] seq=19 score=0.827 cx=307.0 cy=196.4 w=89.2 h=91.2 reason=valid
+[ball-candidate] seq=20 score=0.827 cx=308.9 cy=199.4 w=92.0 h=88.4 reason=valid
+[ball-candidate] seq=21 score=0.913 cx=312.6 cy=200.5 w=102.6 h=94.3 reason=valid
+[ball-candidate] seq=22 score=0.913 cx=318.1 cy=201.1 w=106.7 h=99.2 reason=valid
+[ball-candidate] seq=23 score=0.913 cx=316.3 cy=203.0 w=106.7 h=103.1 reason=valid
+[ball-candidate] seq=24 score=0.913 cx=318.1 cy=199.7 w=110.4 h=106.7 reason=valid
+[ball-candidate] seq=25 score=0.913 cx=320.8 cy=200.6 w=115.8 h=115.0 reason=valid
+[ball-candidate] seq=26 score=0.913 cx=313.2 cy=201.0 w=127.7 h=121.9 reason=valid
+[ball-candidate] seq=27 score=0.913 cx=313.6 cy=200.7 w=130.5 h=126.0 reason=valid
+[ball-candidate] seq=28 score=0.958 cx=316.5 cy=200.9 w=136.2 h=134.6 reason=valid
+[ball-candidate] seq=29 score=0.913 cx=312.6 cy=199.9 w=145.1 h=139.0 reason=valid
+[time] frame=30 capture=4.6 pre=9.3 fwd=8.5 post=1.5 ms
+[ball-candidate] seq=30 score=0.913 cx=310.3 cy=201.4 w=151.5 h=145.6 reason=valid
+[detect] area=0.096 ema=0.089 cx=310 off=-36 w=151 h=146 conf=0.913 centered=false
+[vision] seq=30 skipped=0 delivery_age_us=40448 request_age_us=45007
+[FPS] 24.42 avg: 24.52 (41.0ms, control=17.1ms)
+[ball-candidate] seq=31 score=0.913 cx=311.8 cy=203.8 w=162.5 h=158.2 reason=valid
+[ball-candidate] seq=32 score=0.913 cx=312.7 cy=203.0 w=170.8 h=163.5 reason=valid
+[ball-candidate] seq=33 score=0.913 cx=309.8 cy=204.4 w=176.5 h=172.0 reason=valid
+[ball-candidate] seq=34 score=0.913 cx=307.6 cy=205.0 w=188.6 h=182.6 reason=valid
+[ball-candidate] seq=35 score=0.913 cx=308.1 cy=207.3 w=200.4 h=191.1 reason=valid
+[ball-candidate] seq=36 score=0.913 cx=307.6 cy=207.8 w=209.5 h=196.8 reason=valid
+[ball-candidate] seq=37 score=0.913 cx=308.6 cy=207.5 w=215.5 h=204.2 reason=valid
+[ball-candidate] seq=38 score=0.913 cx=309.2 cy=206.7 w=224.1 h=209.6 reason=valid
+[ball-candidate] seq=39 score=0.913 cx=307.6 cy=209.8 w=241.9 h=230.5 reason=valid
+[ball-candidate] seq=40 score=0.913 cx=307.5 cy=209.4 w=249.4 h=237.7 reason=valid
+[ball-candidate] seq=41 score=0.913 cx=307.8 cy=210.9 w=259.3 h=250.7 reason=valid
+[ball-candidate] seq=42 score=0.913 cx=307.9 cy=211.5 w=267.5 h=257.3 reason=valid
+[ball-candidate] seq=43 score=0.913 cx=308.4 cy=211.4 w=275.2 h=265.2 reason=valid
+[ball-candidate] seq=44 score=0.913 cx=308.3 cy=211.3 w=282.3 h=272.1 reason=valid
+[ball-candidate] seq=45 score=0.913 cx=309.3 cy=211.4 w=284.2 h=272.4 reason=valid
+[detect] area=0.336 ema=0.328 cx=309 off=-55 w=284 h=272 conf=0.913 centered=false
+[ball-candidate] seq=46 score=0.913 cx=310.3 cy=211.3 w=286.2 h=272.3 reason=valid
+[ball-candidate] seq=47 score=0.913 cx=312.0 cy=210.4 w=286.7 h=274.2 reason=valid
+[ball-candidate] seq=48 score=0.913 cx=314.1 cy=211.8 w=282.4 h=273.2 reason=valid
+[pickup] correction turn=true speed=-23 goal=0.084 measured=0.047 elapsed_ms=98
+[ball-candidate] seq=49 score=0.913 cx=337.1 cy=210.3 w=289.9 h=274.0 reason=valid
+[ball-candidate] seq=50 score=0.913 cx=363.9 cy=209.5 w=293.5 h=272.4 reason=valid
+[ball-candidate] seq=51 score=0.913 cx=376.5 cy=211.8 w=293.1 h=277.0 reason=valid
+[ball-candidate] seq=52 score=0.913 cx=376.5 cy=211.0 w=293.1 h=279.3 reason=valid
+[ball-candidate] seq=53 score=0.913 cx=376.0 cy=210.9 w=292.2 h=278.9 reason=valid
+[ball-candidate] seq=54 score=0.913 cx=378.1 cy=211.0 w=290.4 h=275.3 reason=valid
+[ball-candidate] seq=55 score=0.913 cx=376.6 cy=212.0 w=293.4 h=277.4 reason=valid
+[pickup] correction turn=false speed=20 goal=8.879 measured=6.839 elapsed_ms=157
+[ball-candidate] seq=56 score=0.958 cx=380.7 cy=210.8 w=301.5 h=282.9 reason=valid
+[ball-candidate] seq=57 score=0.913 cx=382.0 cy=210.0 w=306.6 h=292.1 reason=valid
+[ball-candidate] seq=58 score=0.913 cx=381.3 cy=209.4 w=308.1 h=294.8 reason=valid
+[ball-candidate] seq=59 score=0.913 cx=381.7 cy=209.3 w=311.2 h=297.9 reason=valid
+[time] frame=60 capture=4.8 pre=9.2 fwd=8.5 post=1.3 ms
+[ball-candidate] seq=60 score=0.913 cx=380.5 cy=207.7 w=309.7 h=295.3 reason=valid
+[detect] area=0.397 ema=0.404 cx=380 off=16 w=310 h=295 conf=0.913 centered=false
+[vision] seq=60 skipped=0 delivery_age_us=39955 request_age_us=44784
+[FPS] 24.74 avg: 22.91 (40.4ms, control=16.5ms)
+[ball-candidate] seq=61 score=0.913 cx=382.6 cy=208.7 w=312.9 h=296.2 reason=valid
+[ball-candidate] seq=62 score=0.913 cx=381.7 cy=208.8 w=311.2 h=298.4 reason=valid
+[pickup] correction turn=true speed=20 goal=0.029 measured=0.014 elapsed_ms=59
+[ball-candidate] seq=63 score=0.913 cx=380.4 cy=209.3 w=313.9 h=297.4 reason=valid
+[ball-candidate] seq=64 score=0.913 cx=367.3 cy=207.6 w=311.8 h=296.8 reason=valid
+[ball-candidate] seq=65 score=0.913 cx=360.9 cy=207.1 w=314.8 h=297.9 reason=valid
+[ball-candidate] seq=66 score=0.913 cx=362.8 cy=206.8 w=313.3 h=296.8 reason=valid
+[ball-candidate] seq=67 score=0.913 cx=364.1 cy=206.1 w=313.8 h=295.5 reason=valid
+[ball-candidate] seq=68 score=0.913 cx=363.3 cy=205.8 w=315.4 h=298.5 reason=valid
+[pickup] stage area=0.409 ema=0.408 off=-1 age_ms=95 cx=363 aim=364
+[ball-candidate] seq=69 score=0.913 cx=362.8 cy=206.6 w=314.3 h=296.0 reason=valid
+[ball-candidate] seq=70 score=0.913 cx=363.1 cy=206.0 w=314.9 h=296.7 reason=valid
+[ball-candidate] seq=71 score=0.913 cx=363.1 cy=208.6 w=313.8 h=294.6 reason=valid
+[ball-candidate] seq=72 score=0.913 cx=358.0 cy=209.2 w=309.2 h=293.0 reason=valid
+[ball-candidate] seq=73 score=0.913 cx=358.6 cy=208.3 w=314.6 h=299.2 reason=valid
+[ball-candidate] seq=74 score=0.913 cx=360.3 cy=204.0 w=312.5 h=297.4 reason=valid
+[ball-candidate] seq=75 score=0.913 cx=358.2 cy=206.6 w=314.4 h=298.2 reason=valid
+[detect] area=0.407 ema=0.408 cx=358 off=-6 w=314 h=298 conf=0.913 centered=true
+[ball-candidate] seq=76 score=0.913 cx=361.0 cy=204.3 w=313.8 h=298.0 reason=valid
+[ball-candidate] seq=77 score=0.913 cx=360.4 cy=204.3 w=312.7 h=298.1 reason=valid
+[ball-candidate] seq=78 score=0.913 cx=360.4 cy=204.9 w=312.7 h=296.9 reason=valid
+[ball-candidate] seq=79 score=0.913 cx=360.4 cy=204.6 w=312.7 h=298.7 reason=valid
+[ball-candidate] seq=80 score=0.913 cx=360.4 cy=204.0 w=312.7 h=297.7 reason=valid
+[ball-candidate] seq=81 score=0.913 cx=360.6 cy=203.9 w=312.4 h=300.1 reason=valid
+[ball-candidate] seq=82 score=0.913 cx=358.1 cy=207.3 w=312.1 h=297.2 reason=valid
+[grab] confirmed area=0.403 ema=0.404 cx=358 off=-6 w=312
+[phase] elapsed_ms=3839 seq=82 from=chase to=turn duration_ms=3839 ticks=Some((-11481, 12175)) pwm=None
+[grab] lowering, blind_turns=0
+[phase] elapsed_ms=3855 seq=82 from=turn to=lower duration_ms=15 ticks=Some((-11481, 12175)) pwm=None
+[arm] lower base=Some(2217) elbow=Some(1086) obstructed=false
+[grab] closing claw
+[phase] elapsed_ms=4237 seq=82 from=lower to=clamp duration_ms=381 ticks=Some((-11480, 12175)) pwm=None
+[evidence] seq=132 label=lowered request_ms=88 delivered_ms=125
+[evidence] seq=144 label=closing request_ms=238 delivered_ms=246
+[grab] PRAD stall early-held (504ms, pulse Some(957)) -> lifting
+[grab] lifting
+[arm] verified hold target=38.0 deg
+[phase] elapsed_ms=4749 seq=82 from=clamp to=lift duration_ms=512 ticks=Some((-11480, 12175)) pwm=None
+[bucket] ball cleared floor -> parallel lift & bucket search
+[phase] elapsed_ms=5103 seq=82 from=lift to=bucket_find duration_ms=354 ticks=Some((-11480, 12175)) pwm=None
+[time] frame=210 capture=32.4 ms [bucket]
+[FPS] 25.03 avg: 23.57 (40.0ms, control=7.6ms)
+[arm] claw blocked at 62° (pulse 960, close target 40°) -> ball held
+[grab] stage=lift_check parallel=true verdict=Held { pulse: 960 }
+[map] grab ball=2 held=true
+[carry] area=0.000 blocked=false release_check=false verdict=Held { pulse: 960 }
+[planner] kind=Bucket previous=None target=Some(1) reason=nearest quality=Good
+[bucket] confirmed (fast=false map=false), area=0.084 -> approach
+[phase] elapsed_ms=5633 seq=221 from=bucket_find to=bucket_approach duration_ms=530 ticks=Some((-11480, 12174)) pwm=None
+[carry] area=0.084 blocked=false release_check=false verdict=Held { pulse: 960 }
+[carry] area=0.091 blocked=false release_check=false verdict=Held { pulse: 959 }
+[carry] area=0.105 blocked=false release_check=false verdict=Held { pulse: 974 }
+[time] frame=240 capture=19.8 ms [bucket]
+[FPS] 19.28 avg: 24.92 (51.9ms, control=32.1ms)
+[carry] area=0.126 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.157 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.187 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.210 blocked=false release_check=false verdict=Held { pulse: 976 }
+[time] frame=270 capture=19.8 ms [bucket]
+[FPS] 32.00 avg: 26.25 (31.3ms, control=11.4ms)
+[carry] area=0.245 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.296 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.376 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.508 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.627 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.753 blocked=false release_check=false verdict=Held { pulse: 976 }
+[time] frame=300 capture=42.6 ms [bucket]
+[FPS] 19.34 avg: 25.85 (51.7ms, control=9.1ms)
+[carry] area=0.892 blocked=false release_check=false verdict=Held { pulse: 976 }
+[bucket] area=0.900 -> brake 350ms
+[phase] elapsed_ms=8836 seq=304 from=bucket_approach to=bucket_brake duration_ms=3203 ticks=Some((-32950, 31648)) pwm=None
+[carry] area=0.900 blocked=false release_check=true verdict=Held { pulse: 976 }
+[carry] area=0.891 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.879 blocked=false release_check=false verdict=Held { pulse: 976 }
+[phase] elapsed_ms=9323 seq=312 from=bucket_brake to=bucket_approach duration_ms=487 ticks=Some((-32950, 31648)) pwm=None
+[carry] area=0.678 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.879 blocked=false release_check=false verdict=Held { pulse: 976 }
+[carry] area=0.941 blocked=false release_check=false verdict=Held { pulse: 976 }
+[bucket] area=0.950 -> brake 350ms
+[phase] elapsed_ms=9811 seq=320 from=bucket_approach to=bucket_brake duration_ms=488 ticks=Some((-33511, 32332)) pwm=None
+[carry] area=0.950 blocked=false release_check=true verdict=Held { pulse: 976 }
+[bucket] deposit: braking done, released ball
+[map] release_command ball=Some(2) bucket=Some(1)
+[phase] elapsed_ms=9926 seq=322 from=bucket_brake to=deposit_release duration_ms=115 ticks=Some((-33584, 32368)) pwm=None
+[phase] elapsed_ms=10360 seq=322 from=deposit_release to=deposit_backoff duration_ms=433 ticks=Some((-33584, 32366)) pwm=None
+[bucket] deposit: backed off (dist=Nonemm), lowering arm clear of rim
+[hunt] deposit sequence complete count=1 elapsed_ms=11777
+[hunt] single deposit sequence complete, stopping
+[hunt] BRAKE and STOP requested after 496 iterations, releasing resources
+[hunt-summary] reason=deposit_limit elapsed_ms=11558 iterations=496 frames=197 last_seq=322 deposits=1 capture_errors=0 inference_errors=0 stale_brakes=0 encoder_failures=0 encoder_timeouts=0 resets=0 misses=0 drops=0
+[evidence] saved scene-68-stage.jpg
+[evidence] saved scene-82-confirm.jpg
+[evidence] saved scene-132-lowered.jpg
+[evidence] saved scene-144-closing.jpg
+[evidence] saved scene-208-lift.jpg
+[encoder-summary] max_us=3772 slow_ok=0 failures=0 timeouts=0
+[hunt] controller cleanup complete
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+[field] exit_code=0

@@ -1,0 +1,169 @@
+--- a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
+@@ -22,7 +22,7 @@
+         host::dwc2,
+     },
+ };
+-use starry_vm::{VmMutPtr, vm_write_slice};
++use starry_vm::{VmMutPtr, VmPtr, vm_write_slice};
+ use tock_registers::interfaces::Writeable;
+ 
+ use crate::pseudofs::DeviceOps;
+@@ -65,7 +65,53 @@
+ pub const CVI_CAMERA_IOCTL_GET_INFO: u32 = 2;
+ pub const CVI_CAMERA_IOCTL_GET_FRAME: u32 = 3;
+ pub const CVI_CAMERA_IOCTL_GET_YUV_FRAME: u32 = 4;
++pub const CVI_CAMERA_IOCTL_SET_EXP_FIX: u32 = 5;
++pub const CVI_CAMERA_IOCTL_SET_UVC_CTRL: u32 = 6;
+ pub const CVI_CAMERA_IOCTL_GET_DIAG: u32 = 7;
++
++#[repr(C)]
++#[derive(Clone, Copy, Default, bytemuck::AnyBitPattern)]
++struct CameraUvcCtrl {
++    exp_lock: u8,
++    wb_lock: u8,
++    ae_priority: u8,
++    _reserved: u8,
++    exposure_100us: u32,
++    gain: u16,
++    wb_temp_k: u16,
++    brightness: u16,
++    power_line_freq: u8,
++    _pad: u8,
++}
++
++const _: () = assert!(size_of::<CameraUvcCtrl>() == 16);
++
++impl CameraUvcCtrl {
++    fn tuning(self) -> uvc::UvcImageTuning {
++        let exposure = if self.exposure_100us == 0 {
++            80
++        } else {
++            self.exposure_100us
++        };
++        uvc::UvcImageTuning {
++            brightness: Some(if self.brightness == 0 {
++                96
++            } else {
++                self.brightness
++            }),
++            gain: (self.gain != 0).then_some(self.gain),
++            exposure_time_100us: (self.exp_lock != 0).then_some(exposure),
++            white_balance_temp_k: (self.wb_lock != 0).then_some(self.wb_temp_k),
++            ae_priority: Some(u8::from(self.ae_priority == 1)),
++            power_line_freq: Some(match self.power_line_freq {
++                2 => 2,
++                3 => 0,
++                _ => 1,
++            }),
++            ..Default::default()
++        }
++    }
++}
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -117,6 +163,7 @@
+ 
+ #[derive(Default)]
+ struct UsbCameraState {
++    tune: uvc::UvcImageTuning,
+     diag: CameraDiag,
+     yuv_requests: u64,
+     /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
+@@ -203,6 +250,25 @@
+ }
+ 
+ impl UsbCameraState {
++    fn record_controls(&mut self, applied: uvc::UvcAppliedControls) {
++        self.diag.ctrl_flags = applied.flags;
++        self.diag.cur_exposure_100us = applied.exposure_100us;
++        if self.tune.white_balance_temp_k == Some(0) && applied.white_balance_temp_k != 0 {
++            self.tune.white_balance_temp_k = Some(applied.white_balance_temp_k);
++        }
++    }
++
++    fn configure(&mut self, ctrl: CameraUvcCtrl) -> usize {
++        self.tune = ctrl.tuning();
++        let applied = self
++            .session
++            .as_mut()
++            .map(|session| session.apply_tuning(&self.tune))
++            .unwrap_or_default();
++        self.record_controls(applied);
++        usize::from(applied.flags)
++    }
++
+     /// 板级平台初始化（幂等，仅首次执行）。
+     fn platform_init_once(&mut self) -> VfsResult<()> {
+         if self.platform_inited {
+@@ -250,11 +316,7 @@
+         uvc::set_preferred_frame_size(0, 0);
+         uvc::set_preferred_frame_interval(333_333);
+ 
+-        let tune = uvc::UvcImageTuning {
+-            brightness: Some(96),
+-            ..uvc::UvcImageTuning::default()
+-        };
+-        match UvcSession::open(&tune) {
++        match UvcSession::open(&self.tune) {
+             Ok(s) => {
+                 let sel = s.selection();
+                 info!(
+@@ -266,6 +328,7 @@
+                     sel.frame_interval,
+                     sel.alt_setting,
+                 );
++                self.record_controls(s.applied_controls());
+                 self.session = Some(s);
+                 Ok(())
+             }
+@@ -297,10 +360,12 @@
+             self.ensure_initialized()?;
+             let session = self.session.as_mut().ok_or(AxError::BadState)?;
+             let res = session.capture_recovering();
+-            self.diag.uvc_recoveries = self
+-                .diag
+-                .uvc_recoveries
+-                .saturating_add(session.take_rearms());
++            let rearms = session.take_rearms();
++            self.diag.uvc_recoveries = self.diag.uvc_recoveries.saturating_add(rearms);
++            if rearms != 0 && res.is_ok() {
++                let applied = session.apply_tuning(&self.tune);
++                self.record_controls(applied);
++            }
+             match res {
+                 Ok(jpeg) => {
+                     let n = jpeg.len();
+@@ -368,8 +433,11 @@
+ impl CviCamera {
+     pub fn new() -> Self {
+         Self {
+-            state: Mutex::new(UsbCameraState::default()),
+             profile: Mutex::new(FrameProfile::default()),
++            state: Mutex::new(UsbCameraState {
++                tune: CameraUvcCtrl::default().tuning(),
++                ..Default::default()
++            }),
+         }
+     }
+ }
+@@ -421,6 +489,18 @@
+                 }
+                 result
+             }
++            CVI_CAMERA_IOCTL_SET_EXP_FIX => {
++                let enabled = u8::from(arg != 0);
++                Ok(self.state.lock().configure(CameraUvcCtrl {
++                    exp_lock: enabled,
++                    wb_lock: enabled,
++                    ..Default::default()
++                }))
++            }
++            CVI_CAMERA_IOCTL_SET_UVC_CTRL => {
++                let ctrl = (arg as *const CameraUvcCtrl).vm_read()?;
++                Ok(self.state.lock().configure(ctrl))
++            }
+             CVI_CAMERA_IOCTL_GET_DIAG => {
+                 let diag = self.state.lock().diag;
+                 (arg as *mut CameraDiag).vm_write(diag)?;

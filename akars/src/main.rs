@@ -19,6 +19,7 @@ struct Cli {
     motor: String,
     arm: String,
     frames: Option<u64>,
+    stop_after_deposits: Option<u8>,
     classes: i32,
     conf: f32,
     iou: f32,
@@ -115,6 +116,10 @@ struct EncoderProbeCli {
 enum Command {
     Hunt(Cli),
     MapObserve(Cli),
+    #[cfg(feature = "imaging")]
+    GripCal(PathBuf, PathBuf, PathBuf),
+    LagLink,
+    LagTurn(PathBuf, PathBuf, akars::lag_cal::Sweep),
     MapCheck(PathBuf),
     CameraWarm(CameraWarmCli),
     #[cfg(feature = "web")]
@@ -137,6 +142,7 @@ impl Default for Cli {
             motor: "/dev/ttyS1".to_string(),
             arm: "/dev/ttyS2".to_string(),
             frames: None,
+            stop_after_deposits: None,
             classes: 1,
             conf: 0.5,
             iou: 0.5,
@@ -229,10 +235,11 @@ fn main() {
     match command {
         Command::MapCheck(path) => match config::checked(&path) {
             Ok(cfg) if cfg.mapping() => eprintln!(
-                "[map] observe_only={} calibrated={} smart_ready={}",
+                "[map] observe_only={} calibrated={} smart_ready={} assist_ready={}",
                 cfg.world_map.observe_only,
                 cfg.localization.calibrated && cfg.camera.calibrated,
-                cfg.smart()
+                cfg.smart(),
+                cfg.assist()
             ),
             other => {
                 eprintln!(
@@ -242,6 +249,29 @@ fn main() {
                 std::process::exit(2);
             }
         },
+        #[cfg(feature = "imaging")]
+        Command::GripCal(model, profile, folder) => {
+            install_signal_handlers();
+            akars::robot::watch_lag_disconnect();
+            if let Err(error) = akars::robot::grip_cal::run(&model, &profile, &folder) {
+                eprintln!("[grip] {error}");
+                std::process::exit(1);
+            }
+        }
+        Command::LagLink => {
+            if let Err(error) = akars::lag_cal::probe_link() {
+                eprintln!("[lag] {error}");
+                std::process::exit(1);
+            }
+        }
+        Command::LagTurn(model, profile, sweep) => {
+            install_signal_handlers();
+            akars::robot::watch_lag_disconnect();
+            if let Err(error) = akars::lag_cal::run(&model, &profile, sweep) {
+                eprintln!("[lag] aborted: {error}");
+                std::process::exit(1);
+            }
+        }
         Command::MapObserve(cli) => {
             install_signal_handlers();
             if let Err(error) = run_map_observe(cli) {
@@ -761,19 +791,40 @@ fn print_motortest_usage() {
     );
 }
 
+fn log_run_settings(mode: &str, cli: &Cli, cfg: &config::Config) {
+    eprintln!(
+        "[run] mode={mode} pid={} config={} model={} camera={} motor={} conf={:.3} iou={:.3} mapping={} assist={} smart={} frame_delay_ms={}",
+        std::process::id(),
+        cli.config.display(),
+        cli.model.display(),
+        cli.camera,
+        cli.motor,
+        cli.conf,
+        cli.iou,
+        cfg.mapping(),
+        cfg.assist(),
+        cfg.smart(),
+        cfg.localization.frame_delay_ms
+    );
+}
+
 fn run_map_observe(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::checked(&cli.config)?;
     if !cfg.mapping() {
         return Err("map-observe needs an enabled mapping profile".into());
     }
+    log_run_settings("map-observe", &cli, &cfg);
     config::init(cfg);
     let frame_count = cli.frames.unwrap_or(200);
     if !(1..=100000).contains(&frame_count) {
         return Err("expected 1..100000 frames".into());
     }
-    let camera = UsbCamera::open(&cli.camera)?;
-    let model = open_model(&cli.model)?;
-    let encoders = akars::motor::EncoderReader::open(&cli.motor)?;
+    let camera = UsbCamera::open(&cli.camera)
+        .map_err(|error| format!("open camera {}: {error}", cli.camera))?;
+    let model = open_model(&cli.model)
+        .map_err(|error| format!("open model {}: {error}", cli.model.display()))?;
+    let encoders = akars::motor::EncoderReader::open(&cli.motor)
+        .map_err(|error| format!("open encoder {}: {error}", cli.motor))?;
     let inference = InferenceConfig {
         classes_num: cli.classes,
         confidence_threshold: cli.conf,
@@ -829,13 +880,20 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
             std::process::exit(2);
         }
     };
-    if cfg.world_map.enabled && !cfg.world_map.observe_only && !cfg.smart() {
+    if cfg.world_map.enabled && !cfg.world_map.observe_only && !cfg.map_control() {
         eprintln!(
-            "[map] smart mode needs validated wheel and camera calibration and grab verification"
+            "[map] control requires grab verification, full navigation also requires wheel and camera calibration"
         );
         std::process::exit(2);
     }
+    if cli.stop_after_deposits.is_some()
+        && (!cfg.bucket.chase_bucket || std::env::var_os("AKARS_NO_BUCKET").is_some())
+    {
+        eprintln!("[hunt] --stop-after-deposits requires bucket tracking");
+        std::process::exit(2);
+    }
     eprintln!("[config] loaded {}", cli.config.display());
+    log_run_settings("hunt", &cli, &cfg);
     config::init(cfg);
     let cfg_ms = cfg_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -952,6 +1010,7 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
     }
 
     let robot_config = RobotConfig {
+        stop_after_deposits: cli.stop_after_deposits,
         inference: InferenceConfig {
             classes_num: cli.classes,
             confidence_threshold: cli.conf,
@@ -1171,9 +1230,47 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             Ok(Command::MapCheck(path.into()))
         }
+        #[cfg(feature = "imaging")]
+        Some("grip-cal") => {
+            args.next();
+            let usage = "grip-cal needs model, profile, and output directory (use launcher 16)";
+            let model = args.next().ok_or(usage)?;
+            let profile = args.next().ok_or(usage)?;
+            let folder = args.next().ok_or(usage)?;
+            if args.next().is_some() {
+                return Err(usage.into());
+            }
+            Ok(Command::GripCal(model.into(), profile.into(), folder.into()))
+        }
+        Some("lag-link") => {
+            args.next();
+            if args.next().is_some() {
+                return Err("lag-link takes no arguments".into());
+            }
+            Ok(Command::LagLink)
+        }
+        Some("lag-turn") => {
+            args.next();
+            let model = args.next().ok_or("lag-turn requires a model")?;
+            let profile = args.next().ok_or("lag-turn requires a profile")?;
+            let sweep = match args.next().as_deref() {
+                Some("left") => akars::lag_cal::Sweep::Left,
+                Some("right") => akars::lag_cal::Sweep::Right,
+                Some("verify") => akars::lag_cal::Sweep::Verify,
+                _ => return Err("lag-turn requires left, right or verify".into()),
+            };
+            if args.next().as_deref() != Some("--drive") || args.next().is_some() {
+                return Err("lag-turn requires explicit --drive".into());
+            }
+            Ok(Command::LagTurn(model.into(), profile.into(), sweep))
+        }
         Some("map-observe") => {
             args.next();
-            parse_hunt_cli(args).map(Command::MapObserve)
+            let cli = parse_hunt_cli(args)?;
+            if cli.stop_after_deposits.is_some() {
+                return Err("--stop-after-deposits applies only to hunt".into());
+            }
+            Ok(Command::MapObserve(cli))
         }
         Some("camera-warm") => {
             args.next();
@@ -1388,6 +1485,19 @@ fn parse_hunt_cli(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             "--camera" => cli.camera = take_value(&mut args, "--camera")?,
             "--motor" => cli.motor = take_value(&mut args, "--motor")?,
             "--arm" => cli.arm = take_value(&mut args, "--arm")?,
+            "--stop-after-deposits" => {
+                if cli.stop_after_deposits.is_some() {
+                    return Err("duplicate --stop-after-deposits".into());
+                }
+                let limit = take_value(&mut args, "--stop-after-deposits")?;
+                cli.stop_after_deposits = Some(
+                    limit
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|number| (1..=10).contains(number))
+                        .ok_or("--stop-after-deposits expects 1..10")?,
+                );
+            }
             "--config" => cli.config = PathBuf::from(take_value(&mut args, "--config")?),
             "--frames" => {
                 cli.frames = Some(
@@ -1583,7 +1693,13 @@ fn take_value(
 }
 
 fn print_usage() {
+    eprintln!("  akars hunt <model.cvimodel> [--stop-after-deposits 1..10]");
     eprintln!("  akars map-check <profile.toml>\n  AKARS_MAP_TRACE=output.csv akars map-observe <model.cvimodel> --config <profile.toml> [--frames N]");
+    #[cfg(feature = "imaging")]
+    eprintln!("  akars grip-cal <model> <profile> <folder>  (use PC launcher 16)");
+    eprintln!(
+        "  lag-turn drives the wheels. Use scripts/p01-auto-lag.ps1 with a supervised wired link."
+    );
     eprintln!(
         "Usage:\n  akars [hunt] <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--classes N] [--conf X] [--iou X]\n  akars camera-warm [--camera DEV] [--config PATH] [--prepare]\n  akars selfcheck <model.cvimodel> [--camera DEV] [--motor DEV] [--arm DEV] [--config PATH] [--frames N] [--soak-secs N] [--move-cal]\n  akars serve [--listen HOST:PORT] [--motor DEV] [--arm DEV] [--config PATH] [--mock]\n  akars detect <model.cvimodel> <image> [--out PATH] [--classes N] [--conf X] [--iou X]\n  akars capture [output.jpg] [--camera DEV] [--out PATH] [--warmup N] [--burst N] [--interval-ms MS] [--bucket] [--config PATH]\n  akars armtest <servo0> <servo1> <servo2> [--arm DEV] [--time MS] [--config PATH]\n  akars motortest [--motor DEV] [--speed N] [--config PATH]\n  akars encoder-probe [DEV] [--no-init] [--watch] [--samples N] [--interval MS]"
     );
@@ -1678,6 +1794,47 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn lag_turn_needs_fixed_mode_and_drive_flag() {
+        let parse = |args: &[&str]| parse_cli(args.iter().map(|arg| arg.to_string()));
+        assert!(matches!(parse(&["lag-link"]), Ok(Command::LagLink)));
+        assert!(parse(&["lag-link", "--drive"]).is_err());
+        for mode in ["left", "right", "verify"] {
+            assert!(parse(&["lag-turn", "model", "cfg", mode]).is_err());
+            assert!(matches!(
+                parse(&["lag-turn", "model", "cfg", mode, "--drive"]),
+                Ok(Command::LagTurn(..))
+            ));
+            assert!(
+                parse(&["lag-turn", "model", "cfg", mode, "--drive", "--speed", "50"]).is_err()
+            );
+        }
+        assert!(parse(&["lag-turn", "model", "cfg", "unknown", "--drive"]).is_err());
+    }
+
+    #[test]
+    fn field_deposit_limit_is_optional_bounded_and_hunt_only() {
+        let parse = |args: &[&str]| parse_cli(args.iter().map(|arg| arg.to_string()));
+        let option = "--stop-after-deposits";
+        let Command::Hunt(continuous) = parse(&["hunt", "model"]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(continuous.stop_after_deposits, None);
+        for count in [1, 2, 3, 10] {
+            let Command::Hunt(limited) =
+                parse(&["hunt", "model", option, &count.to_string()]).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(limited.stop_after_deposits, Some(count));
+        }
+        for value in ["", "0", "11", "-1", "1.5", "false"] {
+            assert!(parse(&["hunt", "model", option, value]).is_err());
+        }
+        assert!(parse(&["hunt", "model", option, "2", option, "3"]).is_err());
+        assert!(parse(&["map-observe", "model", option, "2"]).is_err());
+    }
 
     #[test]
     fn parses_bare_hunt_explicit_hunt_and_selfcheck_with_tty_s1_default() {

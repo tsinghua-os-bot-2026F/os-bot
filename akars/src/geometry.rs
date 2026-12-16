@@ -34,6 +34,11 @@ pub struct Pose {
 }
 
 impl Pose {
+    pub fn backed_mm(self, current: Point) -> f32 {
+        let (sin, cos) = self.heading.sin_cos();
+        (self.position.forward - current.forward) * cos + (self.position.left - current.left) * sin
+    }
+
     pub fn project(self, local: Point) -> Point {
         let (sin, cos) = self.heading.sin_cos();
         Point {

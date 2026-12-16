@@ -1,0 +1,128 @@
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B120--30.jpg (pre=95.97ms fwd=8.81ms post=1.24ms)
+  #0 class=0 score=0.739 box=(cx=208.3, cy=190.6, w=30.0, h=30.6)
+[detect] annotated image written to out-B120--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B120-0.jpg (pre=95.33ms fwd=8.72ms post=1.26ms)
+  #0 class=0 score=0.739 box=(cx=327.7, cy=191.0, w=32.9, h=29.9)
+[detect] annotated image written to out-B120-0.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B120-30.jpg (pre=96.49ms fwd=8.93ms post=1.23ms)
+  #0 class=0 score=0.739 box=(cx=455.3, cy=193.7, w=33.2, h=28.8)
+[detect] annotated image written to out-B120-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on B30--30.jpg (pre=96.21ms fwd=8.75ms post=1.03ms)
+[detect] annotated image written to out-B30--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B30-00.jpg (pre=96.85ms fwd=58.94ms post=1.25ms)
+  #0 class=0 score=0.913 box=(cx=325.3, cy=203.0, w=109.9, h=110.2)
+[detect] annotated image written to out-B30-00.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on B30-30.jpg (pre=95.54ms fwd=8.72ms post=1.03ms)
+[detect] annotated image written to out-B30-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B60--30.jpg (pre=96.03ms fwd=8.81ms post=1.25ms)
+  #0 class=0 score=0.827 box=(cx=80.0, cy=191.6, w=54.9, h=53.7)
+[detect] annotated image written to out-B60--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B60-0.jpg (pre=96.26ms fwd=8.75ms post=1.23ms)
+  #0 class=0 score=0.827 box=(cx=333.3, cy=194.5, w=63.6, h=59.7)
+[detect] annotated image written to out-B60-0.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on B60-30.jpg (pre=96.63ms fwd=9.22ms post=1.34ms)
+  #0 class=0 score=0.827 box=(cx=568.5, cy=197.6, w=57.0, h=53.8)
+[detect] annotated image written to out-B60-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 1 detection(s) on Bgood.jpg (pre=91.69ms fwd=8.84ms post=1.23ms)
+  #0 class=0 score=0.914 box=(cx=332.9, cy=177.9, w=564.3, h=349.9)
+[detect] annotated image written to out-Bgood.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K30--30.jpg (pre=94.89ms fwd=8.89ms post=1.03ms)
+[detect] annotated image written to out-K30--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K30-30.jpg (pre=95.21ms fwd=8.74ms post=1.03ms)
+[detect] annotated image written to out-K30-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K30.jpg (pre=97.31ms fwd=8.91ms post=1.04ms)
+[detect] annotated image written to out-K30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K60--30.jpg (pre=95.23ms fwd=8.73ms post=1.03ms)
+[detect] annotated image written to out-K60--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K60-30.jpg (pre=95.06ms fwd=8.81ms post=1.03ms)
+[detect] annotated image written to out-K60-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K60.jpg (pre=97.57ms fwd=8.88ms post=1.03ms)
+[detect] annotated image written to out-K60.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K90--30.jpg (pre=97.62ms fwd=8.81ms post=1.03ms)
+[detect] annotated image written to out-K90--30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K90-30.jpg (pre=95.98ms fwd=8.89ms post=1.03ms)
+[detect] annotated image written to out-K90-30.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on K90.jpg (pre=98.31ms fwd=53.70ms post=1.03ms)
+[detect] annotated image written to out-K90.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144
+version: 1.4.0
+[tpu] in=384x224 fmt=Yuv420Planar aligned=true outputs=6 classes=Some(1) out[0]=[1,64,7,12]:fmt=6:q=0.1870 out[1]=[1,1,7,12]:fmt=6:q=0.4730 out[2]=[1,64,14,24]:fmt=6:q=0.2867 out[3]=[1,1,14,24]:fmt=6:q=0.7830 out[4]=[1,64,56,96]:fmt=6:q=0.4082 out[5]=[1,1,56,96]:fmt=6:q=0.5210
+[detect] 0 detection(s) on Kmin.jpg (pre=91.51ms fwd=8.88ms post=1.04ms)
+[detect] annotated image written to out-Kmin.jpg
+tennis384-raw Build at 2026-12-12 10:05:41 For platform cv181x
+Max SharedMem size:774144

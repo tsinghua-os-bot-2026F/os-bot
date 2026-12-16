@@ -7,16 +7,55 @@ use std::{
     time::Instant,
 };
 
-struct Sample {
-    elapsed_us: u128,
-    sequence: u64,
-    state: &'static str,
-    capture_us: i64,
-    forward_us: i64,
-    age_us: u128,
-    area: f32,
-    lost: u64,
+#[derive(Default)]
+pub(crate) struct ControlSample {
+    pub sequence: u64,
+    pub state: &'static str,
+    pub capture_us: i64,
+    pub forward_us: i64,
+    pub age_us: u128,
+    pub area: f32,
+    pub balls: Option<usize>,
+    pub buckets: Option<usize>,
+    pub offset_px: Option<i32>,
+    pub grab_gate: bool,
+    pub guided: bool,
+    pub quality: crate::odometry::Quality,
+    pub alignment: Alignment,
+    pub guidance: crate::navigation::Guidance,
+    pub reason: &'static str,
+    pub target: u32,
+    pub pwm: Option<(i16, i16)>,
+    pub ticks: Option<(i32, i32)>,
+    pub encoder_age_us: Option<u128>,
+    pub encoder_failures: u64,
+    pub encoder_timeouts: u64,
+    pub v_mm_s: f32,
+    pub omega_rad_s: f32,
+    pub tracked_bucket_cx: Option<i32>,
+    pub tracked_bucket_area: Option<f32>,
+    pub stop_confirmed: Option<bool>,
+    pub raw_balls: Option<usize>,
+    pub best_ball: Option<f32>,
+    pub below_conf: Option<usize>,
+    pub in_bucket: Option<usize>,
+    pub field_action: &'static str,
+    pub visual_age_ms: Option<u64>,
 }
+
+struct Cell<T>(Option<T>);
+
+impl<T: std::fmt::Display> std::fmt::Display for Cell<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(value) => value.fmt(formatter),
+            None => Ok(()),
+        }
+    }
+}
+
+type Sample = (u128, ControlSample, u64);
+
 pub(crate) struct Trace {
     start: Instant,
     sender: Option<SyncSender<Sample>>,
@@ -38,28 +77,64 @@ impl Trace {
         let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(path)?);
         writeln!(
             file,
-            "elapsed_us,sequence,state,capture_us,forward_us,age_us,area,dropped_rows"
+            concat!(
+                "elapsed_us,sequence,state,capture_us,forward_us,age_us,area,dropped_rows,",
+                "balls,buckets,offset_px,grab_gate,guided,quality,alignment,guidance,reason,target,",
+                "left_pwm,right_pwm,left_ticks,right_ticks,encoder_age_us,encoder_failures,",
+                "encoder_timeouts,v_mm_s,omega_rad_s,tracked_bucket_cx,tracked_bucket_area,stop_confirmed,",
+                "raw_balls,best_ball,below_conf,in_bucket,field_action,visual_age_ms"
+            )
         )?;
+        file.flush()?;
         let (sender, receiver) = sync_channel::<Sample>(128);
         let writer = std::thread::Builder::new()
             .name("trace".into())
             .spawn(move || {
                 let mut previous = "";
-                for row in receiver {
+                let mut pending = 0;
+                for (elapsed_us, row, lost) in receiver {
                     writeln!(
                         file,
-                        "{},{},{},{},{},{},{:.5},{}",
-                        row.elapsed_us,
+                        "{elapsed_us},{},{},{},{},{},{:.5},{lost},{},{},{},{},{},{:?},{:?},{},{},{},{},{},{},{},{},{},{},{:.1},{:.3},{},{},{},{},{},{},{},{},{}",
                         row.sequence,
                         row.state,
                         row.capture_us,
                         row.forward_us,
                         row.age_us,
                         row.area,
-                        row.lost
+                        Cell(row.balls),
+                        Cell(row.buckets),
+                        Cell(row.offset_px),
+                        row.grab_gate,
+                        row.guided,
+                        row.quality,
+                        row.alignment,
+                        row.guidance,
+                        row.reason,
+                        row.target,
+                        Cell(row.pwm.map(|pair| pair.0)),
+                        Cell(row.pwm.map(|pair| pair.1)),
+                        Cell(row.ticks.map(|pair| pair.0)),
+                        Cell(row.ticks.map(|pair| pair.1)),
+                        Cell(row.encoder_age_us),
+                        row.encoder_failures,
+                        row.encoder_timeouts,
+                        row.v_mm_s,
+                        row.omega_rad_s,
+                        Cell(row.tracked_bucket_cx),
+                        Cell(row.tracked_bucket_area),
+                        Cell(row.stop_confirmed),
+                        Cell(row.raw_balls),
+                        Cell(row.best_ball),
+                        Cell(row.below_conf),
+                        Cell(row.in_bucket),
+                        row.field_action,
+                        Cell(row.visual_age_ms)
                     )?;
-                    if row.state != previous {
+                    pending += 1;
+                    if row.state != previous || pending == 12 {
                         file.flush()?;
+                        pending = 0;
                         previous = row.state;
                     }
                 }
@@ -72,25 +147,8 @@ impl Trace {
             lost: 0,
         })
     }
-    pub(crate) fn sample(
-        &mut self,
-        sequence: u64,
-        state: &'static str,
-        capture_us: i64,
-        forward_us: i64,
-        age_us: u128,
-        area: f32,
-    ) {
-        let sample = Sample {
-            elapsed_us: self.start.elapsed().as_micros(),
-            sequence,
-            state,
-            capture_us,
-            forward_us,
-            age_us,
-            area,
-            lost: self.lost,
-        };
+    pub(crate) fn sample(&mut self, row: ControlSample) {
+        let sample = (self.start.elapsed().as_micros(), row, self.lost);
         if self.sender.as_ref().unwrap().try_send(sample).is_err() {
             self.lost = self.lost.saturating_add(1);
         }
@@ -115,6 +173,8 @@ use crate::{
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FrameTiming {
+    pub encoder_at_us: u128,
+    pub midpoint_us: u128,
     pub capture_us: u128,
     pub encoder_us: u128,
     pub encoder_gap_us: u128,
@@ -127,7 +187,7 @@ impl FrameTiming {
     fn append(&self, writer: &mut impl Write, alignment: Alignment) -> io::Result<()> {
         writeln!(
             writer,
-            ",{alignment:?},{},{},{},{},{},{},{},{}",
+            ",{alignment:?},{},{},{},{},{},{},{},{},{},{}",
             self.capture_us,
             self.encoder_us,
             self.encoder_gap_us,
@@ -135,7 +195,9 @@ impl FrameTiming {
             self.inference.forward_us,
             self.inference.postprocess_us,
             self.bucket_us,
-            self.age_us
+            self.age_us,
+            self.encoder_at_us,
+            self.midpoint_us
         )
     }
 }
@@ -151,7 +213,7 @@ impl FieldSamples {
             return Ok(None);
         };
         let mut file = BufWriter::new(OpenOptions::new().create_new(true).write(true).open(path)?);
-        writeln!(file,"sequence,left_ticks,right_ticks,image_width,image_height,kind,source,cx,cy,width,height,score,id,range_mm,bearing_deg,forward_mm,left_mm,alignment,capture_us,encoder_us,encoder_gap_us,preprocess_us,forward_us,postprocess_us,bucket_us,age_us")?;
+        writeln!(file,"sequence,left_ticks,right_ticks,image_width,image_height,kind,source,cx,cy,width,height,score,id,range_mm,bearing_deg,forward_mm,left_mm,alignment,capture_us,encoder_us,encoder_gap_us,preprocess_us,forward_us,postprocess_us,bucket_us,age_us,encoder_at_us,midpoint_us")?;
         Ok(Some(Self {
             writer: file,
             pending_frames: 0,
@@ -251,6 +313,10 @@ struct Snapshot {
     alignment: Alignment,
     path: f32,
     reset: u32,
+    reset_cause: crate::odometry::ResetCause,
+    heading_locks: u32,
+    contact_loops: u32,
+    route_solves: u32,
     world: WorldMap,
     target: u32,
     reason: &'static str,
@@ -278,6 +344,7 @@ pub(crate) struct MapTrace {
         u32,
         crate::odometry::Quality,
         Alignment,
+        crate::navigation::Guidance,
     )>,
     sender: Option<SyncSender<Snapshot>>,
     worker: Option<JoinHandle<io::Result<()>>>,
@@ -294,7 +361,7 @@ impl MapTrace {
 
     fn open(path: &Path) -> io::Result<Self> {
         let mut file = BufWriter::new(OpenOptions::new().create_new(true).write(true).open(path)?);
-        writeln!(file,"ms,phase,x,y,heading,quality,path_mm,epoch,target,reason,bearing,fov,yaw,error_mm,switches,misses,drops,releases,sectors,guidance,lost,frames,corrections,pending,carried,alignment,objects")?;
+        writeln!(file,"ms,phase,x,y,heading,quality,path_mm,epoch,target,reason,bearing,fov,yaw,error_mm,switches,misses,drops,releases,sectors,guidance,lost,frames,corrections,pending,carried,alignment,objects,reset_cause,heading_locks,contact_loops,route_solves")?;
         let (sender, receiver) = sync_channel::<Snapshot>(12);
         let worker=std::thread::Builder::new().name("world-log".into()).spawn(move||{
             let mut buffered = 0u8;
@@ -310,7 +377,7 @@ impl MapTrace {
                     write!(file,"{}:{:?}:{:.1}:{:.1}:{:.2}:{:?}:{:.1}:{:.1}:{}:{:.1}|",object.id,object.kind,object.position.forward,
                         object.position.left,object.confidence,object.state,range,angle.to_degrees(),u8::from(object.visible()),object.error_mm)?;
                 }
-                writeln!(file)?;
+                writeln!(file,",{:?},{},{},{}", row.reset_cause, row.heading_locks, row.contact_loops, row.route_solves)?;
                 buffered = buffered.saturating_add(1);
                 if buffered >= 10
                     || last_flush.elapsed() >= std::time::Duration::from_millis(800)
@@ -337,17 +404,25 @@ impl MapTrace {
         let target = spatial.target.map_or(0, |target| target.id);
         if self
             .last
-            .is_some_and(|(time, old, id, quality, alignment)| {
+            .is_some_and(|(time, old, id, quality, alignment, guidance)| {
                 old == phase
                     && id == target
                     && quality == spatial.quality
                     && alignment == spatial.alignment
+                    && guidance == spatial.guidance
                     && now.duration_since(time).as_millis() < 90
             })
         {
             return;
         }
-        self.last = Some((now, phase, target, spatial.quality, spatial.alignment));
+        self.last = Some((
+            now,
+            phase,
+            target,
+            spatial.quality,
+            spatial.alignment,
+            spatial.guidance,
+        ));
         let row = self.snapshot(phase, spatial, cfg);
         if self.sender.as_ref().unwrap().try_send(row).is_err() {
             self.lost += 1;
@@ -365,6 +440,10 @@ impl MapTrace {
             alignment: spatial.alignment,
             path: spatial.local.path_mm,
             reset: spatial.local.resets,
+            reset_cause: spatial.local.last_reset,
+            heading_locks: spatial.heading_locks,
+            contact_loops: spatial.contact_loops,
+            route_solves: spatial.plan.route_solves(),
             world: spatial.world,
             target: spatial.target.map_or(0, |target| target.id),
             reason: spatial.reason,
@@ -497,14 +576,14 @@ mod tests {
         drop(samples);
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text.lines().count(), 3);
-        assert!(text.lines().all(|line| line.split(',').count() == 26));
+        assert!(text.lines().all(|line| line.split(',').count() == 28));
         assert!(text
             .lines()
             .take(2)
             .all(|line| line.starts_with("11,-740,2,640,360,")));
         assert_eq!(
             text.lines().last().unwrap(),
-            "12,,,640,360,EncoderError,,,,,,,,,,,,EncoderError,0,15021,0,0,0,0,0,0"
+            "12,,,640,360,EncoderError,,,,,,,,,,,,EncoderError,0,15021,0,0,0,0,0,0,0,0"
         );
         std::fs::remove_file(path).unwrap();
     }
@@ -559,11 +638,45 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("akars-trace-test-{}.csv", std::process::id()));
         let mut trace = Trace::open(&path).unwrap();
-        trace.sample(17, "brake", 12, 19, 40, 0.5);
+        trace.sample(ControlSample {
+            sequence: 17,
+            state: "brake",
+            capture_us: 12,
+            forward_us: 19,
+            age_us: 40,
+            area: 0.5,
+            balls: Some(0),
+            buckets: Some(1),
+            guidance: crate::navigation::Guidance::Arc(-10, 20),
+            reason: "bucket_detour",
+            pwm: Some((-11, 22)),
+            ticks: Some((42, -7)),
+            encoder_age_us: Some(1200),
+            tracked_bucket_cx: Some(315),
+            tracked_bucket_area: Some(0.25),
+            stop_confirmed: Some(false),
+            ..Default::default()
+        });
+        trace.sample(ControlSample {
+            state: "camera_error",
+            ..Default::default()
+        });
         drop(trace);
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .contains(",17,brake,12,19,40,0.50000,0"));
+        let output = std::fs::read_to_string(&path).unwrap();
+        let mut lines = output.lines();
+        let header = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let first = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        let error = lines.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(first.len(), header.len());
+        assert_eq!(error.len(), header.len());
+        assert_eq!(first[1..8].join(","), "17,brake,12,19,40,0.50000,0");
+        assert_eq!(&first[8..11], &["0", "1", ""]);
+        assert_eq!(&first[15..17], &["Arc(-10/20)", "bucket_detour"]);
+        assert_eq!(&first[18..23], &["-11", "22", "42", "-7", "1200"]);
+        assert_eq!(&first[27..30], &["315", "0.25", "false"]);
+        assert_eq!(&error[8..11], &["", "", ""]);
+        assert_eq!(&error[18..23], &["", "", "", "", ""]);
+        assert!(lines.next().is_none());
         assert!(Trace::open(&path).is_err());
         std::fs::remove_file(path).unwrap();
     }

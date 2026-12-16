@@ -1,0 +1,169 @@
+from pathlib import Path
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+sys.path.insert(0, str(ROOT / "card-tools"))
+import stage
+from stage import copy, debug, digest, extract, require, run
+from wired import environment, TREE_SHA
+
+BUILD = HERE / "build"
+RELEASE = HERE / "release"
+DEPLOYED = {
+    "akars": "93dfedce4390cdb0cbc4629e7877f09d39adc8e1eee8380d86a7287718051e4b",
+    "06-p0.toml": "c9728abf554c7eda6505797b5eebc814235a6f5163eabb816a409fa40d0f091a",
+}
+MODEL = "tennis384-raw.cvimodel"
+MARKER = "root/aka00-race-p0"
+BASE = "3cbff0279a1a6bb3a1999dbdeabc44885ebe51a5c8b928d24d1b71e5193b798d"
+BOOT = ("starryos.uimg", "boot.sd", "fip.bin", "aka-00-sg2002.dtb", "boot_cmd.txt")
+FILES = (*BOOT, "rootfs.img", "akars", "akars.toml", "race.json")
+
+
+def tools(read_only=False):
+    environment()
+    required = ["debugfs", "e2fsck", "mcopy", "mdir"]
+    if not read_only:
+        required.extend(["fsck.fat", "mkimage", "dumpimage", "fdtget"])
+    for name in required:
+        require(shutil.which(name), f"缺少 {name}")
+
+
+def validate_config(path):
+    config = tomllib.loads(path.read_text())
+    require(config["bucket"]["stop_after_deposit"] and config["bucket"]["chase_bucket"]
+            and config["bucket"]["bucket_color"] == "red" and config["arm"]["grab_verify"]
+            and config["world_map"]["assist_only"] and not config["world_map"]["observe_only"],
+            "P0 单球控制配置异常")
+    require(config["localization"]["frame_delay_ms"] == 59, "当前版本要求已验证的 59 ms 标定")
+
+
+def check_kernel(kernel):
+    run("bash", ROOT / "workstream-c/verify-fit.sh", kernel)
+    run(sys.executable, "-IB", ROOT / "workstream-c/verify/check_hybrid.py", kernel)
+    data = kernel.read_bytes()
+    for token in (b"AKA00 RACE P0", b"mode=poll-single", b"SDHCI FIFO timeout",
+                  b"cvi-camera jpu-v3-", (HERE / "init.sh").read_bytes()):
+        require(token in data, f"缺少内核特征 {token[:22]!r}")
+    for token in (b"wired12", b"aka00_eth", b"aka00_wifi_boot", b"SDIO1 HW init",
+                  b"wlan0 device registered", b"STARRY_GROUPED_AUTORUN_INIT", b"aka00-wired"):
+        require(token not in data, f"检测到调试功能 {token!r}")
+
+
+def check_rootfs(image, package):
+    run("e2fsck", "-fn", image)
+    stage.check_root(image)
+    stage.verify_offline(image)
+    for name in ("etc/init.d/aka00-wired", "root/warmup.sh", "root/.ash_history"):
+        require("File not found" in debug(image, "stat /" + name), f"残留文件 {name}")
+    for target in ("/bin/sh", "/usr/bin/timeout", "/bin/sync", "/bin/mv",
+                   "/bin/sleep", "/bin/cat"):
+        require('busybox"' in debug(image, "stat " + target), f"缺少 BusyBox 命令 {target}")
+    with tempfile.TemporaryDirectory() as directory:
+        check = Path(directory) / "data"
+        for name, expected in (("root/akars", package / "akars"),
+                               ("root/akars.toml", package / "akars.toml"),
+                               ("usr/bin/chenlongos-init", HERE / "save.sh"),
+                               (MARKER, package / "race.json")):
+            require(extract(image, name, check) and digest(check) == digest(expected), f"文件不匹配 {name}")
+        require(extract(image, "root/" + MODEL, check) and
+                digest(check) == (ROOT / "kernel/src/boot/model.sha256").read_text().split()[0],
+                "后备模型校验失败")
+    require("Mode:  0755" in debug(image, "stat /root/akars"), "akars 不可执行")
+
+
+def package_rootfs(package, work):
+    rootfs = package / "rootfs.img"
+    source = ROOT / "aka00-rootfs.img"
+    require(digest(source) == BASE, "本地离线根分区已变化，请先核对基线")
+    copy(source, rootfs)
+    run("e2fsck", "-fn", rootfs)
+    stage.verify_offline(rootfs)
+    stage.replace_files(rootfs, {
+        "root/akars": package / "akars",
+        "root/akars.toml": package / "akars.toml",
+        "usr/bin/chenlongos-init": HERE / "save.sh",
+    }, work)
+    copy(package / "race.json", work / "marker")
+    commands = []
+    for name in ("root/.ash_history", "root/akars-boot.log", "root/akars-boot.prev.log",
+                 "root/log-crawl1.txt", "root/akars.toml.bak", "root/active.cvimodel",
+                 "run/akars.log", "run/sync-daemon.pid"):
+        if "File not found" not in debug(rootfs, "stat /" + name):
+            commands.append("rm /" + name)
+    commands += ["symlink /root/active.cvimodel " + MODEL, "write marker /" + MARKER,
+                 "set_inode_field /" + MARKER + " mode 0100644"]
+    run("debugfs", "-w", "-f", "/dev/stdin", rootfs, cwd=work,
+        input=("\n".join(commands) + "\n").encode())
+    require(f'Fast link dest: "{MODEL}"' in debug(rootfs, "stat /root/active.cvimodel"), "模型链接错误")
+    run("e2fsck", "-fy", rootfs, accepted=(0, 1))
+    check_rootfs(rootfs, package)
+
+
+def validate(package=RELEASE):
+    expected = (package / "SHA256SUMS").read_text().splitlines()
+    require(expected == [digest(package / name) + "  " + name for name in FILES], "比赛包校验失败")
+    require(digest(package / "fip.bin") == stage.VENDOR_FIP and
+            digest(package / "aka-00-sg2002.dtb") == TREE_SHA, "Boot 固件与本车不匹配")
+    validate_config(package / "akars.toml")
+    meta = json.loads((package / "race.json").read_text())
+    require(meta["sha256"] == {name: digest(package / name) for name in (*BOOT, "akars", "akars.toml")},
+            "比赛卡版本记录与实际文件不一致")
+    check_kernel(package / "starryos.uimg")
+    with tempfile.TemporaryDirectory() as directory:
+        fit = stage.vendor_boot(Path(directory), package / "starryos.uimg",
+                                package / "aka-00-sg2002.dtb")
+        require(digest(fit) == digest(package / "boot.sd"), "boot.sd 与比赛内核不匹配")
+    check_rootfs(package / "rootfs.img", package)
+    print("比赛包校验完成，SG2002，P0 单球，59 ms，上电自动启动，无 SSH。")
+
+
+def build(deployed=False):
+    tools()
+    app = ROOT / "akars/target/round6/p0-p1" if deployed else BUILD / "app"
+    expected = DEPLOYED if deployed else {line.split()[1]: line.split()[0]
+                                        for line in (app / "SHA256SUMS").read_text().splitlines()}
+    board = BUILD / "race"
+    kernel = board / "starryos.uimg"
+    require((board / "SHA256SUMS").read_text().strip() == digest(kernel) + "  starryos.uimg",
+            "内核构建校验失败")
+    validate_config(app / "06-p0.toml")
+    check_kernel(kernel)
+    run("sh", "-n", HERE / "init.sh")
+    run("sh", "-n", HERE / "save.sh")
+    with tempfile.TemporaryDirectory(prefix="race-package-") as directory:
+        work = Path(directory)
+        package = work / "release"
+        for name in BOOT[2:]:
+            copy(ROOT / name, package / name)
+        copy(kernel, package / "starryos.uimg")
+        copy(stage.vendor_boot(work, kernel, package / "aka-00-sg2002.dtb"), package / "boot.sd")
+        for source, name in (("akars", "akars"), ("06-p0.toml", "akars.toml")):
+            copy(app / source, package / name)
+            require(digest(package / name) == expected[source], f"P0 应用与配置校验失败 {source}")
+        metadata = {"mode": "P0", "frame_delay_ms": 59, "timeout_s": 30,
+                    "application": "deployed-20261216-1325" if deployed else "rebuilt",
+                    "sha256": {name: digest(package / name) for name in (*BOOT, "akars", "akars.toml")}}
+        (package / "race.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        package_rootfs(package, work)
+        (package / "SHA256SUMS").write_text("".join(digest(package / name) + "  " + name + "\n" for name in FILES))
+        validate(package)
+        RELEASE.mkdir(exist_ok=True)
+        for name in (*FILES, "SHA256SUMS"):
+            copy(package / name, RELEASE / (name + ".new"))
+            os.replace(RELEASE / (name + ".new"), RELEASE / name)
+    print("发布完成", RELEASE)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--deployed", action="store_true")
+    build(parser.parse_args().deployed)

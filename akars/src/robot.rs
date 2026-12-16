@@ -6,18 +6,24 @@ use crate::detector::Detection;
 
 use crate::geometry::Kind;
 use crate::motor::Motor;
-use crate::navigation::{Guidance, Sightings, Spatial};
+use crate::navigation::{ExitCommand, Guidance, Sightings, Spatial};
 use crate::odometry::{ArenaMap, Odometry};
+use crate::race_trace::ControlSample;
 use crate::tpu::{InferTiming, InferenceConfig, YoloModel};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod field;
+#[cfg(feature = "imaging")]
+pub mod grip_cal;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default)]
 pub struct RobotConfig {
     pub inference: InferenceConfig,
+    pub stop_after_deposits: Option<u8>,
     /// Optional monotonic timestamp captured at process startup for `[boot-timing]` logs.
     pub boot_start: Option<Instant>,
     /// True when the caller already sent `arm.grab_pos()` during parallel hardware startup.
@@ -237,21 +243,29 @@ struct RobotState {
     arm_pre_lowered_at: Option<Instant>,
     // 抬臂与找桶并行时的延迟夹爪校验截止时刻。
     pending_lift_verify: Option<Instant>,
+    close_confirmed: bool,
     // 2D 里程计、桶位记忆、堵转、世界坐标冷却与多球空间地图。
     odom: Odometry,
     arena_map: ArenaMap,
     next_search_hint: Option<i32>,
-    deposit_backoff_origin: Option<(f32, f32)>,
+    deposit_backoff_origin: Option<(crate::geometry::Pose, u32)>,
     needs_fresh_capture: bool,
     vel_pi: crate::odometry::VelocityPi,
     reverse_braked: bool,
     arm_lower_finish_at: Option<Instant>,
     last_transport_verify: Option<Instant>,
     transport_miss_streak: u8,
+    transport: field::Transport,
     last_ball_area: f32,
     last_ball_bearing: f32,
     consecutive_misses: u8,
     search: BallSearch,
+    pickup: field::PickupControl,
+    scan: field::Scan,
+    field_abort: Option<&'static str>,
+    visual_age_ms: u64,
+    candidates: field::Candidates,
+    action: &'static str,
     enc_poll_div: u8,
     // 「抓起来 → 追蓝桶 → 放进桶」流程的状态机。
     /// 近距追球/对准防静摩擦停滞补偿（高摩擦地面下靠近球时自动抬升起步油门）。
@@ -281,6 +295,7 @@ impl Default for RobotState {
             grab_phase: GrabPhase::Idle,
             arm_pre_lowered_at: None,
             pending_lift_verify: None,
+            close_confirmed: false,
             odom: Odometry::default(),
             arena_map: ArenaMap::default(),
             next_search_hint: None,
@@ -291,10 +306,17 @@ impl Default for RobotState {
             arm_lower_finish_at: None,
             last_transport_verify: None,
             transport_miss_streak: 0,
+            transport: Default::default(),
             last_ball_area: 0.0,
             last_ball_bearing: 0.0,
             consecutive_misses: 0,
             search: BallSearch::default(),
+            pickup: Default::default(),
+            scan: Default::default(),
+            field_abort: None,
+            visual_age_ms: 0,
+            candidates: Default::default(),
+            action: "",
             enc_poll_div: 0,
             near_stall_anchor: None,
             near_stiction_boost: 0,
@@ -454,6 +476,13 @@ pub fn install_signal_handlers() {
     }
 }
 
+pub fn watch_lag_disconnect() {
+    // Handle SIGHUP on the motor thread's regular shutdown path as well.
+    unsafe {
+        crate::linux::signal(1, signal_handler);
+    }
+}
+
 extern "C" fn signal_handler(_: i32) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
@@ -469,6 +498,7 @@ fn defer_map_renew(robot: &RobotState, cfg: &config::Config) -> bool {
             BucketPhase::Braking { .. }
                 | BucketPhase::DepositRelease { .. }
                 | BucketPhase::DepositHome { .. }
+                | BucketPhase::Backoff { .. }
         ) || (matches!(robot.bucket.phase(), BucketPhase::Approaching)
             && robot
                 .bucket
@@ -499,7 +529,7 @@ fn poll_position(
     }
     robot.spatial.last_poll = Some(now);
     let Ok(ticks) = motor.read_encoder() else {
-        if cfg.mapping() && !motor.encoder_healthy() {
+        if cfg.mapping() && motor.encoder_disconnected() {
             robot.spatial.local.invalidate();
             robot.spatial.forget();
         }
@@ -530,8 +560,10 @@ fn poll_position(
 
 fn apply_guidance(command: Guidance, motor: &mut Motor, cfg: &config::Config) -> bool {
     match command {
-        Guidance::Legacy | Guidance::Visual(_) => return false,
+        Guidance::Legacy | Guidance::Search | Guidance::Visual(_) => return false,
         Guidance::Hold => motor.brake(),
+        Guidance::Rotate(_) if !cfg.map_control() => motor.brake(),
+        Guidance::Shift(_) | Guidance::Arc(_, _) if !cfg.smart() => motor.brake(),
         Guidance::Rotate(speed) => {
             let signed = if cfg.chassis.turn_reverse {
                 -speed
@@ -550,6 +582,192 @@ fn apply_guidance(command: Guidance, motor: &mut Motor, cfg: &config::Config) ->
         }
     }
     true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Explicit vision inputs and device handles"
+)]
+fn guide_ball<'a>(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    arm: &mut Arm,
+    detections: &'a [Detection],
+    image_w: i32,
+    image_h: i32,
+    near: bool,
+    now: Instant,
+    prev_offset: &mut Option<i32>,
+    cfg: &config::Config,
+) -> (&'a [Detection], bool) {
+    let command = robot.spatial.control(Kind::Ball, near, now, cfg);
+    let selected = match command {
+        Guidance::Visual(index) => detections.get(index).map(|item| item.bbox),
+        _ => None,
+    };
+    let reset = robot
+        .spatial
+        .reset_visual_track(robot.track.last, selected, cfg);
+    if reset && (!near || (!cfg.assist() && command != Guidance::Legacy)) {
+        robot.pickup.reset_view();
+        robot.track = BallTrack::default();
+        robot.gate.reset();
+        robot.prev_ema = None;
+        robot.miss_count = 0;
+        robot.last_steer_time = None;
+        robot.search = BallSearch::default();
+        robot.unsafe_range = false;
+        robot.steer_phase = SteerPhase::Straight;
+        *prev_offset = None;
+    }
+    if let Guidance::Visual(index) = command {
+        let chosen = detections.get(index..=index).unwrap_or(&[]);
+        if robot.spatial.plan.locked.is_none() {
+            robot.spatial.watch_pick(Some(index));
+        }
+        if cfg.smart() {
+            robot.track.last = None;
+        } else if let Some(bbox) = selected {
+            if !robot
+                .track
+                .accepts_single(bbox, image_w, image_h, cfg.grab.lost_grace_frames)
+            {
+                robot.track = BallTrack::default();
+                robot.gate.reset();
+                robot.prev_ema = None;
+                robot.miss_count = 0;
+                robot.last_steer_time = None;
+                robot.unsafe_range = false;
+                robot.steer_phase = SteerPhase::Straight;
+                *prev_offset = None;
+            }
+        }
+        return (chosen, false);
+    }
+    if command == Guidance::Search {
+        return (&[], false);
+    }
+    // Field search applies the planner's signed speed after checking wheel feedback.
+    if cfg.navigation.scan_speed > 0 && matches!(command, Guidance::Rotate(_)) {
+        if let Guidance::Rotate(speed) = command {
+            robot.next_search_hint = Some(speed.signum());
+        }
+        if near || robot.pickup.waiting(now) {
+            return (&[], false);
+        }
+        robot.track = BallTrack::default();
+        return (&[], false);
+    }
+    if command != Guidance::Legacy {
+        if cfg.assist() {
+            match command {
+                Guidance::Rotate(speed) => {
+                    robot.track = BallTrack::default();
+                    robot.next_search_hint = Some(speed.signum());
+                }
+                Guidance::Hold if !near => {
+                    robot.track = BallTrack::default();
+                }
+                _ => {}
+            }
+        }
+        field::retract(robot, arm, now, cfg);
+        robot.gate.reset();
+        robot.prev_ema = None;
+        robot.last_steer_time = None;
+        robot.vel_pi.reset();
+        return (detections, apply_guidance(command, motor, cfg));
+    }
+    (detections, false)
+}
+
+fn guide_bucket(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    buckets: &[bucket::BucketResult],
+    near: bool,
+    now: Instant,
+    cfg: &config::Config,
+) -> bool {
+    if cfg.map_control() && robot.pending_lift_verify.is_some() {
+        let command = if robot.close_confirmed
+            && !near
+            && buckets.is_empty()
+            && robot.spatial.local.quality(now, cfg) == crate::odometry::Quality::Good
+            && robot.spatial.alignment == crate::odometry::Alignment::Ok
+        {
+            match robot.spatial.control(Kind::Bucket, false, now, cfg) {
+                Guidance::Rotate(speed)
+                    if robot.spatial.quality == crate::odometry::Quality::Good =>
+                {
+                    Guidance::Rotate(speed.clamp(-30, 30))
+                }
+                _ => Guidance::Hold,
+            }
+        } else {
+            Guidance::Hold
+        };
+        robot.spatial.guidance = command;
+        robot.spatial.reason = "lift_verify";
+        apply_guidance(command, motor, cfg);
+        return true;
+    }
+    let command = robot.spatial.control(Kind::Bucket, near, now, cfg);
+    if cfg.navigation.scan_speed > 0 && matches!(command, Guidance::Rotate(_)) {
+        if !motor.encoder_healthy()
+            || !robot.spatial.local.odom.has_fresh_velocity(now, Duration::from_millis(125))
+        {
+            robot.action = "map_bucket_wait";
+            motor.brake();
+            return true;
+        }
+        robot.action = "map_bucket_turn";
+    }
+    let selected = match command {
+        Guidance::Visual(index) => buckets.get(index).copied(),
+        _ => None,
+    };
+    let previous = robot.bucket.previous_result();
+    let reset = robot.spatial.reset_visual_track(
+        previous.map(bucket::BucketResult::bounds),
+        selected.map(bucket::BucketResult::bounds),
+        cfg,
+    );
+    let interrupted = cfg.assist()
+        && previous.is_some()
+        && matches!(command, Guidance::Hold | Guidance::Rotate(_));
+    if !near && (reset || interrupted) {
+        let prev_hint = robot.bucket.search_sign();
+        robot.bucket.start();
+        if cfg.assist() {
+            robot.bucket.set_hint(prev_hint);
+        }
+    }
+    match command {
+        Guidance::Legacy => {}
+        Guidance::Search => robot.bucket.bind_frame(None),
+        Guidance::Visual(_) => robot
+            .bucket
+            .bind_frame_confirmed(selected, cfg.smart() && robot.spatial.target.is_some()),
+        Guidance::Hold
+            if robot.spatial.reason == "frame_rejected"
+                || !matches!(robot.bucket.phase(), BucketPhase::Braking { .. }) =>
+        {
+            return apply_guidance(command, motor, cfg);
+        }
+        _ if near && !matches!(robot.bucket.phase(), BucketPhase::Find) => {
+            robot.bucket.bind_frame(None)
+        }
+        _ => {
+            if cfg.assist() {
+                if let Guidance::Rotate(speed) = command {
+                    robot.bucket.set_hint(speed);
+                }
+            }
+            return apply_guidance(command, motor, cfg);
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -594,10 +812,39 @@ impl ObservationHealth {
     }
 }
 
+pub(crate) trait ObservationLink {
+    fn read(&mut self) -> std::io::Result<((i32, i32), Instant)>;
+
+    fn frame(
+        &mut self,
+        _input: &Sightings<'_>,
+        _spatial: &Spatial,
+        _ticks: (i32, i32),
+    ) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl ObservationLink for crate::motor::EncoderReader {
+    fn read(&mut self) -> std::io::Result<((i32, i32), Instant)> {
+        self.read()
+    }
+}
+
 pub fn observe_map(
+    camera: UsbCamera,
+    model: YoloModel,
+    mut reader: crate::motor::EncoderReader,
+    inference: InferenceConfig,
+    frames: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    observe_with(camera, model, &mut reader, inference, frames)
+}
+
+pub(crate) fn observe_with(
     mut camera: UsbCamera,
     mut model: YoloModel,
-    mut reader: crate::motor::EncoderReader,
+    reader: &mut impl ObservationLink,
     mut inference: InferenceConfig,
     frames: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -623,6 +870,7 @@ pub fn observe_map(
     camera.prepare(&cfg.chassis)?;
     let mut health = ObservationHealth::default();
     let mut last_encoder = None;
+    let clock = Instant::now();
     let history = Duration::from_millis(cfg.localization.frame_delay_ms);
     let mut first_encoder = None;
     while !stop_requested() {
@@ -638,6 +886,10 @@ pub fn observe_map(
     }
     let mut valid = 0;
     let mut failures = 0;
+    let mut ball_frames = 0;
+    let mut bucket_frames = 0;
+    let mut max_age_us = 0;
+    let mut max_encoder_gap_us = 0;
     let mut phase = "observe";
     let mut fatal_error = None;
     for sequence in 1..=frames {
@@ -675,6 +927,9 @@ pub fn observe_map(
             continue;
         };
         phase = "observe";
+        timing.encoder_at_us = time.saturating_duration_since(clock).as_micros();
+        timing.midpoint_us =
+            requested.saturating_duration_since(clock).as_micros() + timing.capture_us / 2;
         timing.encoder_gap_us = last_encoder
             .replace(time)
             .map_or(0, |last| time.saturating_duration_since(last).as_micros());
@@ -711,8 +966,14 @@ pub fn observe_map(
         if let Some(output) = &mut samples {
             output.record(&input, ticks, &spatial, &cfg, timing)?;
         }
+        let complete = reader.frame(&input, &spatial, ticks)?;
         spatial.decide(kind, false, now, &cfg);
-        if sequence < frames {
+        let balls = count_balls(&detections, ball_conf);
+        ball_frames += usize::from(balls > 0);
+        bucket_frames += usize::from(!buckets.is_empty());
+        max_age_us = max_age_us.max(timing.age_us);
+        max_encoder_gap_us = max_encoder_gap_us.max(timing.encoder_gap_us);
+        if sequence < frames && !complete {
             trace.record("observe", &spatial, &cfg);
         }
         if spatial.quality == crate::odometry::Quality::Lost {
@@ -721,10 +982,30 @@ pub fn observe_map(
             valid += 1;
         }
         if sequence == 1 || sequence.is_multiple_of(30) || sequence == frames {
-            eprintln!("[observe] frame={sequence} ticks={ticks:?} pose={:?} quality={:?} detections={} buckets={} mapped={} prediction={:?}",spatial.local.odom.pose(),spatial.quality,detections.len(),buckets.len(),spatial.world.objects().count(),spatial.plan.locked);
+            eprintln!(
+                "[observe] frame={sequence} ticks={ticks:?} pose={:?} quality={:?} detections={} buckets={} mapped={} prediction={:?} balls={balls} alignment={:?} guidance={} reason={} age_us={} forward_us={} encoder_gap_us={}",
+                spatial.local.odom.pose(),
+                spatial.quality,
+                detections.len(),
+                buckets.len(),
+                spatial.world.objects().count(),
+                spatial.plan.locked,
+                spatial.alignment,
+                spatial.guidance,
+                spatial.reason,
+                timing.age_us,
+                timing.inference.forward_us,
+                timing.encoder_gap_us
+            );
+        }
+        if complete {
+            break;
         }
     }
     trace.finish(phase, &spatial, &cfg)?;
+    eprintln!(
+        "[observe-summary] ball_frames={ball_frames} bucket_frames={bucket_frames} max_age_us={max_age_us} max_encoder_gap_us={max_encoder_gap_us}"
+    );
     eprintln!(
         "[observe] usable_frames={valid} skipped={failures} encoder_errors={} resets={}",
         health.errors, spatial.local.resets
@@ -736,6 +1017,66 @@ pub fn observe_map(
         return Err("no usable pose-aligned frames".into());
     }
     Ok(())
+}
+
+fn count_balls(detections: &[Detection], confidence: f32) -> usize {
+    detections
+        .iter()
+        .filter(|item| item.cls == 0 && item.score >= confidence)
+        .count()
+}
+
+fn control_sample(robot: &RobotState, motor: &Motor, cfg: &config::Config) -> ControlSample {
+    let spatial = &robot.spatial;
+    let odom = if cfg.mapping() {
+        &spatial.local.odom
+    } else {
+        &robot.odom
+    };
+    ControlSample {
+        state: phase_label(robot),
+        grab_gate: robot.gate.engaged,
+        quality: spatial.quality,
+        alignment: spatial.alignment,
+        guidance: spatial.guidance,
+        reason: if cfg.mapping() {
+            spatial.reason
+        } else {
+            "disabled"
+        },
+        target: spatial.target.map_or(0, |target| target.id),
+        pwm: motor.last_sent_pwm(),
+        ticks: motor.last_encoder_ticks,
+        encoder_age_us: motor.encoder_sample_time.map(|at| at.elapsed().as_micros()),
+        encoder_failures: motor.encoder_failures,
+        encoder_timeouts: motor.encoder_timeouts,
+        v_mm_s: odom.v_mm_s,
+        omega_rad_s: odom.omega_rad_s,
+        tracked_bucket_cx: robot.bucket.previous_result().map(|bucket| bucket.cx),
+        tracked_bucket_area: robot.bucket.last_area(),
+        ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct DepositCount(u32);
+
+impl DepositCount {
+    fn finished(&mut self, single: bool, limit: Option<u8>, elapsed: Duration) -> bool {
+        self.0 = self.0.saturating_add(1);
+        if single || limit.is_some() {
+            eprintln!(
+                "[hunt] deposit sequence complete count={} elapsed_ms={}",
+                self.0,
+                elapsed.as_millis()
+            );
+        }
+        if single {
+            eprintln!("[hunt] single deposit sequence complete, stopping");
+            return true;
+        }
+        limit.is_some_and(|maximum| self.0 >= u32::from(maximum))
+    }
 }
 
 pub fn run_tennis_hunter(
@@ -777,6 +1118,7 @@ pub fn run_tennis_hunter(
     eprintln!("[tpu] {}", model.summary());
     let hunter_start = Instant::now();
     let boot_origin = config.boot_start.unwrap_or(hunter_start);
+    let mut deposits = DepositCount::default();
     let chassis = config::get().chassis;
     let prepare_start = Instant::now();
     if let Err(err) = camera.prepare(&chassis) {
@@ -790,12 +1132,15 @@ pub fn run_tennis_hunter(
     let mut buckets = Vec::with_capacity(crate::world_map::BUCKETS);
     let mut map_trace = crate::race_trace::MapTrace::from_env();
     let initial = config::get();
+    #[cfg(feature = "imaging")]
+    let mut evidence = field::Evidence::from_env();
     if initial.mapping() {
         eprintln!(
-            "[map] enabled observe_only={} calibrated={} control={} strategy={:?}",
+            "[map] enabled observe_only={} calibrated={} control={} assist_only={} strategy={:?}",
             initial.world_map.observe_only,
             initial.camera.calibrated && initial.localization.calibrated,
-            initial.smart(),
+            initial.map_control(),
+            initial.assist(),
             initial.planner.ball_strategy
         );
         poll_position(&mut robot, &mut motor, &initial, true);
@@ -850,11 +1195,37 @@ pub fn run_tennis_hunter(
     }
 
     let loop_start = Instant::now();
+    let mut phase = phase_label(&robot);
+    let mut phase_start = loop_start;
+    let mut exit_reason = "stop_requested";
+    let mut capture_errors = 0u64;
+    let mut inference_errors = 0u64;
+    let mut stale_brakes = 0u64;
     eprintln!("[hunt] waiting for first frame");
     // 一直跑到收到 SIGINT/SIGTERM 为止:调用方传入的帧数上限不再生效。
     while !stop_requested() {
+        motor.trace_frame(None);
+        if let Some(reason) = robot.field_abort {
+            motor.brake();
+            exit_reason = reason;
+            eprintln!("[hunt] stopping reason={reason}");
+            break;
+        }
         frame_idx += 1;
         let cfg = config::get();
+        let current = phase_label(&robot);
+        if current != phase {
+            let now = Instant::now();
+            eprintln!(
+                "[phase] elapsed_ms={} seq={previous_sequence} from={phase} to={current} duration_ms={} ticks={:?} pwm={:?}",
+                now.duration_since(loop_start).as_millis(),
+                now.duration_since(phase_start).as_millis(),
+                motor.last_encoder_ticks,
+                motor.last_sent_pwm()
+            );
+            phase_start = now;
+            phase = current;
+        }
 
         if cfg.mapping()
             && (robot.bucket.is_active() && !robot.bucket.needs_vision()
@@ -867,9 +1238,18 @@ pub fn run_tennis_hunter(
         }
 
         // ── 1) 纯定时机械臂阶段 (Lowering/Clamping/Lifting/Closing/Releasing/Homing):
-        // 不跑 YOLO 推理，也不受相机偶发超时/错误阻塞；若启用了 latest_frame 且配置了
-        // 桶提示采样间隔，则在抓/抬阶段非阻塞顺手跑 1ms 查表桶扫描。
+        // 不跑 YOLO 推理。有线实测仅在静止且仍有时间余量时采集阶段照片。
+        // latest_frame 模式可在抓/抬阶段非阻塞地做查表桶扫描。
         if !robot.bucket.is_active() && !grab_phase_needs_vision(robot.grab_phase) {
+            #[cfg(feature = "imaging")]
+            if cfg.grab.settled_pickup && !motor.is_commanding_motion() {
+                if let Some(camera) = synchronous.as_mut() {
+                    evidence.grip_phase(camera, &mut frame, frame_idx, robot.grab_phase, &cfg.arm);
+                    if stop_requested() {
+                        break;
+                    }
+                }
+            }
             let interval = cfg.bucket.hint_interval_frames as u64;
             if !hybrid_bucket
                 && interval > 0
@@ -954,30 +1334,68 @@ pub fn run_tennis_hunter(
                 robot.deposit_backoff_origin = None;
                 continue;
             }
-            let backed_mm = if robot.bucket.is_in_backoff()
-                && (cfg.chassis.use_encoder_odom || cfg.smart())
-                && cfg.bucket.deposit_backoff_dist_mm > 0.0
-            {
-                poll_position(&mut robot, &mut motor, &cfg, !cfg.mapping());
-                if pose_trusted(&robot, &motor, &cfg) {
-                    let (x, y) = *robot
+            let mut exit_wheels = None;
+            let backed_mm =
+                if cfg.map_control() && cfg.planner.smart_exit && robot.bucket.is_in_backoff() {
+                    let local = &robot.spatial.local;
+                    let pose = local.odom.pose();
+                    let (origin, epoch) = *robot
                         .deposit_backoff_origin
-                        .get_or_insert((robot.odom.x_mm, robot.odom.y_mm));
-                    Some(robot.odom.distance_from(x, y))
+                        .get_or_insert((pose, local.resets));
+                    let distance = origin.backed_mm(pose.position);
+                    let BucketPhase::Backoff { until } = robot.bucket.phase() else {
+                        unreachable!()
+                    };
+                    let elapsed = Duration::from_millis(cfg.bucket.deposit_backoff_ms)
+                        .saturating_sub(until.saturating_duration_since(now));
+                    let command = if motor.encoder_healthy() && epoch == local.resets {
+                        robot.spatial.exit_command(distance, elapsed, now, &cfg)
+                    } else {
+                        ExitCommand::FeedbackLost
+                    };
+                    match command {
+                        ExitCommand::Straight => {}
+                        ExitCommand::Arc(left, right) => exit_wheels = Some((left, right)),
+                        reason => {
+                            motor.brake();
+                            eprintln!(
+                                "[hunt] retreat aborted, reason={reason:?} backed_mm={distance:.1}"
+                            );
+                            exit_reason = "retreat_aborted";
+                            break;
+                        }
+                    }
+                    Some(distance)
+                } else if robot.bucket.is_in_backoff()
+                    && (cfg.chassis.use_encoder_odom || cfg.smart())
+                    && cfg.bucket.deposit_backoff_dist_mm > 0.0
+                {
+                    poll_position(&mut robot, &mut motor, &cfg, !cfg.mapping());
+                    if pose_trusted(&robot, &motor, &cfg) {
+                        let (origin, _) = *robot
+                            .deposit_backoff_origin
+                            .get_or_insert((robot.odom.pose(), 0));
+                        Some(robot.odom.pose().position.distance(origin.position))
+                    } else {
+                        None
+                    }
                 } else {
+                    robot.deposit_backoff_origin = None;
                     None
-                }
-            } else {
-                robot.deposit_backoff_origin = None;
-                None
-            };
-            let outcome = robot.bucket.step_timed_with_distance(
-                &mut motor,
-                &mut arm,
-                Instant::now(),
-                backed_mm,
-            );
+                };
+            robot.bucket.set_exit_wheels(exit_wheels);
+            let outcome = robot
+                .bucket
+                .step_timed_with_distance(&mut motor, &mut arm, now, backed_mm);
             if outcome == BucketOutcome::Finished {
+                if deposits.finished(
+                    cfg.bucket.stop_after_deposit,
+                    config.stop_after_deposits,
+                    boot_origin.elapsed(),
+                ) {
+                    exit_reason = "deposit_limit";
+                    break;
+                }
                 poll_position(&mut robot, &mut motor, &cfg, true);
                 robot.deposit_backoff_origin = None;
                 prev_offset = None;
@@ -1013,15 +1431,17 @@ pub fn run_tennis_hunter(
                 on_frame_error(&mut robot, &mut motor, &mut arm);
                 prev_offset = None;
                 if let Some(trace) = &mut trace {
-                    trace.sample(
-                        previous_sequence,
-                        "camera_error",
-                        capture_start.elapsed().as_micros() as i64,
-                        0,
-                        0,
-                        0.0,
-                    );
+                    trace.sample(ControlSample {
+                        sequence: previous_sequence,
+                        state: "camera_error",
+                        capture_us: capture_start.elapsed().as_micros() as i64,
+                        reason: "camera_error",
+                        guidance: Guidance::Hold,
+                        target: 0,
+                        ..control_sample(&robot, &motor, &cfg)
+                    });
                 }
+                capture_errors += 1;
                 capture_failures += 1;
                 if capture_failures == 1 || capture_failures.is_multiple_of(30) {
                     eprintln!("[camera] frame failed: {err} consecutive={capture_failures}");
@@ -1034,6 +1454,7 @@ pub fn run_tennis_hunter(
             break;
         }
         capture_failures = 0;
+        motor.trace_frame(Some(stamp));
         let dropped = stamp
             .sequence
             .saturating_sub(previous_sequence)
@@ -1047,11 +1468,29 @@ pub fn run_tennis_hunter(
             );
         }
         previous_sequence = stamp.sequence;
+        let timing_enabled = trace.is_some();
+        let mut record_failure = |state: &'static str, robot: &RobotState, motor: &Motor| {
+            if let Some(trace) = &mut trace {
+                trace.sample(ControlSample {
+                    sequence: stamp.sequence,
+                    state,
+                    reason: state,
+                    guidance: Guidance::Hold,
+                    target: 0,
+                    stop_confirmed: (state == "stop_unconfirmed").then_some(false),
+                    capture_us,
+                    age_us: stamp.delivered.elapsed().as_micros(),
+                    ..control_sample(robot, motor, &cfg)
+                });
+            }
+        };
         let log_frame = servo_log() || frame_idx == 1 || frame_idx.is_multiple_of(30);
         robot.enc_poll_div = robot.enc_poll_div.wrapping_add(1);
 
         // ── 3) 桶流程进行中 (Find / Approaching / Braking): 独占本帧跑 LUT 桶检测(不跑 YOLO)。
         if robot.bucket.is_active() {
+            #[cfg(feature = "imaging")]
+            evidence.observe(&frame, stamp.sequence, &robot);
             let now = Instant::now();
             poll_pending_lift_verify(&mut robot, &mut motor, &mut arm, now, &cfg);
             if std::mem::take(&mut robot.needs_fresh_capture) {
@@ -1064,7 +1503,20 @@ pub fn run_tennis_hunter(
                 prev_offset = None;
                 continue;
             }
-            poll_transport_drop_verify(&mut robot, &mut motor, &mut arm, Instant::now(), &cfg);
+            if cfg.grab.settled_pickup {
+                if !field::carry(&mut robot, &mut motor, &mut arm, Instant::now(), &cfg) {
+                    #[cfg(feature = "imaging")]
+                    evidence.transport(&frame, stamp.sequence, robot.action);
+                    record_failure(robot.action, &robot, &motor);
+                    prev_offset = None;
+                    recent_bucket = None;
+                    fresh_after = Instant::now();
+                    robot.needs_fresh_capture = false;
+                    continue;
+                }
+            } else {
+                poll_transport_drop_verify(&mut robot, &mut motor, &mut arm, Instant::now(), &cfg);
+            }
             if std::mem::take(&mut robot.needs_fresh_capture) {
                 recent_bucket = None;
                 fresh_after = Instant::now();
@@ -1075,7 +1527,7 @@ pub fn run_tennis_hunter(
             let prev_phase = robot.bucket.phase();
             let moving = motor.is_commanding_motion();
             let bucket_yolo = robot.bucket.needs_yolo(&cfg.bucket, has_bucket);
-            let extra = cfg.smart()
+            let extra = cfg.map_control()
                 && robot.spatial.allow_extra_inference(stamp.sequence, &cfg)
                 && matches!(prev_phase, BucketPhase::Find | BucketPhase::Approaching)
                 && !robot
@@ -1111,18 +1563,22 @@ pub fn run_tennis_hunter(
                 height: frame.height as i32,
                 planar: crate::camera::PlanarFormat::I422,
             };
+            let mut bucket_timing = InferTiming::default();
             let candidate = if run_yolo {
+                let timing = timing_enabled.then_some(&mut bucket_timing);
                 let result = match job {
                     Some(Ok(job)) => {
                         thread::yield_now();
-                        model.wait_forward_async_into(job, inference, None, &mut detections)
+                        model.wait_forward_async_into(job, inference, timing, &mut detections)
                     }
                     Some(Err(error)) => Err(error),
-                    None => model.infer_timed_into(&frame, inference, None, &mut detections),
+                    None => model.infer_timed_into(&frame, inference, timing, &mut detections),
                 };
                 if let Err(error) = result {
                     on_frame_error(&mut robot, &mut motor, &mut arm);
                     prev_offset = None;
+                    inference_errors += 1;
+                    record_failure("bucket_inference_error", &robot, &motor);
                     eprintln!("[bucket] inference failed: {error}");
                     continue;
                 }
@@ -1149,8 +1605,10 @@ pub fn run_tennis_hunter(
                     );
                 }
                 let poll_now = Instant::now();
-                if cfg.smart() && Spatial::expired(stamp, poll_now) {
+                if cfg.map_control() && Spatial::expired(stamp, poll_now) {
                     brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
+                    stale_brakes += 1;
+                    record_failure("stale_frame", &robot, &motor);
                     prev_offset = None;
                     continue;
                 }
@@ -1166,56 +1624,30 @@ pub fn run_tennis_hunter(
                     poll_now,
                     &cfg,
                 );
-                let near = matches!(prev_phase, BucketPhase::Braking { .. })
-                    || robot
-                        .bucket
-                        .last_area()
-                        .is_some_and(|area| area >= cfg.bucket.area_brake * 0.55);
-                if (near || robot.bucket.last_area().is_some_and(|area| area > 0.04))
-                    && robot.spatial.plan.locked.is_some()
-                    && cfg.smart()
-                {
-                    if let Some(last) = robot.bucket.previous_result() {
-                        let mut consistent = buckets.iter().enumerate().filter(|(_, item)| {
-                            (item.cx - last.cx).abs() <= view.width / 5
-                                && (item.cy - last.cy).abs() <= view.height / 3
-                                && item.w * 2 >= last.w
-                                && item.w <= last.w * 2
-                        });
-                        let source = consistent.next().map(|(index, _)| index);
-                        if consistent.next().is_none() {
-                            robot.spatial.near_match(Kind::Bucket, source, poll_now);
-                        }
-                    }
-                }
-                let command = robot.spatial.decide(Kind::Bucket, near, poll_now, &cfg);
-                if robot.spatial.changed()
-                    && !near
-                    && !matches!(prev_phase, BucketPhase::Braking { .. })
-                {
-                    robot.bucket.start();
-                }
-                if cfg.smart() && robot.pending_lift_verify.is_some() {
-                    motor.brake();
-                    guided = true;
-                } else {
-                    match command {
-                        Guidance::Legacy => {}
-                        Guidance::Visual(index) => robot.bucket.bind_frame_confirmed(
-                            buckets.get(index).copied(),
-                            robot.spatial.target.is_some(),
-                        ),
-                        _ if near && !matches!(prev_phase, BucketPhase::Find) => {
-                            robot.bucket.bind_frame(None)
-                        }
-                        _ => guided = apply_guidance(command, &mut motor, &cfg),
-                    }
-                }
+                let near = robot.spatial.continue_bucket(
+                    robot.bucket.previous_result(),
+                    &buckets,
+                    view,
+                    matches!(prev_phase, BucketPhase::Braking { .. }),
+                    poll_now,
+                    &cfg,
+                );
+                guided = guide_bucket(&mut robot, &mut motor, &buckets, near, poll_now, &cfg);
             }
             let poll_now = Instant::now();
             let healthy = usable_pose(&robot, &motor, &cfg, poll_now);
             let pose_ok = pose_trusted(&robot, &motor, &cfg);
-            let stopped = bucket_stop_confirmed(prev_phase, &robot.odom, healthy, &cfg, poll_now);
+            let stopped = if cfg.assist() {
+                bucket_stop_confirmed(
+                    prev_phase,
+                    &robot.spatial.local.odom,
+                    motor.encoder_healthy(),
+                    &cfg,
+                    poll_now,
+                )
+            } else {
+                bucket_stop_confirmed(prev_phase, &robot.odom, healthy, &cfg, poll_now)
+            };
             let outcome = if guided {
                 BucketOutcome::Busy
             } else {
@@ -1232,8 +1664,20 @@ pub fn run_tennis_hunter(
                     pose_ok.then_some(robot.odom.theta_rad),
                 )
             };
-            if cfg.mapping() && matches!(robot.bucket.phase(), BucketPhase::DepositRelease { .. }) {
-                robot.spatial.delivered(&cfg);
+            if outcome == BucketOutcome::StopUnconfirmed {
+                exit_reason = "stop_unconfirmed";
+                record_failure("stop_unconfirmed", &robot, &motor);
+                eprintln!(
+                    "[hunt] deposit aborted, no confirmed stop at bucket in {} ms",
+                    cfg.bucket.stop_confirm_timeout_ms
+                );
+                break;
+            }
+            if cfg.mapping()
+                && !matches!(prev_phase, BucketPhase::DepositRelease { .. })
+                && matches!(robot.bucket.phase(), BucketPhase::DepositRelease { .. })
+            {
+                robot.spatial.release_at(poll_now, stopped, &cfg);
             }
             if cfg.mapping() {
                 if let Some(trace) = &mut map_trace {
@@ -1292,16 +1736,29 @@ pub fn run_tennis_hunter(
             }
 
             if let Some(trace) = &mut trace {
-                trace.sample(
-                    stamp.sequence,
-                    phase_label(&robot),
+                trace.sample(ControlSample {
+                    sequence: stamp.sequence,
                     capture_us,
-                    0,
-                    stamp.delivered.elapsed().as_micros(),
-                    0.0,
-                );
+                    forward_us: bucket_timing.forward_us,
+                    field_action: robot.action,
+                    age_us: stamp.delivered.elapsed().as_micros(),
+                    balls: run_yolo.then(|| count_balls(&detections, robot.ball_conf)),
+                    buckets: cfg.mapping().then_some(buckets.len()),
+                    stop_confirmed: matches!(prev_phase, BucketPhase::Braking { .. })
+                        .then_some(stopped),
+                    guided,
+                    ..control_sample(&robot, &motor, &cfg)
+                });
             }
             if outcome == BucketOutcome::Finished {
+                if deposits.finished(
+                    cfg.bucket.stop_after_deposit,
+                    config.stop_after_deposits,
+                    boot_origin.elapsed(),
+                ) {
+                    exit_reason = "deposit_limit";
+                    break;
+                }
                 poll_position(&mut robot, &mut motor, &cfg, true);
                 robot.deposit_backoff_origin = None;
                 prev_offset = None;
@@ -1317,7 +1774,7 @@ pub fn run_tennis_hunter(
         let image_h = frame.height as i32;
         let interval = cfg.bucket.hint_interval_frames as u64;
         let should_hint = !hybrid_bucket
-            && !cfg.smart()
+            && !cfg.map_control()
             && interval > 0
             && frame_idx.is_multiple_of(interval)
             && matches!(robot.grab_phase, GrabPhase::Idle);
@@ -1330,6 +1787,10 @@ pub fn run_tennis_hunter(
                 || robot.enc_poll_div.is_multiple_of(2));
         let mut odom_sample: Option<(f32, i32)> = None;
         let mut timing = InferTiming::default();
+        let mut inference = inference;
+        if cfg.navigation.scan_speed > 0 {
+            inference.confidence_threshold = inference.confidence_threshold.min(field::HINT_CONF);
+        }
 
         let inference_result = if cfg.chassis.async_tpu {
             match model.start_forward_async(&frame) {
@@ -1385,6 +1846,8 @@ pub fn run_tennis_hunter(
         if let Err(err) = inference_result {
             on_frame_error(&mut robot, &mut motor, &mut arm);
             prev_offset = None;
+            inference_errors += 1;
+            record_failure("inference_error", &robot, &motor);
             inference_failures += 1;
             if inference_failures == 1 || inference_failures.is_multiple_of(30) {
                 eprintln!("[detect] inference failed: {err} consecutive={inference_failures}");
@@ -1413,8 +1876,10 @@ pub fn run_tennis_hunter(
         }
 
         // 用 delivered.elapsed() 衡量真实像素年龄，不再把 VSYNC 等待时间算成帧过期。
-        if (latest.is_some() || cfg.smart()) && Spatial::expired(stamp, Instant::now()) {
+        if (latest.is_some() || cfg.map_control()) && Spatial::expired(stamp, Instant::now()) {
             brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
+            stale_brakes += 1;
+            record_failure("stale_frame", &robot, &motor);
             prev_offset = None;
             stale_frames += 1;
             if stale_frames == 1 || stale_frames.is_multiple_of(30) {
@@ -1445,8 +1910,12 @@ pub fn run_tennis_hunter(
             || (matches!(robot.grab_phase, GrabPhase::Turn) && cfg.grab.grab_turn_count > 0);
         let control_start = Instant::now();
         let was_bucket = robot.bucket.is_active();
+        robot.action = "";
+        robot.candidates = Default::default();
         let mut chosen = detections.as_slice();
         let mut guided = false;
+        let sample_bucket = cfg.mapping()
+            && (cfg.map_control() || hybrid_bucket || frame_idx.is_multiple_of(interval.max(1)));
         if cfg.mapping() {
             let view = bucket::FrameView {
                 pixels: frame.pixels,
@@ -1454,17 +1923,30 @@ pub fn run_tennis_hunter(
                 height: image_h,
                 planar: crate::camera::PlanarFormat::I422,
             };
-            let sample_bucket =
-                cfg.smart() || hybrid_bucket || frame_idx.is_multiple_of(interval.max(1));
             if sample_bucket {
                 vision.detect_all(view, &cfg.bucket, &mut buckets);
                 if hybrid_bucket {
                     bucket::verify_components(&mut buckets, view, &detections, None, &cfg.bucket);
                 }
+                if cfg.assist() {
+                    if cfg.navigation.scan_speed > 0 {
+                        robot.candidates = field::filter(&mut detections, &buckets, robot.ball_conf, stamp.sequence);
+                    } else {
+                        detections.retain(|item| {
+                            item.cls != 0 || crate::navigation::outside_buckets(item.bbox, &buckets)
+                        });
+                    }
+                    chosen = detections.as_slice();
+                    if let Some(bucket) = buckets.iter().max_by_key(|item| item.w) {
+                        recent_bucket = Some((Instant::now(), (bucket.cx - image_w / 2).signum()));
+                    }
+                }
             }
             let observed_at = Instant::now();
-            if cfg.smart() && Spatial::expired(stamp, observed_at) {
+            if cfg.map_control() && Spatial::expired(stamp, observed_at) {
                 brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
+                stale_brakes += 1;
+                record_failure("stale_frame", &robot, &motor);
                 prev_offset = None;
                 continue;
             }
@@ -1494,7 +1976,7 @@ pub fn run_tennis_hunter(
                         .last
                         .is_some_and(|bounds| bounds.w >= image_w as f32 * 0.1))
                     && robot.spatial.plan.locked.is_some()
-                    && cfg.smart()
+                    && cfg.map_control()
                 {
                     if let Some(last) = robot.track.last {
                         let mut consistent = detections.iter().enumerate().filter(|(_, item)| {
@@ -1520,34 +2002,24 @@ pub fn run_tennis_hunter(
                             .unwrap_or(&[]);
                     }
                 } else {
-                    let command = robot.spatial.decide(Kind::Ball, near, observed_at, &cfg);
-                    if robot.spatial.changed() && (!near || command != Guidance::Legacy) {
-                        robot.track = BallTrack::default();
-                        robot.gate.reset();
-                        robot.prev_ema = None;
-                        robot.miss_count = 0;
-                        robot.last_steer_time = None;
-                        robot.search = BallSearch::default();
-                        robot.unsafe_range = false;
-                        robot.steer_phase = SteerPhase::Straight;
-                        prev_offset = None;
-                    }
-                    if let Guidance::Visual(index) = command {
-                        chosen = &detections[index..=index];
-                        robot.track.last = None;
-                    } else if command != Guidance::Legacy {
-                        if take_lowered_arm(&mut robot) {
-                            arm.grab_pos();
-                        }
-                        robot.gate.reset();
-                        robot.prev_ema = None;
-                        robot.last_steer_time = None;
-                        robot.vel_pi.reset();
-                        guided = apply_guidance(command, &mut motor, &cfg);
-                    }
+                    (chosen, guided) = guide_ball(
+                        &mut robot,
+                        &mut motor,
+                        &mut arm,
+                        &detections,
+                        image_w,
+                        image_h,
+                        near,
+                        observed_at,
+                        &mut prev_offset,
+                        &cfg,
+                    );
                 }
             }
         }
+        robot.visual_age_ms = cfg.localization.frame_delay_ms
+            + stamp.delivered.elapsed().as_millis() as u64
+            + stamp.delivered.saturating_duration_since(stamp.requested).as_millis() as u64 / 2;
         prev_offset = if guided {
             None
         } else {
@@ -1567,6 +2039,8 @@ pub fn run_tennis_hunter(
             }
         }
 
+        #[cfg(feature = "imaging")]
+        evidence.observe(&frame, stamp.sequence, &robot);
         let odom_sample = odom_sample
             .filter(|_| !robot.needs_fresh_capture && pose_trusted(&robot, &motor, &cfg));
         // 追球期若进入原地盲搜旋转，清除过期的视觉桶提示并累加 360° 扫描角。
@@ -1596,14 +2070,28 @@ pub fn run_tennis_hunter(
             apply_bucket_start_hint(&mut robot, &mut recent_bucket, &motor);
         }
         if let Some(trace) = &mut trace {
-            trace.sample(
-                stamp.sequence,
-                phase_label(&robot),
+            trace.sample(ControlSample {
+                sequence: stamp.sequence,
                 capture_us,
-                timing.forward_us,
-                stamp.delivered.elapsed().as_micros(),
-                robot.gate.ema,
-            );
+                forward_us: timing.forward_us,
+                age_us: stamp.delivered.elapsed().as_micros(),
+                area: if cfg.grab.settled_pickup && prev_offset.is_some() {
+                    robot.last_ball_area
+                } else {
+                    robot.gate.ema
+                },
+                balls: Some(count_balls(&detections, robot.ball_conf)),
+                buckets: sample_bucket.then_some(buckets.len()),
+                raw_balls: (cfg.navigation.scan_speed > 0).then_some(robot.candidates.count),
+                best_ball: robot.candidates.best,
+                below_conf: (cfg.navigation.scan_speed > 0).then_some(robot.candidates.below),
+                in_bucket: (cfg.navigation.scan_speed > 0).then_some(robot.candidates.masked),
+                field_action: robot.action,
+                visual_age_ms: Some(robot.visual_age_ms),
+                offset_px: prev_offset,
+                guided,
+                ..control_sample(&robot, &motor, &cfg)
+            });
         }
         if std::mem::take(&mut robot.needs_fresh_capture) || invalidates_capture {
             prev_offset = None;
@@ -1630,13 +2118,15 @@ pub fn run_tennis_hunter(
         frame_count += 1;
         if frame_count == 1 && !stop_requested() {
             let ready_now = Instant::now();
-            let first_frame_ms = first_frame_at
-                .map_or(0.0, |t| t.saturating_duration_since(loop_start).as_secs_f64() * 1000.0);
-            let first_infer_ms = first_infer_at
-                .zip(first_frame_at)
-                .map_or(0.0, |(ti, tf)| ti.saturating_duration_since(tf).as_secs_f64() * 1000.0);
-            let first_ctrl_ms = first_infer_at
-                .map_or(0.0, |ti| ready_now.saturating_duration_since(ti).as_secs_f64() * 1000.0);
+            let first_frame_ms = first_frame_at.map_or(0.0, |t| {
+                t.saturating_duration_since(loop_start).as_secs_f64() * 1000.0
+            });
+            let first_infer_ms = first_infer_at.zip(first_frame_at).map_or(0.0, |(ti, tf)| {
+                ti.saturating_duration_since(tf).as_secs_f64() * 1000.0
+            });
+            let first_ctrl_ms = first_infer_at.map_or(0.0, |ti| {
+                ready_now.saturating_duration_since(ti).as_secs_f64() * 1000.0
+            });
             eprintln!(
                 "[boot-timing] stage=hunter_ready total={:.1}ms hunter={:.1}ms prepare={:.1}ms feed={:.1}ms first_frame={:.1}ms first_infer={:.1}ms first_ctrl={:.1}ms",
                 ready_now.saturating_duration_since(boot_origin).as_secs_f64() * 1000.0,
@@ -1671,9 +2161,20 @@ pub fn run_tennis_hunter(
         }
     }
 
+    motor.trace_frame(None);
     motor.brake();
     motor.standby();
     eprintln!("[hunt] BRAKE and STOP requested after {frame_idx} iterations, releasing resources");
+    eprintln!(
+        "[hunt-summary] reason={exit_reason} elapsed_ms={} iterations={frame_idx} frames={frame_count} last_seq={previous_sequence} deposits={} capture_errors={capture_errors} inference_errors={inference_errors} stale_brakes={stale_brakes} encoder_failures={} encoder_timeouts={} resets={} misses={} drops={}",
+        loop_start.elapsed().as_millis(),
+        deposits.0,
+        motor.encoder_failures,
+        motor.encoder_timeouts,
+        robot.spatial.local.resets,
+        robot.spatial.misses,
+        robot.spatial.drops
+    );
     if initial.mapping() {
         if let Some(trace) = &mut map_trace {
             if let Err(error) = trace.finish("stopped", &robot.spatial, &initial) {
@@ -1681,6 +2182,9 @@ pub fn run_tennis_hunter(
             }
         }
     }
+    drop(trace);
+    #[cfg(feature = "imaging")]
+    evidence.save();
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -1691,6 +2195,25 @@ struct BallTrack {
 }
 
 impl BallTrack {
+    fn accepts_single(
+        &self,
+        bbox: crate::detector::Box2d,
+        width: i32,
+        height: i32,
+        grace: i32,
+    ) -> bool {
+        let Some(last) = self.last.filter(|_| self.missed <= grace) else {
+            return true;
+        };
+        let dx = (bbox.x - last.x) / width.max(1) as f32;
+        let dy = (bbox.y - last.y) / height.max(1) as f32;
+        let distance = dx * dx + dy * dy;
+        let overlap = crate::detector::cal_iou(last, bbox);
+        let scale = bbox.w / last.w.max(1e-3);
+        let single_shift = (0.65..=1.55).contains(&scale) && dx.abs() <= 0.35 && dy.abs() <= 0.18;
+        single_shift || distance <= 0.025 || overlap > 0.1
+    }
+
     #[cfg(test)]
     fn select<'a>(
         &mut self,
@@ -1919,6 +2442,7 @@ fn bucket_stop_confirmed(
         && cfg.chassis.stop_v_mm_s > 0.0
         && odom.velocity_updated_after(started)
         && odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+        && (cfg.bucket.stop_confirm_timeout_ms == 0 || odom.wheels_stopped(cfg.chassis.stop_v_mm_s))
 }
 
 fn usable_pose(robot: &RobotState, motor: &Motor, cfg: &config::Config, now: Instant) -> bool {
@@ -1936,10 +2460,13 @@ fn usable_pose(robot: &RobotState, motor: &Motor, cfg: &config::Config, now: Ins
 /// the next poll integrates the absolute tick delta. Use this for map / cooldown /
 /// bucket-memory / heading features; use `usable_pose` for velocity-based control.
 fn pose_trusted(robot: &RobotState, motor: &Motor, cfg: &config::Config) -> bool {
-    (cfg.chassis.use_encoder_odom || cfg.smart()) && motor.encoder_healthy() && robot.odom.has_pose()
+    (cfg.chassis.use_encoder_odom || cfg.smart())
+        && motor.encoder_healthy()
+        && robot.odom.has_pose()
 }
 
 fn reset_after_bucket(robot: &mut RobotState, motor: &Motor, now: Instant, cfg: &config::Config) {
+    robot.transport = Default::default();
     robot.vel_pi.reset();
     robot.reverse_braked = false;
     robot.last_transport_verify = None;
@@ -1954,6 +2481,8 @@ fn reset_after_bucket(robot: &mut RobotState, motor: &Motor, now: Instant, cfg: 
     robot.prev_ema = None;
     robot.pending_lift_verify = None;
     robot.search = BallSearch::default();
+    robot.scan = Default::default();
+    robot.pickup = Default::default();
     robot.deposit_backoff_origin = None;
     robot.odom.reset_sweep();
     robot.next_search_hint =
@@ -1994,6 +2523,7 @@ fn poll_pending_lift_verify(
         return;
     }
     robot.pending_lift_verify = None;
+    motor.brake();
     let verdict = arm.verify();
     handle_lift_verify_result(robot, motor, arm, Instant::now(), cfg, verdict);
 }
@@ -2054,6 +2584,11 @@ fn transport_dropped(streak: &mut u8, mut read: impl FnMut() -> GrabVerdict) -> 
     }
 }
 fn abort_transport(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, cfg: &config::Config) {
+    robot.transport = Default::default();
+    if cfg.grab.settled_pickup {
+        robot.pickup.recover(Instant::now(), cfg);
+        robot.scan = Default::default();
+    }
     if cfg.mapping() {
         robot.spatial.drop_ball(Instant::now());
     }
@@ -2080,6 +2615,12 @@ fn abort_transport(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, cfg
 }
 
 fn maybe_miss_backoff(robot: &mut RobotState, motor: &mut Motor, cfg: &config::Config) {
+    if cfg.grab.settled_pickup {
+        motor.brake();
+        robot.pickup.recover(Instant::now(), cfg);
+        robot.needs_fresh_capture = true;
+        return;
+    }
     if cfg.grab.miss_backoff_ms > 0 {
         let back = -cfg.chassis.backward_speed;
         drive_for(robot, motor, back, back, cfg.grab.miss_backoff_ms);
@@ -2104,6 +2645,7 @@ fn handle_lift_verify_result(
     cfg: &config::Config,
     verdict: GrabVerdict,
 ) {
+    eprintln!("[grab] stage=lift_check parallel=true verdict={verdict:?}");
     robot.last_transport_verify = None;
     robot.transport_miss_streak = 0;
     if matches!(verdict, GrabVerdict::Missed { .. })
@@ -2232,6 +2774,7 @@ fn brake_stale_frame(
 }
 
 fn on_frame_error(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm) {
+    robot.pickup.reset_view();
     robot.spatial.nav.clear_target();
     if matches!(robot.grab_phase, GrabPhase::Turn) && robot.spatial.pending.is_some() {
         robot.spatial.verify(false, Instant::now(), &config::get());
@@ -2249,9 +2792,7 @@ fn on_frame_error(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm) {
     robot.track = BallTrack::default();
     robot.bucket.frame_error();
     robot.steer_phase = SteerPhase::Straight;
-    if take_lowered_arm(robot) {
-        arm.grab_pos();
-    }
+    field::retract(robot, arm, Instant::now(), &config::get());
     if matches!(
         robot.grab_phase,
         GrabPhase::Backoff | GrabPhase::BackoffSettle { .. } | GrabPhase::Turn
@@ -2341,8 +2882,19 @@ fn handle_detections(
     motor: &mut Motor,
     arm: &mut Arm,
 ) -> Option<i32> {
+    handle_at(detections, (image_w, image_h), prev_offset, robot, motor, arm, Instant::now())
+}
+
+fn handle_at(
+    detections: &[Detection],
+    (image_w, image_h): (i32, i32),
+    prev_offset: Option<i32>,
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    arm: &mut Arm,
+    now: Instant,
+) -> Option<i32> {
     let cfg = config::get();
-    let now = Instant::now();
 
     // 抓取序列进行中:主循环照常取帧/推理/打日志,这里只按时间戳推进各阶段;
     // 但每帧仍观测面积 —— Backoff 到期的闭环复判要用(只测量,不转向)。
@@ -2378,7 +2930,7 @@ fn handle_detections(
         image_w,
         image_h,
         cfg.grab.lost_grace_frames,
-        (robot.blocked_clip && (cfg.chassis.multi_ball || cfg.smart()))
+        (robot.blocked_clip && (cfg.chassis.multi_ball || cfg.map_control()))
             .then_some(cfg.grab.grab_area_max),
         robot.ball_conf,
         odom_ref,
@@ -2414,6 +2966,7 @@ fn handle_detections(
     }
 
     let Some(best) = selected else {
+        robot.pickup.reset_view();
         robot.unsafe_range = false;
         robot.last_steer_time = None;
         robot.gate.reset();
@@ -2434,12 +2987,14 @@ fn handle_detections(
             );
             motor.brake();
         } else {
-            if take_lowered_arm(robot) {
-                arm.grab_pos();
-            }
+            field::retract(robot, arm, now, &cfg);
             robot.status = RobotStatus::ChaseTennis;
+            if cfg.navigation.scan_speed > 0 {
+                field::search(robot, motor, image_w, now, &cfg);
+                return None;
+            }
             let mut search_chassis = cfg.chassis;
-            if cfg.smart() {
+            if cfg.map_control() {
                 search_chassis.explore_drive_ms = 0;
             }
             let (left, right) = robot.search.wheels(
@@ -2461,7 +3016,7 @@ fn handle_detections(
     robot.odom.reset_sweep();
 
     let (area_ratio, fatal_clip) = effective_ball_area_ratio(best, image_w, image_h, &cfg);
-    if fatal_clip || area_ratio >= cfg.grab.grab_area_max {
+    if !cfg.grab.settled_pickup && (fatal_clip || area_ratio >= cfg.grab.grab_area_max) {
         motor.brake();
         if take_lowered_arm(robot) {
             arm.grab_pos();
@@ -2494,14 +3049,12 @@ fn handle_detections(
     let prev_ema = robot.prev_ema;
     robot.gate.observe(area_ratio, &cfg);
     robot.prev_ema = Some((now, robot.gate.ema));
-    let center_margin = proximity_center_margin(image_w, robot.gate.ema);
-    let fraction = (robot.gate.ema / cfg.grab.grab_area.max(0.001))
-        .clamp(0.0, 1.0)
-        .sqrt();
-    let aim = (cfg.grab.grab_offset_px as f32 * image_w as f32
-        / cfg.chassis.reference_frame_width.max(1.0)
-        * fraction)
-        .round() as i32;
+    let center_margin = if cfg.grab.settled_pickup {
+        cfg.chassis.center_margin
+    } else {
+        proximity_center_margin(image_w, robot.gate.ema)
+    };
+    let aim = cfg.pickup_aim_px(image_w, robot.gate.ema);
     let offset = ball_cx - center - aim;
     let centered = offset.abs() <= center_margin;
 
@@ -2518,6 +3071,24 @@ fn handle_detections(
     }
 
     // 逼近中预降机械臂:当球已居中且进入预降区时提前下压 70% 行程，记录时间戳以便到抓区时保底走完物理下压时间。
+    if cfg.grab.settled_pickup {
+        let view = field::View {
+            area: area_ratio,
+            filtered: robot.gate.ema,
+            offset,
+            width: best.bbox.w.round() as i32,
+            clipped: fatal_clip,
+            age_ms: robot.visual_age_ms,
+        };
+        let action = field::pickup(robot, motor, arm, view, now, &cfg);
+        if action == field::Pickup::Drive {
+            let predicted = predicted_area_ratio(view.filtered, prev_ema, now, cfg.chassis.brake_lookahead_ms);
+            let speed_area = predicted.max(area_ratio).min(cfg.grab.grab_area - 0.001);
+            servo_step(offset, prev_offset, image_w, speed_area, false, robot, motor);
+        }
+        return Some(offset);
+    }
+
     if cfg.arm.pre_lower_area > 0.0
         && robot.arm_pre_lowered_at.is_none()
         && centered
@@ -2539,19 +3110,27 @@ fn handle_detections(
         &cfg,
         now,
     );
+    let stop_odom = if cfg.assist() {
+        &robot.spatial.local.odom
+    } else {
+        &robot.odom
+    };
     if !fired
         && robot.gate.engaged
         && centered
-        && (cfg.chassis.use_encoder_odom || cfg.smart())
+        && in_reach
+        && (cfg.chassis.use_encoder_odom
+            || cfg.smart()
+            || (cfg.assist()
+                && cfg.arm.pre_lower_area > 0.
+                && robot.spatial.quality != crate::odometry::Quality::Lost))
         && cfg.chassis.stop_v_mm_s > 0.0
         && motor.encoder_healthy()
         && robot
             .gate
             .since
-            .is_some_and(|s| robot.odom.velocity_updated_after(s))
-        && robot
-            .odom
-            .is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+            .is_some_and(|s| stop_odom.velocity_updated_after(s))
+        && stop_odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
     {
         fired = true;
     }
@@ -2583,13 +3162,21 @@ fn handle_detections(
     )
     .max(area_ratio);
     let mut brake_cfg = cfg;
-    brake_cfg.chassis.use_encoder_odom = pose_valid;
+    let assist_feedback = cfg.assist()
+        && motor.encoder_healthy()
+        && robot.spatial.quality != crate::odometry::Quality::Lost;
+    let braking_odom = if assist_feedback {
+        &robot.spatial.local.odom
+    } else {
+        &robot.odom
+    };
+    brake_cfg.chassis.use_encoder_odom = pose_valid || assist_feedback;
     let area_pre_brake = (centered && area_ratio >= cfg.grab.grab_area)
         || should_pre_brake(
             robot.gate.ema,
             speed_area,
             centered,
-            &robot.odom,
+            braking_odom,
             &brake_cfg,
             now,
         );
@@ -2642,6 +3229,11 @@ fn settle_lowered_arm_for_creep(
     arm.pre_lower();
     robot.arm_pre_lowered_at = Some(now);
 }
+fn pre_lower_ready_ms(cfg: &config::ArmConfig) -> u64 {
+    cfg.pre_lower_min_ms
+        .max(cfg.pre_lower_finish_ms.max(100) as u64)
+}
+
 fn maybe_brake_lower_finish(
     robot: &mut RobotState,
     arm: &mut Arm,
@@ -2655,7 +3247,7 @@ fn maybe_brake_lower_finish(
         && robot.arm_lower_finish_at.is_none()
         && robot.arm_pre_lowered_at.is_some_and(|started| {
             now.saturating_duration_since(started)
-                >= Duration::from_millis(cfg.arm.pre_lower_finish_ms.max(100) as u64)
+                >= Duration::from_millis(pre_lower_ready_ms(&cfg.arm))
         })
         && centered
         && !fatal_clip
@@ -2782,12 +3374,12 @@ fn servo_step_with_cfg(
     // Near-ball stiction detector: if the car stalls right in front of the ball (either short of
     // grab_area or failing to pivot into center_margin on a high-friction floor), smoothly ramp
     // a bounded torque boost until the ball actually advances or aligns.
-    if area_ratio >= cfg.grab.grab_area * 0.55 || engaged {
-        let (since, anchor_area, anchor_off) = *robot
-            .near_stall_anchor
-            .get_or_insert((now, area_ratio, offset.abs()));
-        let progressed =
-            area_ratio >= anchor_area + 0.015 || offset.abs() + 8 <= anchor_off;
+    if !cfg.grab.settled_pickup && (area_ratio >= cfg.grab.grab_area * 0.55 || engaged) {
+        let (since, anchor_area, anchor_off) =
+            *robot
+                .near_stall_anchor
+                .get_or_insert((now, area_ratio, offset.abs()));
+        let progressed = area_ratio >= anchor_area + 0.015 || offset.abs() + 8 <= anchor_off;
         if progressed {
             robot.near_stall_anchor = Some((now, area_ratio, offset.abs()));
             robot.near_stiction_boost = 0;
@@ -2812,6 +3404,9 @@ fn servo_step_with_cfg(
             now,
         )
     };
+    if cfg.grab.settled_pickup {
+        forward = forward.min(field::approach_limit(area_ratio, cfg));
+    }
     if forward > 0 && robot.near_stiction_boost > 0 {
         let cap = chassis
             .chase_speed_mid
@@ -3250,6 +3845,7 @@ fn begin_backoff(robot: &mut RobotState) {
 
 /// 确认够近且居中后进入抓取序列。太近的话先安排一段后退,否则直接开始左转微调。
 fn start_grab(robot: &mut RobotState, area_ratio: f32) {
+    robot.transport = Default::default();
     robot.vel_pi.reset();
     robot.reverse_braked = false;
     robot.near_stall_anchor = None;
@@ -3288,6 +3884,7 @@ fn finish_grab(
     bucket_mode: bool,
     verdict: GrabVerdict,
 ) {
+    eprintln!("[grab] stage=lift_check parallel=false verdict={verdict:?}");
     robot.last_transport_verify = None;
     robot.transport_miss_streak = 0;
     let cfg = config::get();
@@ -3405,6 +4002,8 @@ fn eval_clamp_early_pulse(
 ) -> ClampPollDecision {
     use crate::arm::claw_verdict_from_pulse;
     let Some(current) = pulse else {
+        *prev_pulse = None;
+        *stall_hits = 0;
         return ClampPollDecision::Continue;
     };
     let verdict = claw_verdict_from_pulse(pulse, cfg);
@@ -3419,6 +4018,9 @@ fn eval_clamp_early_pulse(
         return ClampPollDecision::Continue;
     }
     *stall_hits = stall_hits.saturating_add(1);
+    if *stall_hits < cfg.clamp_stable_samples.max(2) - 1 {
+        return ClampPollDecision::Continue;
+    }
     match verdict {
         GrabVerdict::Held { .. } => ClampPollDecision::EarlyHeld,
         GrabVerdict::Missed { .. } if cfg.verify_after_close => ClampPollDecision::EarlyMissed,
@@ -3509,11 +4111,17 @@ fn advance_grab_with_cfg(
             } else if let Some(started_at) = pre_lowered_at.filter(|_| !had_blind_turn) {
                 let elapsed_ms = now.saturating_duration_since(started_at).as_millis() as u64;
                 let remaining_full = cfg.arm.grab_settle_pre_close_ms.saturating_sub(elapsed_ms);
-                let min_pre_elapsed = cfg.arm.pre_lower_finish_ms.max(100) as u64;
+                let min_pre_elapsed = pre_lower_ready_ms(&cfg.arm);
                 if elapsed_ms < min_pre_elapsed {
                     // 预降刚发出不久、机械臂仍在半空：按完整下压时间补足剩余等待，严防空中提前闭爪。
                     arm.lower();
-                    remaining_full.max(cfg.arm.pre_lower_settle_ms)
+                    if cfg.arm.pre_lower_min_ms > 0 {
+                        cfg.arm
+                            .grab_settle_pre_close_ms
+                            .max(cfg.arm.pre_lower_settle_ms)
+                    } else {
+                        remaining_full.max(cfg.arm.pre_lower_settle_ms)
+                    }
                 } else {
                     arm.lower_finish();
                     cfg.arm.pre_lower_settle_ms.max(remaining_full)
@@ -3546,6 +4154,30 @@ fn advance_grab_with_cfg(
             }
         }
         GrabPhase::Lowering { until } if now >= until => {
+            if cfg.grab.settled_pickup && arm.lower_blocked(&cfg.arm) {
+                motor.brake();
+                thread::sleep(Duration::from_millis(75));
+                if stop_requested() {
+                    return;
+                }
+                if arm.lower_blocked(&cfg.arm) {
+                    eprintln!("[pickup] lower blocked, reopen and realign");
+                    record_grab_miss(robot, motor, Instant::now(), cfg);
+                    arm.grab_pos();
+                    robot.pickup.recover(Instant::now(), cfg);
+                    robot.gate.reset();
+                    robot.track = BallTrack::default();
+                    robot.prev_ema = None;
+                    robot.needs_fresh_capture = true;
+                    robot.grab_phase = GrabPhase::Homing {
+                        until: Instant::now() + Duration::from_millis(cfg.grab.grab_home_ms),
+                    };
+                    return;
+                }
+            }
+            if stop_requested() {
+                return;
+            }
             eprintln!("[grab] closing claw");
             arm.close();
             let started = Instant::now();
@@ -3566,11 +4198,19 @@ fn advance_grab_with_cfg(
         } => {
             let decision = if now >= until {
                 if cfg.arm.verify_after_close {
-                    if let GrabVerdict::Missed { pulse } = arm.verify_once() {
-                        prev_pulse = Some(pulse);
-                        ClampPollDecision::EarlyMissed
-                    } else {
-                        ClampPollDecision::EarlyHeld
+                    match arm.verify_once() {
+                        GrabVerdict::Missed { pulse } => {
+                            prev_pulse = Some(pulse);
+                            ClampPollDecision::EarlyMissed
+                        }
+                        GrabVerdict::Held { pulse } => {
+                            prev_pulse = Some(pulse);
+                            ClampPollDecision::EarlyHeld
+                        }
+                        GrabVerdict::Unknown => {
+                            prev_pulse = None;
+                            ClampPollDecision::EarlyHeld
+                        }
                     }
                 } else {
                     ClampPollDecision::EarlyHeld
@@ -3601,6 +4241,11 @@ fn advance_grab_with_cfg(
                     }
                 }
                 ClampPollDecision::EarlyHeld => {
+                    robot.close_confirmed = cfg.arm.grab_verify
+                        && matches!(
+                            crate::arm::claw_verdict_from_pulse(prev_pulse, &cfg.arm),
+                            GrabVerdict::Held { .. }
+                        );
                     if now < until {
                         eprintln!(
                             "[grab] PRAD stall early-held ({}ms, pulse {:?}) -> lifting",
@@ -3609,7 +4254,11 @@ fn advance_grab_with_cfg(
                         );
                     }
                     eprintln!("[grab] lifting");
-                    arm.lift();
+                    if cfg.grab.settled_pickup && robot.close_confirmed && cfg.arm.held_tighten_deg > 0. {
+                        arm.lift_holding(&cfg.arm);
+                    } else {
+                        arm.lift();
+                    }
                     let started = Instant::now();
                     robot.grab_phase = GrabPhase::Lifting {
                         started,
@@ -3647,6 +4296,7 @@ fn advance_grab_with_cfg(
                 finish_grab(robot, motor, Instant::now(), bucket_mode, verdict);
             } else if bucket_mode
                 && cfg.arm.lift_turn_delay_ms > 0
+                && (!cfg.arm.verify_after_close || robot.close_confirmed)
                 && now.saturating_duration_since(started)
                     >= Duration::from_millis(cfg.arm.lift_turn_delay_ms)
             {
@@ -3862,6 +4512,47 @@ mod tests {
     }
 
     #[test]
+    fn p1_field_limit_preserves_single_and_unlimited_modes() {
+        for count in [2, 3, 10] {
+            let mut trial = super::DepositCount::default();
+            for step in 1..=count {
+                assert_eq!(
+                    trial.finished(false, Some(count), Duration::ZERO),
+                    step == count
+                );
+            }
+        }
+        assert!(super::DepositCount::default().finished(true, Some(10), Duration::ZERO));
+        let mut continuous = super::DepositCount::default();
+        for _ in 0..12 {
+            assert!(!continuous.finished(false, None, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn p0_moving_wheel_blocks_release_even_with_low_average_velocity() {
+        let cfg = toml::from_str::<config::Config>(include_str!("../profiles/06-p0.toml")).unwrap();
+        let started = Instant::now();
+        let phase = super::BucketPhase::Braking {
+            started,
+            until: started + Duration::from_millis(cfg.bucket.brake_ms),
+        };
+        let mut odom = crate::odometry::Odometry::default();
+        odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, started);
+        let sample = started + Duration::from_millis(100);
+        odom.update_timed(-100, 0, &cfg.chassis, cfg.motor.ppr, sample);
+        assert!(odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, sample));
+        assert!(!super::bucket_stop_confirmed(
+            phase, &odom, true, &cfg, sample
+        ));
+        let stopped = sample + Duration::from_millis(60);
+        odom.update_timed(-100, 0, &cfg.chassis, cfg.motor.ppr, stopped);
+        assert!(super::bucket_stop_confirmed(
+            phase, &odom, true, &cfg, stopped
+        ));
+    }
+
+    #[test]
     fn bucket_stop_requires_a_fresh_sample_after_braking_and_a_healthy_encoder() {
         let (mut cfg, mut robot, now) = feedback_fixture();
         cfg.bucket.instant_stop_release = true;
@@ -3956,6 +4647,23 @@ mod tests {
         assert!(!bad_robot.odom.is_cooled_down(x, y, after_arm_gap));
         super::reset_after_bucket(&mut bad_robot, &tripped_motor, after_arm_gap, &cfg);
         assert!(bad_robot.next_search_hint.is_none());
+    }
+
+    #[test]
+    fn scan_waits_for_feedback_without_consuming_search_on_a_single_miss() {
+        let mut motor = Motor::mock();
+        let mut state = RobotState::default();
+        let cfg = config::Config::default();
+        let now = Instant::now();
+        motor.mock_encoder_failures(1);
+        super::field::search(&mut state, &mut motor, 640, now, &cfg);
+        assert_eq!(state.action, "scan_feedback_wait");
+        assert!(!state.scan.active());
+        assert!(!motor.is_commanding_motion());
+        assert_eq!(state.field_abort, None);
+        motor.mock_encoder_failures(2);
+        super::field::search(&mut state, &mut motor, 640, now, &cfg);
+        assert_eq!(state.field_abort, Some("scan_feedback_lost"));
     }
 
     fn feedback_fixture() -> (config::Config, RobotState, Instant) {
@@ -4165,6 +4873,257 @@ mod tests {
         (cfg, robot, now)
     }
     #[test]
+    fn field_clamp_traces_do_not_signal_a_grip_on_empty_closures() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let rows = include_str!("../calibration/field-data/fullcal-eHCjBd/arm_prad.csv");
+        for (stage, duration) in [
+            ("close_empty_sweep", "260"),
+            ("ball_close_fast", "300"),
+            ("ball_close_std", "420"),
+        ] {
+            let mut previous = None;
+            let mut hits = 0;
+            let mut empty = false;
+            for row in rows.lines().skip(1) {
+                let fields: Vec<_> = row.split(',').collect();
+                if fields[0] != stage
+                    || fields[1] != duration
+                    || fields[2].parse::<u64>().unwrap() < cfg.arm.clamp_early_poll_ms
+                {
+                    continue;
+                }
+                let decision = super::eval_clamp_early_pulse(
+                    Some(fields[5].parse().unwrap()),
+                    &mut previous,
+                    &mut hits,
+                    &cfg.arm,
+                );
+                assert!(
+                    !matches!(decision, super::ClampPollDecision::EarlyHeld),
+                    "{row}"
+                );
+                empty |= matches!(decision, super::ClampPollDecision::EarlyMissed);
+            }
+            assert!(empty, "{stage}");
+        }
+    }
+
+    #[test]
+    fn field_clamp_replays_all_trigger_trials_against_post_lift_verdicts() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let mut counts = [0; 2];
+        let mut decisions = Vec::new();
+        let mut premature = 0;
+        let mut delayed = 0;
+        for run in [
+            "grabcal-EejnfO",
+            "grabcal-macmll",
+            "grabcal-McEGHg",
+            "grabcal-MHbOgB",
+            "grabcal-McaoEm",
+        ] {
+            let read = |name: &str| {
+                std::fs::read_to_string(format!("calibration/field-data/{run}/{name}.csv")).unwrap()
+            };
+            let pulses = read("arm_prad");
+            for trial in read("spot_trials").lines().skip(1) {
+                let fields: Vec<_> = trial.split(',').collect();
+                assert_eq!(fields[14].parse::<i32>().unwrap(), cfg.arm.close_time_ms);
+                let held = fields[17] == "held";
+                let final_verdict = crate::arm::claw_verdict_from_pulse(
+                    Some(fields[15].parse().unwrap()),
+                    &cfg.arm,
+                );
+                assert_eq!(matches!(final_verdict, GrabVerdict::Held { .. }), held);
+                counts[usize::from(held)] += 1;
+                let readings: Vec<_> = pulses
+                    .lines()
+                    .skip(1)
+                    .filter_map(|row| {
+                        let data: Vec<_> = row.split(',').collect();
+                        if data[0] != fields[0] || data[1] != "close" {
+                            return None;
+                        }
+                        let elapsed = data[2].parse::<u64>().unwrap() + 20;
+                        let pulse = data[5].parse::<i32>().ok().filter(|value| *value >= 0);
+                        Some((elapsed, pulse))
+                    })
+                    .collect();
+                let replay = |samples, offset, interval| {
+                    let mut arm = cfg.arm;
+                    arm.clamp_stable_samples = samples;
+                    let mut previous = None;
+                    let mut hits = 0;
+                    let mut next = arm.clamp_early_poll_ms + offset;
+                    readings.iter().find_map(|&(elapsed, pulse)| {
+                        if elapsed < next || elapsed >= arm.grab_settle_close_ms {
+                            return None;
+                        }
+                        next = elapsed + interval;
+                        match super::eval_clamp_early_pulse(pulse, &mut previous, &mut hits, &arm) {
+                            super::ClampPollDecision::Continue => None,
+                            super::ClampPollDecision::EarlyHeld => Some((true, elapsed)),
+                            super::ClampPollDecision::EarlyMissed => Some((false, elapsed)),
+                        }
+                    })
+                };
+                premature += usize::from(!held && matches!(replay(2, 0, 25), Some((true, _))));
+                for interval in [cfg.arm.clamp_early_interval_ms, 32, 40, 50, 65, 90] {
+                    for offset in [0, 8, 16, 24] {
+                        let Some((early, elapsed)) =
+                            replay(cfg.arm.clamp_stable_samples, offset, interval)
+                        else {
+                            assert!(interval > cfg.arm.clamp_early_interval_ms, "{run} {trial}");
+                            delayed += 1;
+                            continue;
+                        };
+                        assert_eq!(
+                            held, early,
+                            "{run} {trial} offset={offset} interval={interval}"
+                        );
+                        if offset == 0 && interval == cfg.arm.clamp_early_interval_ms {
+                            decisions.push(elapsed);
+                        }
+                    }
+                }
+            }
+        }
+        decisions.sort_unstable();
+        assert_eq!(counts, [20, 32]);
+        assert_eq!(premature, 1);
+        assert_eq!(delayed, 260);
+        assert_eq!(decisions.len(), 52);
+        assert_eq!(
+            (decisions[0], decisions[25] + decisions[26], decisions[51]),
+            (463, 994, 652)
+        );
+    }
+
+    #[test]
+    fn field_pre_lower_cannot_skip_the_measured_minimum_travel() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let now = Instant::now();
+        let mut robot = RobotState {
+            grab_phase: GrabPhase::Turn,
+            arm_pre_lowered_at: Some(now - Duration::from_millis(500)),
+            ..Default::default()
+        };
+        robot.gate.ema = 0.37;
+        let mut arm = Arm::mock();
+        super::maybe_brake_lower_finish(&mut robot, &mut arm, &cfg, now, true, false);
+        assert!(robot.arm_lower_finish_at.is_none());
+        super::advance_grab_with_cfg(&mut robot, &mut Motor::mock(), &mut arm, true, &cfg, now);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Lowering { until } if until == now + Duration::from_millis(cfg.arm.grab_settle_pre_close_ms))
+        );
+    }
+
+    #[test]
+    fn pending_lift_turns_only_on_recent_memory_after_clamp_confirmation() {
+        use crate::{
+            geometry::{Kind, Measurement, Point, Pose},
+            navigation::Guidance,
+            odometry::Alignment,
+            world_map::Observation,
+        };
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let start = Instant::now();
+        let mut robot = RobotState {
+            pending_lift_verify: Some(start + Duration::from_secs(1)),
+            ..Default::default()
+        };
+        robot.bucket.start();
+        let mut motor = Motor::mock();
+        let observation = Observation {
+            measurement: Measurement {
+                local: Point {
+                    forward: 0.,
+                    left: 900.,
+                },
+                error_mm: 25.,
+                confidence: 0.94,
+            },
+            width: 145.,
+            source: 0,
+        };
+        for step in 0..4 {
+            let now = start + Duration::from_millis(step * 40);
+            robot.spatial.encoder((0, 0), now, false, &cfg);
+            robot.spatial.world.begin_frame(now, &cfg);
+            robot
+                .spatial
+                .world
+                .observe(Kind::Bucket, &[observation], Pose::default(), now, &cfg);
+        }
+        let now = start + Duration::from_millis(160);
+        robot.spatial.world.begin_frame(now, &cfg);
+        robot.spatial.alignment = Alignment::Ok;
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            now,
+            &cfg
+        ));
+        assert_eq!(robot.spatial.guidance, Guidance::Hold);
+        robot.close_confirmed = true;
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            now,
+            &cfg
+        ));
+        assert_eq!(robot.spatial.guidance, Guidance::Rotate(-30));
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            now + Duration::from_millis(150),
+            &cfg
+        ));
+        assert_eq!(robot.spatial.guidance, Guidance::Hold);
+    }
+
+    #[test]
+    fn pending_lift_cannot_approach_or_release_even_with_visible_bucket() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let now = Instant::now();
+        let mut robot = RobotState {
+            pending_lift_verify: Some(now + Duration::from_millis(100)),
+            close_confirmed: true,
+            ..Default::default()
+        };
+        robot.bucket.start();
+        let mut motor = Motor::mock();
+        crate::commands::take();
+        let bucket = crate::bucket::BucketResult {
+            x: 50,
+            y: 5,
+            w: 540,
+            h: 350,
+            cx: 320,
+            cy: 180,
+            area_ratio: 0.8,
+        };
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[bucket],
+            false,
+            now,
+            &cfg
+        ));
+        assert_eq!(robot.spatial.guidance, crate::navigation::Guidance::Hold);
+        assert!(crate::commands::take()
+            .iter()
+            .all(|event| matches!(event, crate::commands::Event::Motor(0x12, _))));
+    }
+
+    #[test]
     fn clamp_early_exit_held_on_two_stationary_pulses() {
         let (cfg, mut robot, now) = clamp_fixture();
         let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
@@ -4176,6 +5135,7 @@ mod tests {
             (1, Some(held_p)),
             (2, None),
             (3, Some(held_p - 2)),
+            (4, Some(held_p - 4)),
         ] {
             Arm::mock_pulses([pulse, None]);
             super::advance_grab_with_cfg(
@@ -4188,7 +5148,7 @@ mod tests {
             );
             assert_eq!(
                 matches!(robot.grab_phase, GrabPhase::Lifting { .. }),
-                tick == 3
+                tick == 4
             );
         }
 
@@ -4363,6 +5323,569 @@ mod tests {
 
     fn board_profile() -> config::Config {
         toml::from_str(include_str!("../profiles/01-safe-baseline.toml")).unwrap()
+    }
+
+    #[test]
+    fn p0_control_sample_separates_commands_feedback_and_brakes() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock();
+        let initial = super::control_sample(&robot, &motor, &cfg);
+        assert_eq!(initial.pwm, None);
+        assert_eq!(initial.ticks, None);
+        assert_eq!(initial.encoder_age_us, None);
+        motor.drive(-40, 45);
+        motor.last_encoder_ticks = Some((-227, 300));
+        motor.encoder_sample_time = Some(Instant::now() - Duration::from_millis(25));
+        motor.encoder_failures = 1;
+        robot.spatial.reason = "visual_only";
+        robot.spatial.local.odom.v_mm_s = 25.0;
+        robot.spatial.local.odom.omega_rad_s = 0.75;
+        robot.bucket.force_approaching(0.2);
+        let moving = super::control_sample(&robot, &motor, &cfg);
+        assert!(matches!(moving.pwm, Some((left, right)) if left < 0 && right > 0));
+        assert_eq!(moving.ticks, Some((-227, 300)));
+        assert!(moving.encoder_age_us.unwrap() >= 25_000);
+        assert_eq!(moving.encoder_failures, 1);
+        assert_eq!(moving.reason, "visual_only");
+        assert_eq!(moving.v_mm_s, 25.0);
+        assert_eq!(moving.omega_rad_s, 0.75);
+        assert_eq!(moving.tracked_bucket_area, Some(0.2));
+        assert_eq!(moving.state, "bucket_approach");
+        motor.brake();
+        let braking = super::control_sample(&robot, &motor, &cfg);
+        assert_eq!(braking.pwm, None);
+        assert_eq!(braking.ticks, moving.ticks);
+    }
+
+    #[test]
+    fn p0_visual_grab_verify_deposit_and_stop() {
+        let mut cfg: config::Config =
+            toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        cfg.grab.miss_backoff_ms = 0;
+        config::with_test_config(cfg, || {
+            use crate::bucket::{
+                BucketOutcome, BucketPhase, BucketResult, BucketVision, FrameView,
+            };
+            use crate::geometry::{Kind, Measurement, Point, Pose};
+            use crate::world_map::Observation;
+            let mut robot = RobotState::default();
+            let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+            let now = Instant::now();
+            let observation = Observation {
+                measurement: Measurement {
+                    local: Point::polar(145., 0.),
+                    error_mm: 24.,
+                    confidence: 0.95,
+                },
+                width: 300.,
+                source: 0,
+            };
+            for _ in 0..3 {
+                robot
+                    .spatial
+                    .world
+                    .observe(Kind::Ball, &[observation], Pose::default(), now, &cfg);
+            }
+            robot.spatial.quality = crate::odometry::Quality::Good;
+            let mut stages = 0;
+            for index in 0..=24 {
+                let at = now - Duration::from_millis((25 - index) * 60);
+                robot.spatial.encoder((0, 0), at, false, &cfg);
+                let size = if index < 2 { 205. } else { 300. };
+                let offset = super::handle_at(
+                    &[ball(360., 180., size)],
+                    (640, 360),
+                    None,
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    at,
+                );
+                assert!(offset.is_some_and(|pixels| pixels.abs() <= 10));
+                if size == 205. {
+                    assert!(robot.arm_pre_lowered_at.is_none());
+                }
+                if robot.action == "stage" {
+                    stages += 1;
+                }
+                if matches!(robot.grab_phase, GrabPhase::Turn) {
+                    break;
+                }
+            }
+            assert_eq!(stages, 1);
+            assert!(matches!(robot.grab_phase, GrabPhase::Turn));
+            assert!(!motor.is_commanding_motion());
+            super::advance_grab_with_cfg(
+                &mut robot,
+                &mut motor,
+                &mut arm,
+                true,
+                &cfg,
+                Instant::now(),
+            );
+            let GrabPhase::Lowering { until } = robot.grab_phase else {
+                panic!("missing lower stroke")
+            };
+            super::advance_grab_with_cfg(&mut robot, &mut motor, &mut arm, true, &cfg, until);
+            let GrabPhase::Clamping { started, .. } = robot.grab_phase else {
+                panic!("missing clamp")
+            };
+            for (elapsed, pulse) in [(436, 940), (496, 939), (556, 939)] {
+                assert!(matches!(robot.grab_phase, GrabPhase::Clamping { .. }));
+                Arm::mock_pulses([Some(pulse), None]);
+                super::advance_grab_with_cfg(
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    true,
+                    &cfg,
+                    started + Duration::from_millis(elapsed),
+                );
+            }
+            let GrabPhase::Lifting { started, until } = robot.grab_phase else {
+                panic!("missing lift")
+            };
+            assert!(robot.close_confirmed);
+            let turning = started + Duration::from_millis(350);
+            super::advance_grab_with_cfg(&mut robot, &mut motor, &mut arm, true, &cfg, turning);
+            assert_eq!(robot.pending_lift_verify, Some(until));
+            assert_eq!(robot.bucket.phase(), BucketPhase::Find);
+            let target = BucketResult {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 360,
+                cx: 320,
+                cy: 180,
+                area_ratio: 1.,
+            };
+            assert!(super::guide_bucket(
+                &mut robot,
+                &mut motor,
+                &[target],
+                true,
+                turning,
+                &cfg
+            ));
+            assert!(!motor.is_commanding_motion());
+            for pulse in [Some(835), None] {
+                let mut failed = robot;
+                Arm::mock_pulses([pulse, None]);
+                super::poll_pending_lift_verify(&mut failed, &mut motor, &mut arm, until, &cfg);
+                assert!(!failed.bucket.is_active());
+                assert!(failed.spatial.world.carried.is_none());
+                assert!(matches!(failed.grab_phase, GrabPhase::Homing { .. }));
+                assert!(!motor.is_commanding_motion());
+            }
+            Arm::mock_pulses([Some(951), None]);
+            super::poll_pending_lift_verify(&mut robot, &mut motor, &mut arm, until, &cfg);
+            assert!(robot.spatial.world.carried.is_some());
+            let mut vision = BucketVision::default();
+            let mut step_bucket = |robot: &mut RobotState, time: Instant, stopped: bool| {
+                robot.bucket.bind_frame(Some(target));
+                robot.bucket.step_with_hybrid(
+                    FrameView {
+                        width: 640,
+                        height: 360,
+                        pixels: &[],
+                        planar: crate::camera::PlanarFormat::I422,
+                    },
+                    &mut motor,
+                    &mut arm,
+                    time,
+                    &mut vision,
+                    &cfg.bucket,
+                    false,
+                    None,
+                    stopped,
+                    None,
+                );
+            };
+            for index in 1..=6 {
+                step_bucket(&mut robot, until + Duration::from_millis(index * 60), false);
+                if matches!(robot.bucket.phase(), BucketPhase::Braking { .. }) {
+                    break;
+                }
+            }
+            let BucketPhase::Braking { started, .. } = robot.bucket.phase() else {
+                panic!("missing brake")
+            };
+            robot.spatial.encoder((0, 0), started, false, &cfg);
+            let stopped_at = started + Duration::from_millis(100);
+            robot.spatial.encoder((0, 0), stopped_at, false, &cfg);
+            let stopped = super::bucket_stop_confirmed(
+                robot.bucket.phase(),
+                &robot.spatial.local.odom,
+                true,
+                &cfg,
+                stopped_at,
+            );
+            assert!(stopped);
+            step_bucket(&mut robot, stopped_at, stopped);
+            let BucketPhase::DepositRelease { until } = robot.bucket.phase() else {
+                panic!("missing release")
+            };
+            robot.spatial.release_at(stopped_at, stopped, &cfg);
+            assert!(robot.spatial.world.carried.is_none());
+            robot
+                .bucket
+                .step_timed_with_distance(&mut motor, &mut arm, until, None);
+            let BucketPhase::Backoff { until } = robot.bucket.phase() else {
+                panic!("missing retreat")
+            };
+            robot.bucket.step_timed_with_distance(
+                &mut motor,
+                &mut arm,
+                until - Duration::from_millis(600),
+                None,
+            );
+            assert!(motor.is_commanding_motion());
+            assert_eq!(
+                robot
+                    .bucket
+                    .step_timed_with_distance(&mut motor, &mut arm, until, None),
+                BucketOutcome::Finished
+            );
+            assert!(!motor.is_commanding_motion());
+            assert!(cfg.bucket.stop_after_deposit);
+        });
+    }
+
+    #[test]
+    fn assist_bucket_requires_fresh_visual_confirmation_across_turns() {
+        use crate::bucket::{BucketPhase, BucketResult, BucketVision, FrameView};
+        use crate::commands::{take, Event};
+        use crate::geometry::{Kind, Measurement, Point, Pose};
+        use crate::world_map::Observation;
+        let mut cfg: config::Config =
+            toml::from_str(include_str!("../profiles/05-map-smart.toml")).unwrap();
+        cfg.world_map.bucket_confirm_frames = 1;
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        robot.spatial.quality = crate::odometry::Quality::Good;
+        robot.bucket.start();
+        let start = Instant::now();
+        let result = BucketResult {
+            x: 250,
+            y: 80,
+            w: 140,
+            h: 140,
+            cx: 320,
+            cy: 150,
+            area_ratio: 0.08,
+        };
+        let observation = Observation {
+            measurement: Measurement {
+                local: Point::polar(1000., 0.),
+                error_mm: 30.,
+                confidence: 0.95,
+            },
+            width: 140.,
+            source: 0,
+        };
+        take();
+        for step in 0..6 {
+            let now = start + Duration::from_millis(step * 60);
+            robot.spatial.world.begin_frame(now, &cfg);
+            if step == 2 {
+                assert!(super::guide_bucket(
+                    &mut robot,
+                    &mut motor,
+                    &[],
+                    false,
+                    now,
+                    &cfg
+                ));
+                assert_eq!(robot.bucket.confirm_count(), 0);
+                continue;
+            }
+            robot
+                .spatial
+                .world
+                .observe(Kind::Bucket, &[observation], Pose::default(), now, &cfg);
+            assert!(!super::guide_bucket(
+                &mut robot,
+                &mut motor,
+                &[result],
+                false,
+                now,
+                &cfg
+            ));
+            robot.bucket.step_with_hybrid(
+                FrameView {
+                    pixels: &[],
+                    width: 640,
+                    height: 360,
+                    planar: crate::camera::PlanarFormat::I422,
+                },
+                &mut motor,
+                &mut arm,
+                now,
+                &mut BucketVision::default(),
+                &cfg.bucket,
+                false,
+                None,
+                false,
+                None,
+            );
+            let expected = if step == 5 {
+                BucketPhase::Approaching
+            } else {
+                BucketPhase::Find
+            };
+            assert_eq!(robot.bucket.phase(), expected);
+        }
+        assert!(take()
+            .iter()
+            .all(|event| matches!(event, Event::Motor(0x12, _))));
+    }
+
+    #[test]
+    fn assist_actuator_rejects_translation_and_hands_visual_control_back() {
+        use crate::commands::{take, Event};
+        use crate::navigation::Guidance;
+        let cfg = toml::from_str(include_str!("../profiles/05-map-smart.toml")).unwrap();
+        let mut motor = Motor::mock();
+        for blocked in [Guidance::Arc(31, 48), Guidance::Shift(28), Guidance::Hold] {
+            take();
+            assert!(super::apply_guidance(
+                Guidance::Rotate(-63),
+                &mut motor,
+                &cfg
+            ));
+            let wheels: Vec<_> = take()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Motor(0x10, payload) => {
+                        Some(i16::from_be_bytes([payload[1], payload[2]]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(wheels.len(), 2);
+            assert!(wheels[0] < 0 && wheels[0] == -wheels[1]);
+            assert!(super::apply_guidance(blocked, &mut motor, &cfg));
+            assert!(!motor.is_commanding_motion());
+            assert!(take()
+                .iter()
+                .all(|event| !matches!(event, Event::Motor(0x10, _))));
+        }
+        for visual in [Guidance::Visual(0), Guidance::Legacy, Guidance::Search] {
+            assert!(!super::apply_guidance(visual, &mut motor, &cfg));
+            assert!(take().is_empty());
+        }
+    }
+
+    #[test]
+    fn assist_guide_bucket_brakes_on_frame_rejected_when_near_and_preserves_turn_hint() {
+        use crate::bucket::{BucketPhase, BucketResult, BucketVision, FrameView};
+        use crate::commands::{take, Event};
+        use crate::geometry::{Kind, Measurement, Point, Pose};
+        use crate::odometry::{Alignment, Quality};
+        use crate::world_map::Observation;
+
+        let mut cfg: config::Config =
+            toml::from_str(include_str!("../profiles/05-map-smart.toml")).unwrap();
+        cfg.world_map.bucket_confirm_frames = 1;
+        cfg.bucket.confirm_frames = 1;
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        robot.spatial.quality = Quality::Good;
+        robot.bucket.start();
+        let start = Instant::now();
+
+        // 1) Remember a bucket to the LEFT (+left) so assist_turn sets search_sign = -1.
+        let obs_left = Observation {
+            measurement: Measurement {
+                local: Point {
+                    forward: 0.,
+                    left: 900.,
+                },
+                error_mm: 30.,
+                confidence: 0.95,
+            },
+            width: 140.,
+            source: 0,
+        };
+        robot
+            .spatial
+            .world
+            .observe(Kind::Bucket, &[obs_left], Pose::default(), start, &cfg);
+        robot
+            .spatial
+            .world
+            .begin_frame(start + Duration::from_millis(60), &cfg);
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            start + Duration::from_millis(60),
+            &cfg,
+        ));
+        assert_eq!(robot.bucket.search_sign(), -1);
+        // Simulate brake/unseen hold resetting BucketHunter: search_sign must stay -1 (left),
+        // not revert to initial_search_dir (+1 right).
+        robot.spatial.local.odom.theta_rad = std::f32::consts::FRAC_PI_2;
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            start + Duration::from_millis(120),
+            &cfg,
+        ));
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[],
+            false,
+            start + Duration::from_millis(360),
+            &cfg,
+        ));
+        assert_eq!(robot.bucket.search_sign(), -1);
+
+        // 2) Enter BucketPhase::Approaching near the bucket, then inject StaleImage:
+        // guide_bucket MUST brake (CMD_BRAKE 0x12) and return true, never coast with standby!
+        let close_bucket = BucketResult {
+            x: 160,
+            y: 40,
+            w: 320,
+            h: 280,
+            cx: 320,
+            cy: 180,
+            area_ratio: 0.40,
+        };
+        robot.bucket.bind_frame_confirmed(Some(close_bucket), false);
+        robot.bucket.step_with_hybrid(
+            FrameView {
+                pixels: &[],
+                width: 640,
+                height: 360,
+                planar: crate::camera::PlanarFormat::I422,
+            },
+            &mut motor,
+            &mut arm,
+            start + Duration::from_millis(400),
+            &mut BucketVision::default(),
+            &cfg.bucket,
+            false,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(robot.bucket.phase(), BucketPhase::Approaching);
+        robot.spatial.alignment = Alignment::StaleImage;
+        take();
+        assert!(super::guide_bucket(
+            &mut robot,
+            &mut motor,
+            &[close_bucket],
+            true,
+            start + Duration::from_millis(450),
+            &cfg,
+        ));
+        assert_eq!(robot.spatial.reason, "frame_rejected");
+        let events = take();
+        assert!(
+            !events.is_empty() && events.iter().all(|e| matches!(e, Event::Motor(0x12, _))),
+            "expected CMD_BRAKE only on near frame_rejected, got {events:?}"
+        );
+    }
+
+    #[test]
+    fn assist_guide_ball_resets_stale_track_on_visual_close_and_hold() {
+        use crate::bucket::FrameView;
+        use crate::frame_feed::Stamp;
+        use crate::navigation::Sightings;
+
+        let cfg: config::Config =
+            toml::from_str(include_str!("../profiles/05-map-smart.toml")).unwrap();
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        let start = Instant::now();
+        robot.spatial.encoder((0, 0), start, false, &cfg);
+        let t1 = start + Duration::from_millis(50);
+        robot.spatial.encoder((0, 0), t1, false, &cfg);
+
+        // Seed stale BallTrack on the far left (e.g. a previous ball).
+        robot
+            .track
+            .select(&[ball(80., 180., 36.)], 640, 360, 8, None);
+        assert!(robot.track.last.is_some());
+
+        // Now a close bottom-clipped ball appears on the right (visual_close, plan.locked == None).
+        let clipped_right = [Detection {
+            score: 0.95,
+            bbox: Box2d {
+                x: 520.,
+                y: 295.,
+                w: 180.,
+                h: 130.,
+            },
+            ..Default::default()
+        }];
+        robot.spatial.observe(
+            Sightings {
+                stamp: Stamp {
+                    requested: t1,
+                    delivered: t1,
+                    sequence: 1,
+                },
+                frame: FrameView {
+                    pixels: &[],
+                    width: 640,
+                    height: 360,
+                    planar: crate::camera::PlanarFormat::I422,
+                },
+                balls: Some(&clipped_right),
+                buckets: None,
+                ball_conf: 0.5,
+                carrying: false,
+            },
+            t1,
+            &cfg,
+        );
+        let mut prev_offset = Some(-240);
+        let (chosen, guided) = super::guide_ball(
+            &mut robot,
+            &mut motor,
+            &mut arm,
+            &clipped_right,
+            640,
+            360,
+            false,
+            t1,
+            &mut prev_offset,
+            &cfg,
+        );
+        assert!(!guided);
+        assert_eq!(robot.spatial.reason, "visual_close");
+        assert_eq!(chosen.len(), 1);
+        assert!(prev_offset.is_none());
+        // BallTrack MUST immediately accept the visual_close detection instead of stalling 8 frames!
+        assert!(robot.track.select(chosen, 640, 360, 8, None).is_some());
+
+        // StaleImage -> Guidance::Hold (!near) must also clear stale BallTrack.
+        robot.spatial.alignment = crate::odometry::Alignment::StaleImage;
+        let (_, hold_guided) = super::guide_ball(
+            &mut robot,
+            &mut motor,
+            &mut arm,
+            &clipped_right,
+            640,
+            360,
+            false,
+            t1 + Duration::from_millis(50),
+            &mut prev_offset,
+            &cfg,
+        );
+        assert!(hold_guided);
+        assert!(robot.track.last.is_none());
     }
 
     #[test]
@@ -4678,6 +6201,34 @@ mod tests {
             assert_eq!(matches!(robot.grab_phase, GrabPhase::Backoff), hit == 2);
         }
     }
+    #[test]
+    fn blocked_vision_wait_only_brakes_after_error_returns() {
+        use crate::commands::{take, Event};
+        use std::sync::mpsc;
+        let (entered, wait_for_entry) = mpsc::sync_channel(0);
+        let (release, blocked) = mpsc::sync_channel(0);
+        let (complete, observed) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut robot = RobotState::default();
+            let mut motor = Motor::mock();
+            let mut arm = Arm::mock();
+            motor.drive(35, 35);
+            take();
+            entered.send(()).unwrap();
+            blocked.recv().unwrap();
+            assert!(motor.is_commanding_motion());
+            assert!(take().is_empty());
+            on_frame_error(&mut robot, &mut motor, &mut arm);
+            complete.send(take()).unwrap();
+        });
+        wait_for_entry.recv().unwrap();
+        assert!(matches!(observed.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
+        release.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![Event::Motor(0x12, vec![0]), Event::Motor(0x12, vec![1])]);
+        worker.join().unwrap();
+    }
+
     #[test]
     fn replay_failure_brakes_both_wheels_and_invalidates_pending_actions() {
         use crate::commands::{take, Event};
@@ -5797,8 +7348,8 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, Event::Servo(s) if s.ends_with("T160!"))),
-            "expected lower_finish T160! command, got {events:?}"
+                .any(|e| matches!(e, Event::Servo(s) if s.ends_with("T0160!"))),
+            "expected lower_finish T0160! command, got {events:?}"
         );
 
         // Case B (adversarial): pre_lower was issued ONLY 50ms ago -> arm still mid-air,

@@ -1,6 +1,8 @@
 #!/bin/sh
-# Pre-warm akars binary, active cvimodel, TPU shared libraries, and USB UVC camera
-# into RAM (/tmp/akars-warm + kernel session cache) before a match starts.
+# Pre-warm akars binary (ext4 page cache), active cvimodel (/tmp RAM), TPU shared
+# libraries (page cache), and USB UVC camera (kernel session cache) before a match.
+# Note: StarryOS tmpfs reports st_size=0 on stat(), so executables must run from
+# /root/akars while model data loads cleanly from /tmp/akars-warm/active.cvimodel.
 # Zero ext4 writes: all staging and logs live under /tmp.
 #
 # Usage: sh /root/warmup.sh [--model-only] [--no-camera] [--force]
@@ -86,18 +88,11 @@ MODEL=$(resolve_model)
 staged_bin=skip
 staged_model=skip
 
-if [ "$MODEL_ONLY" -eq 0 ] && [ -x "$AKARS_HOME/akars" ]; then
-    bin_stamp=$(file_stamp "$AKARS_HOME/akars" || true)
-    cur_bin_stamp=$(cat "$WARM_DIR/bin.meta" 2>/dev/null || true)
-    if [ "$FORCE" -eq 1 ] || [ ! -x "$WARM_DIR/akars" ] || [ -z "$bin_stamp" ] || [ "$bin_stamp" != "$cur_bin_stamp" ]; then
-        cp "$AKARS_HOME/akars" "$WARM_DIR/akars.tmp"
-        chmod 755 "$WARM_DIR/akars.tmp"
-        mv -f "$WARM_DIR/akars.tmp" "$WARM_DIR/akars"
-        printf '%s\n' "$bin_stamp" >"$WARM_DIR/bin.meta"
-        staged_bin=copied
-    else
-        staged_bin=cached
-    fi
+# Remove any legacy tmpfs executable copies (StarryOS tmpfs execve returns EINVAL).
+safe_rm "$WARM_DIR/akars" "$WARM_DIR/akars.tmp" "$WARM_DIR/bin.meta"
+
+if [ "$MODEL_ONLY" -eq 0 ] && [ -r "$AKARS_HOME/akars" ]; then
+    cat "$AKARS_HOME/akars" >/dev/null 2>&1 && staged_bin=pagecache || staged_bin=warn
 fi
 
 if [ -r "$MODEL" ]; then
@@ -131,9 +126,7 @@ if [ "$NO_CAMERA" -eq 0 ]; then
     if /bin/sh /etc/init.d/chenlongos-akars status >/dev/null 2>&1 || pidof akars >/dev/null 2>&1; then
         cam_status=busy
     else
-        WARM_BIN="$AKARS_HOME/akars"
-        [ -x "$WARM_DIR/akars" ] && WARM_BIN="$WARM_DIR/akars"
-        if "$WARM_BIN" camera-warm --config "$AKARS_HOME/akars.toml" --prepare >>"$LOG" 2>&1; then
+        if "$AKARS_HOME/akars" camera-warm --config "$AKARS_HOME/akars.toml" --prepare >>"$LOG" 2>&1; then
             cam_status=ok
         else
             cam_status=warn

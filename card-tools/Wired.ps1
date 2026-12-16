@@ -23,14 +23,14 @@ try {
         throw "到 $robot 的路由未走直连网口，请检查 WLAN 和 VPN 网段。"
     }
     $options = @('-F', $config, '-b', $localAddress, 'aka00-wired')
-    $report = & ssh.exe @options 'cat /proc/aka00_eth /proc/net/dev && sh /etc/init.d/chenlongos-akars status'
+    $report = & ssh.exe @options 'if [ -r /proc/aka00_loader ]; then cat /proc/aka00_loader; fi; cat /proc/aka00_eth /proc/net/dev && sh /etc/init.d/chenlongos-akars status'
     $status = $LASTEXITCODE
     $report | Write-Host
     if ($status -ne 0 -and !($status -eq 1 -and $report -match '^akars stopped')) {
         throw "SSH 或状态检查失败，退出码 $status。"
     }
     if (!($report -match 'wired12 eth0 state=registered .*link_mbps=(10|100)\b') -or
-        !($report -match '^akars (running|stopped)')) { throw '网卡或应用状态不符合有线调试版预期。' }
+        !($report -match '^akars (running|stopped|busy)')) { throw '网卡或应用状态不符合有线调试版预期。' }
     if ($CheckOnly) { return }
     & ssh.exe @options
     exit $LASTEXITCODE

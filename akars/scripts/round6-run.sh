@@ -16,12 +16,8 @@ uptime_sec() {
 }
 
 same_controller() {
-    [ "$(cat "$pidfile" 2>/dev/null)" = "$controller" ] || return 1
-    exe=$(readlink "/proc/$controller/exe" 2>/dev/null || true)
-    case "$exe" in
-        /root/akars|/tmp/akars-warm/akars) return 0 ;;
-        *) return 1 ;;
-    esac
+    [ "$(cat "$pidfile" 2>/dev/null)" = "$controller" ] &&
+        [ "$(readlink "/proc/$controller/exe" 2>/dev/null)" = /root/akars ]
 }
 
 ready() {

@@ -1,0 +1,16 @@
+buckets=1 cold_solve_us p50=4303 p95=4456 max=4574
+buckets=1 Nearest drive_mm=24301 turns_deg=2681 model_s=163.57
+buckets=1 RoundTrip drive_mm=25732 turns_deg=2717 model_s=169.38
+buckets=1 Global drive_mm=24054 turns_deg=2717 model_s=162.87
+buckets=2 cold_solve_us p50=11257 p95=11495 max=11584
+buckets=2 Nearest drive_mm=19382 turns_deg=2361 model_s=142.15
+buckets=2 RoundTrip drive_mm=21147 turns_deg=2406 model_s=149.33
+buckets=2 Global drive_mm=18491 turns_deg=2414 model_s=139.08
+buckets=3 cold_solve_us p50=20286 p95=20540 max=20656
+buckets=3 Nearest drive_mm=13034 turns_deg=1819 model_s=112.97
+buckets=3 RoundTrip drive_mm=14503 turns_deg=2049 model_s=120.95
+buckets=3 Global drive_mm=12722 turns_deg=1859 model_s=112.05
+buckets=4 cold_solve_us p50=32201 p95=32413 max=32415
+buckets=4 Nearest drive_mm=12707 turns_deg=1780 model_s=111.42
+buckets=4 RoundTrip drive_mm=12753 turns_deg=1819 model_s=112.11
+buckets=4 Global drive_mm=13196 turns_deg=1450 model_s=111.22

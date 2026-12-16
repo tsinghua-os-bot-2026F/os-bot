@@ -3,6 +3,8 @@ use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod frame;
+
 const FRAME_SOF0: u8 = 0xAA;
 const FRAME_SOF1: u8 = 0x55;
 
@@ -21,10 +23,12 @@ const RSP_NACK: u8 = 0x81;
 const DRIVE_KEEPALIVE: Duration = Duration::from_millis(80);
 /// Tight reply timeout for live encoder polls (16B prior drive + 5B query + ACKs + 13B reply ~4ms at 115200 baud).
 const LIVE_ENCODER_TIMEOUT: Duration = Duration::from_millis(15);
-/// Consecutive encoder read failures before temporarily backing off polls.
+/// Two 50 ms slices were observed on older single-core images. Only wait this long at rest.
+const IDLE_ENCODER_TIMEOUT: Duration = Duration::from_millis(120);
+/// CMD_GET_ENCODER has no request id. Let a late frame arrive before draining RX and re-querying.
+const ENCODER_QUIET: Duration = Duration::from_millis(110);
 pub(crate) const ENCODER_FAIL_LIMIT: u8 = 3;
-/// Backoff window when encoder fails repeatedly, preventing FPS drops.
-const ENCODER_BACKOFF: Duration = Duration::from_secs(2);
+const ENCODER_BACKOFF: Duration = Duration::from_millis(150);
 /// Post-open UART settle delay before sending `CMD_INIT` to ESP32.
 const MOTOR_OPEN_SETTLE: Duration = Duration::from_millis(100);
 
@@ -43,7 +47,10 @@ impl PendingMotor {
     pub fn finish(mut self) -> io::Result<Motor> {
         let remaining = settle_remaining(self.opened_at.elapsed());
         if !remaining.is_zero() {
-            eprintln!("[dbg][motor] settling remaining {}ms", remaining.as_millis());
+            eprintln!(
+                "[dbg][motor] settling remaining {}ms",
+                remaining.as_millis()
+            );
             thread::sleep(remaining);
         }
         Motor::clear_pending_input(&mut self.port)?;
@@ -51,6 +58,7 @@ impl PendingMotor {
 
         let mut motor = Motor {
             port: Some(self.port),
+            trace: crate::command_trace::CommandTrace::from_env()?,
             speed_scale: self.config.speed_scale,
             min_speed: self.config.min_speed,
             last_drive: None,
@@ -60,7 +68,10 @@ impl PendingMotor {
             enc_backoff_until: None,
             encoder_failures: 0,
             encoder_timeouts: 0,
+            encoder_slow: 0,
+            encoder_max_us: 0,
             encoder_sample_time: None,
+            last_encoder_ticks: None,
         };
         motor.cmd_init()?;
         eprintln!("[dbg][motor] CMD_INIT done, sending CMD_CONFIG");
@@ -90,28 +101,52 @@ impl Default for MotorConfig {
     }
 }
 
-pub struct EncoderReader(SerialPort);
+pub struct EncoderReader {
+    port: SerialPort,
+    retry_at: Option<Instant>,
+}
 
 impl EncoderReader {
     pub fn open(device: &str) -> io::Result<Self> {
-        crate::pinmux::configure_for_device(device);
-        let mut port = SerialPort::open(device, 115200, true)?;
-        let _ = port.drain_rx(512);
-        Ok(Self(port))
+        Self::open_probe(device, false)
     }
+
+    fn open_probe(device: &str, send_init: bool) -> io::Result<Self> {
+        Ok(Self {
+            port: Motor::open_probe(device, send_init)?,
+            retry_at: None,
+        })
+    }
+
     pub fn read(&mut self) -> io::Result<((i32, i32), Instant)> {
-        let started = Instant::now();
-        let _ = self.0.drain_rx(256);
-        self.0
-            .write_all(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])?;
-        let (_, left, right) =
-            Motor::read_encoder_reply_with_ack_skip(&mut self.0, LIVE_ENCODER_TIMEOUT)?;
-        Ok(((left, right), started + started.elapsed() / 2))
+        self.read_with_timeout(IDLE_ENCODER_TIMEOUT)
+    }
+
+    /// Exercise the moving controller's deadline without sending any motor commands.
+    pub fn read_live(&mut self) -> io::Result<((i32, i32), Instant)> {
+        self.read_with_timeout(LIVE_ENCODER_TIMEOUT)
+    }
+
+    fn read_with_timeout(&mut self, timeout: Duration) -> io::Result<((i32, i32), Instant)> {
+        if let Some(until) = self.retry_at.take() {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        let result = Motor::query_encoder_port(&mut self.port, timeout);
+        if result.is_err() {
+            self.retry_at = Some(Instant::now() + ENCODER_QUIET);
+        }
+        result
+    }
+
+    fn probe(&mut self) -> io::Result<(u8, i32, i32)> {
+        let ((left, right), _) = self.read_with_timeout(Duration::from_millis(200))?;
+        Ok((CMD_GET_ENCODER, left, right))
     }
 }
 
 pub struct Motor {
     port: Option<SerialPort>,
+    trace: Option<crate::command_trace::CommandTrace>,
     speed_scale: i32,
     min_speed: i32,
     last_drive: Option<(i16, i16, Instant)>,
@@ -121,7 +156,10 @@ pub struct Motor {
     enc_backoff_until: Option<Instant>,
     pub encoder_failures: u64,
     pub encoder_timeouts: u64,
+    encoder_slow: u64,
+    encoder_max_us: u128,
     pub encoder_sample_time: Option<Instant>,
+    pub(crate) last_encoder_ticks: Option<(i32, i32)>,
 }
 
 impl Motor {
@@ -150,6 +188,7 @@ impl Motor {
     pub fn mock() -> Self {
         Self {
             port: None,
+            trace: None,
             speed_scale: MotorConfig::default().speed_scale,
             min_speed: 0,
             last_drive: None,
@@ -159,7 +198,10 @@ impl Motor {
             enc_backoff_until: None,
             encoder_failures: 0,
             encoder_timeouts: 0,
+            encoder_slow: 0,
+            encoder_max_us: 0,
             encoder_sample_time: None,
+            last_encoder_ticks: None,
         }
     }
 
@@ -176,19 +218,31 @@ impl Motor {
         self.commanding_motion
     }
 
+    pub(crate) fn trace_frame(&mut self, stamp: Option<crate::frame_feed::Stamp>) {
+        if let Some(trace) = &mut self.trace {
+            trace.frame(stamp);
+        }
+    }
+
     pub fn commanded_wheels(&self) -> [bool; 2] {
         self.last_drive
             .map_or([false; 2], |(left, right, _)| [left != 0, right != 0])
     }
 
-    /// True when the live encoder is currently healthy (not tripped by repeated failures).
-    /// Use this when deciding whether to trust encoder distance for early-exit maneuvers.
-    pub fn encoder_healthy(&self) -> bool {
-        self.enc_fail_streak < ENCODER_FAIL_LIMIT
+    pub(crate) fn last_sent_pwm(&self) -> Option<(i16, i16)> {
+        self.last_drive.map(|(left, right, _)| (left, right))
     }
 
-    /// True when a live encoder poll is allowed (either healthy, or the 2s backoff expired
-    /// and it is time to probe for recovery).
+    /// One failed transaction invalidates feedback until the next valid sample.
+    pub fn encoder_healthy(&self) -> bool {
+        self.enc_fail_streak == 0
+    }
+
+    pub(crate) fn encoder_disconnected(&self) -> bool {
+        self.enc_fail_streak >= ENCODER_FAIL_LIMIT
+    }
+
+    /// True once the previous transaction's quiet period has elapsed.
     pub fn encoder_poll_ready(&self) -> bool {
         self.encoder_poll_ready_at(Instant::now())
     }
@@ -214,19 +268,31 @@ impl Motor {
     }
 
     pub fn brake(&mut self) {
-        self.last_drive = None;
-        self.commanding_motion = false;
-        self.send_paired_single_byte(CMD_BRAKE);
+        if let Err(err) = self.try_brake() {
+            eprintln!("[motor] paired brake write failed: {err}");
+        }
     }
 
     pub fn standby(&mut self) {
+        if let Err(err) = self.try_standby() {
+            eprintln!("[motor] paired stop write failed: {err}");
+        }
+    }
+
+    pub fn try_brake(&mut self) -> io::Result<()> {
         self.last_drive = None;
         self.commanding_motion = false;
-        self.send_paired_single_byte(CMD_STOP);
+        self.send_paired_single_byte(CMD_BRAKE)
+    }
+
+    pub fn try_standby(&mut self) -> io::Result<()> {
+        self.last_drive = None;
+        self.commanding_motion = false;
+        self.send_paired_single_byte(CMD_STOP)
     }
 
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
-        if crate::robot::stop_requested() {
+        if crate::robot::stop_requested() || !self.encoder_healthy() {
             self.brake();
             return;
         }
@@ -236,10 +302,8 @@ impl Motor {
         self.cmd_set_speeds(left, right);
     }
 
-    /// Poll live encoder counts `(left, right)` over the active motor link (`CMD 0x22`).
-    /// Uses RX-only flush (never wipes pending motor TX commands!), skips any delayed
-    /// `RSP_ACK` frames from preceding async drive/brake packets, and applies a recoverable
-    /// circuit breaker so persistent disconnects never degrade FPS.
+    /// Send one query. A missed deadline brakes both wheels and holds motion until
+    /// an on-time sample from a subsequent query, including during the quiet period.
     pub fn read_encoder(&mut self) -> io::Result<(i32, i32)> {
         let now = Instant::now();
         if !self.encoder_poll_ready_at(now) {
@@ -248,44 +312,73 @@ impl Motor {
                 "encoder poll backed off",
             ));
         }
+        let moving = self.commanding_motion;
+        let timeout = if moving || !self.encoder_healthy() {
+            LIVE_ENCODER_TIMEOUT
+        } else {
+            IDLE_ENCODER_TIMEOUT
+        };
         let Some(port) = &mut self.port else {
             return Ok((0, 0));
         };
-        let _ = port.drain_rx(256);
-        let res = port
-            .write_all(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])
-            .and_then(|()| Self::read_encoder_reply_with_ack_skip(port, LIVE_ENCODER_TIMEOUT))
-            .map(|(_, l, r)| (l, r));
+        let res = Self::query_encoder_port(port, timeout);
         let completed = Instant::now();
+        let elapsed = completed.duration_since(now);
+        self.record_encoder_outcome(res.is_ok(), completed);
+        self.encoder_max_us = self.encoder_max_us.max(elapsed.as_micros());
         match &res {
-            Ok(_) => self.encoder_sample_time = Some(now + completed.duration_since(now) / 2),
+            Ok((ticks, sampled)) => {
+                self.last_encoder_ticks = Some(*ticks);
+                self.encoder_sample_time = Some(*sampled);
+                if elapsed >= LIVE_ENCODER_TIMEOUT {
+                    self.encoder_slow += 1;
+                }
+            }
             Err(error) => {
                 self.encoder_failures += 1;
                 self.encoder_timeouts += u64::from(error.kind() == io::ErrorKind::TimedOut);
                 if self.encoder_failures == 1 || self.encoder_failures.is_multiple_of(16) {
                     eprintln!(
-                        "[encoder] failures={} timeouts={} last={error}",
-                        self.encoder_failures, self.encoder_timeouts
+                        "[encoder] failures={} timeouts={} moving={moving} elapsed_us={} limit_ms={} last={error}",
+                        self.encoder_failures, self.encoder_timeouts, elapsed.as_micros(), timeout.as_millis()
                     );
                 }
             }
         }
-        self.record_encoder_outcome(res.is_ok(), completed);
-        res
+        res.map(|(ticks, _)| ticks)
     }
 
-    fn read_encoder_reply_with_ack_skip(
+    fn query_encoder_port(
         port: &mut SerialPort,
         timeout: Duration,
-    ) -> io::Result<(u8, i32, i32)> {
-        let deadline = Instant::now() + timeout;
-        Self::consume_encoder_frames(move || {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            Self::read_frame_stack(port, remaining)
-        })
+    ) -> io::Result<((i32, i32), Instant)> {
+        let started = Instant::now();
+        let deadline = started + timeout;
+        if port.drain_rx(256)? >= 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "encoder RX backlog",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "encoder RX drain timed out",
+            ));
+        }
+        port.write_all(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])?;
+        let (_, left, right) = Self::consume_encoder_frames(|| frame::read_until(port, deadline))?;
+        let done = Instant::now();
+        if done >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "late encoder frame"));
+        }
+        let elapsed = done.duration_since(started);
+        let sampled = if elapsed >= LIVE_ENCODER_TIMEOUT {
+            started
+        } else {
+            started + elapsed / 2
+        };
+        Ok(((left, right), sampled))
     }
 
     fn consume_encoder_frames(
@@ -327,8 +420,14 @@ impl Motor {
             self.enc_backoff_until = None;
         } else {
             self.enc_fail_streak = self.enc_fail_streak.saturating_add(1);
-            if self.enc_fail_streak >= ENCODER_FAIL_LIMIT {
-                self.enc_backoff_until = Some(now + ENCODER_BACKOFF);
+            let delay = if self.encoder_disconnected() {
+                ENCODER_BACKOFF
+            } else {
+                ENCODER_QUIET
+            };
+            self.enc_backoff_until = Some(now + delay);
+            if self.commanding_motion {
+                self.brake();
             }
         }
     }
@@ -435,7 +534,7 @@ impl Motor {
         Ok(())
     }
 
-    fn send_paired_single_byte(&mut self, cmd: u8) {
+    fn send_paired_single_byte(&mut self, cmd: u8) -> io::Result<()> {
         let mut packet = [0u8; 12];
         for (id, frame) in packet.as_chunks_mut::<6>().0.iter_mut().enumerate() {
             let payload = [id as u8];
@@ -451,10 +550,12 @@ impl Motor {
             crate::commands::record(crate::commands::Event::Motor(cmd, payload.to_vec()));
         }
         if let Some(port) = &mut self.port {
-            if let Err(err) = port.write_all(&packet) {
-                eprintln!("[motor] paired cmd 0x{cmd:02X} write failed: {err}");
+            port.write_all(&packet)?;
+            if let Some(trace) = &mut self.trace {
+                trace.record(cmd);
             }
         }
+        Ok(())
     }
 
     fn cmd_set_speeds(&mut self, left_pwm: i16, right_pwm: i16) {
@@ -499,6 +600,9 @@ impl Motor {
                 self.last_drive = None;
                 return;
             }
+            if let Some(trace) = &mut self.trace {
+                trace.record(CMD_SET_SPEED);
+            }
             if !self.logged_drive && (left_pwm != 0 || right_pwm != 0) {
                 self.logged_drive = true;
                 eprintln!("[motor] first drive sent left_pwm={left_pwm} right_pwm={right_pwm}");
@@ -530,8 +634,7 @@ impl Motor {
     }
 
     pub fn inspect_encoder_with_init(device: &str, send_init: bool) -> io::Result<(u8, i32, i32)> {
-        let mut port = Self::open_probe(device, send_init)?;
-        Self::query_encoder_port(&mut port)
+        EncoderReader::open_probe(device, send_init)?.probe()
     }
 
     pub fn watch_encoder(
@@ -540,10 +643,10 @@ impl Motor {
         samples: u32,
         interval_ms: u64,
     ) -> io::Result<()> {
-        let mut port = Self::open_probe(device, send_init)?;
+        let mut reader = EncoderReader::open_probe(device, send_init)?;
         let mut prev: Option<(i32, i32)> = None;
         for i in 0..samples {
-            match Self::query_encoder_port(&mut port) {
+            match reader.probe() {
                 Ok((reply, left, right)) => {
                     let (dl, dr) = prev.map_or((0, 0), |(pl, pr)| {
                         (left.wrapping_sub(pl), right.wrapping_sub(pr))
@@ -560,12 +663,6 @@ impl Motor {
             }
         }
         Ok(())
-    }
-
-    fn query_encoder_port(port: &mut SerialPort) -> io::Result<(u8, i32, i32)> {
-        let _ = port.drain_rx(256);
-        port.write_all_drain(&[FRAME_SOF0, FRAME_SOF1, CMD_GET_ENCODER, 0, CMD_GET_ENCODER])?;
-        Self::read_encoder_reply_with_ack_skip(port, Duration::from_millis(200))
     }
 
     fn send_frame(&mut self, cmd: u8, payload: &[u8]) -> io::Result<()> {
@@ -595,77 +692,11 @@ impl Motor {
         Self::read_frame_stack(port, timeout)
     }
 
-    /// Zero-allocation stack-backed UART frame reader (handles payloads up to 64 bytes).
     fn read_frame_stack(
         port: &mut SerialPort,
         timeout: Duration,
     ) -> io::Result<Option<(u8, [u8; 64], usize)>> {
-        let deadline = Instant::now() + timeout;
-        let mut payload = [0u8; 64];
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            if port.read_byte(remaining)? != Some(FRAME_SOF0) {
-                continue;
-            }
-            if port.read_byte(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            )? != Some(FRAME_SOF1)
-            {
-                continue;
-            }
-            let Some(cmd) = port.read_byte(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            )?
-            else {
-                return Ok(None);
-            };
-            let Some(len) = port.read_byte(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            )?
-            else {
-                return Ok(None);
-            };
-            let n = len as usize;
-            if n > payload.len() {
-                continue;
-            }
-            let mut ok = true;
-            for byte in &mut payload[..n] {
-                let Some(value) = port.read_byte(
-                    deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(50)),
-                )?
-                else {
-                    ok = false;
-                    break;
-                };
-                *byte = value;
-            }
-            if !ok {
-                return Ok(None);
-            }
-            let Some(chk) = port.read_byte(
-                deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(50)),
-            )?
-            else {
-                return Ok(None);
-            };
-            if checksum(cmd, len, &payload[..n]) == chk {
-                return Ok(Some((cmd, payload, n)));
-            }
-        }
+        frame::read_until(port, Instant::now() + timeout)
     }
 }
 
@@ -673,6 +704,12 @@ impl Drop for Motor {
     fn drop(&mut self) {
         if let Err(err) = self.send_frame(CMD_RESET, &[]) {
             eprintln!("[motor] CMD_RESET write failed: {err}");
+        }
+        if self.encoder_max_us != 0 {
+            eprintln!(
+                "[encoder-summary] max_us={} slow_ok={} failures={} timeouts={}",
+                self.encoder_max_us, self.encoder_slow, self.encoder_failures, self.encoder_timeouts
+            );
         }
     }
 }
@@ -704,6 +741,24 @@ fn to_pwm(speed: i32, scale: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::{checksum, map_deadzone, to_pwm};
+
+    #[test]
+    fn assist_search_and_turn_use_field_pwm_levels() {
+        let cfg: crate::config::Config =
+            toml::from_str(include_str!("../profiles/05-map-smart.toml")).unwrap();
+        for speed in [cfg.chassis.idle_speed, cfg.bucket.search_speed] {
+            let pwm = |value| {
+                to_pwm(
+                    map_deadzone(value, cfg.motor.min_speed),
+                    cfg.motor.speed_scale,
+                )
+            };
+            assert_eq!(
+                [pwm(speed + 22), pwm(speed), pwm(speed * 3 / 4)],
+                [44, 35, 29]
+            );
+        }
+    }
 
     #[test]
     fn handshake_skips_only_complete_encoder_frames_and_requires_ack() {
@@ -803,14 +858,16 @@ mod tests {
         assert!(motor.encoder_poll_ready_at(t0));
         motor.record_encoder_outcome(false, t0);
         motor.record_encoder_outcome(false, t0);
-        assert!(motor.encoder_healthy());
-        assert!(motor.encoder_poll_ready_at(t0));
+        assert!(!motor.encoder_healthy());
+        assert!(!motor.encoder_disconnected());
+        assert!(!motor.encoder_poll_ready_at(t0));
+        assert!(motor.encoder_poll_ready_at(t0 + super::ENCODER_QUIET));
         motor.record_encoder_outcome(false, t0);
         assert!(!motor.encoder_healthy());
+        assert!(motor.encoder_disconnected());
         assert!(motor.enc_backoff_until.is_some());
-        // During 2s backoff, polling is suppressed.
-        assert!(!motor.encoder_poll_ready_at(t0 + std::time::Duration::from_millis(500)));
-        // Once 2s backoff expires, poll_ready turns true so the caller can probe and recover!
+        assert!(!motor.encoder_poll_ready_at(t0 + super::ENCODER_QUIET));
+        assert!(motor.encoder_poll_ready_at(t0 + std::time::Duration::from_millis(200)));
         assert!(motor.encoder_poll_ready_at(t0 + super::ENCODER_BACKOFF));
         motor.record_encoder_outcome(true, t0 + super::ENCODER_BACKOFF);
         assert!(motor.encoder_healthy());
@@ -829,6 +886,72 @@ mod tests {
         let (code, l, r) =
             super::Motor::consume_encoder_frames(|| Ok(seq.next().flatten())).unwrap();
         assert_eq!((code, l, r), (0x22, 1234, -567));
+    }
+
+    #[test]
+    fn late_reply_is_drained_after_braking_and_does_not_replace_fresh_counts() {
+        use super::{Duration, Motor, SerialPort, CMD_BRAKE, CMD_GET_ENCODER, CMD_SET_SPEED};
+        use std::io::{ErrorKind, Read, Write};
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        host.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut motor = Motor::mock();
+        motor.port = Some(SerialPort::from_file(OwnedFd::from(host).into()));
+        motor.drive(25, 25);
+        let mut speed = [0; 16];
+        peer.read_exact(&mut speed).unwrap();
+        assert_eq!((speed[2], speed[10]), (CMD_SET_SPEED, CMD_SET_SPEED));
+        let last = std::time::Instant::now();
+        motor.encoder_sample_time = Some(last);
+        motor.last_encoder_ticks = Some((8, 9));
+        assert_eq!(motor.read_encoder().unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(!motor.is_commanding_motion());
+        assert_eq!(motor.last_encoder_ticks, Some((8, 9)));
+        assert_eq!(motor.encoder_sample_time, Some(last));
+        let query = [0xaa, 0x55, CMD_GET_ENCODER, 0, CMD_GET_ENCODER];
+        let mut emitted = [0; 17];
+        peer.read_exact(&mut emitted).unwrap();
+        assert_eq!(emitted[..5], query);
+        assert_eq!((emitted[7], emitted[13]), (CMD_BRAKE, CMD_BRAKE));
+        assert_eq!(motor.read_encoder().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!((motor.encoder_failures, motor.encoder_timeouts), (1, 1));
+        peer.write_all(&[0xaa, 0x55, 0x22, 8, 0, 0, 0, 6, 0, 0, 0, 6, 0x2a]).unwrap();
+        motor.enc_backoff_until = None;
+        let worker = std::thread::spawn(move || {
+            let mut bytes = [0; 5];
+            peer.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes, query);
+            peer.write_all(&[0xaa, 0x55, 0x80, 0, 0x80, 0xaa, 0xaa, 0x55, 0x22]).unwrap();
+            peer.write_all(&[8, 0, 0, 0, 10, 0, 0, 0, 11, 0x2b]).unwrap();
+            peer
+        });
+        assert_eq!(motor.read_encoder().unwrap(), (10, 11));
+        let _peer = worker.join().unwrap();
+        assert!(motor.encoder_sample_time.unwrap() > last);
+        assert_eq!(motor.enc_fail_streak, 0);
+        assert!(!motor.is_commanding_motion());
+        motor.port.take();
+    }
+
+    #[test]
+    fn one_missed_reply_brakes_and_requires_a_new_sample_before_motion() {
+        let mut motor = super::Motor::mock();
+        let now = std::time::Instant::now();
+        motor.drive(25, 25);
+        assert!(motor.is_commanding_motion());
+        motor.record_encoder_outcome(false, now);
+        assert!(!motor.is_commanding_motion());
+        motor.drive(25, -25);
+        assert!(!motor.is_commanding_motion());
+        assert!(motor.encoder_poll_ready_at(now + super::ENCODER_QUIET));
+        motor.drive(25, -25);
+        assert!(!motor.is_commanding_motion());
+        motor.record_encoder_outcome(true, now + super::ENCODER_QUIET);
+        motor.drive(25, -25);
+        assert!(motor.is_commanding_motion());
     }
 
     #[test]

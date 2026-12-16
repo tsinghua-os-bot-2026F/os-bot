@@ -25,9 +25,10 @@ pub struct Planner {
     challenger: Option<Id>,
     streak: u16,
     pub switches: u32,
+    route: crate::route::Cache,
 }
 
-fn clearance(point: Point, bounds: [f32; 4]) -> Option<f32> {
+pub(crate) fn clearance(point: Point, bounds: [f32; 4]) -> Option<f32> {
     let [min_x, min_y, max_x, max_y] = bounds;
     (max_x > min_x && max_y > min_y).then(|| {
         (point.forward - min_x)
@@ -94,11 +95,43 @@ pub fn path_clear_to(
     })
 }
 
+pub(crate) fn first_obstruction<'world>(
+    pose: Pose,
+    target: Point,
+    target_id: Id,
+    world: &'world WorldMap,
+    now: Instant,
+    cfg: &Config,
+) -> Option<&'world Object> {
+    if pose.position.distance(target) < 450. {
+        return None;
+    }
+    world
+        .objects()
+        .filter(|item| item.kind == Kind::Bucket && item.id != target_id && item.eligible(now, cfg))
+        .filter_map(|item| {
+            let (along, gap) = crate::route::segment_distance(pose.position, target, item.position);
+            (along > 0. && along < 1. && gap < crate::route::radius(item, cfg))
+                .then_some((along, item))
+        })
+        .min_by(|first, second| first.0.total_cmp(&second.0))
+        .map(|(_, item)| item)
+}
+
 impl Planner {
     pub fn clear(&mut self) {
         self.locked = None;
         self.challenger = None;
         self.streak = 0;
+        self.route.invalidate();
+    }
+
+    pub fn route_solves(&self) -> u32 {
+        self.route.solves
+    }
+
+    pub fn planned_bucket(&self) -> Option<Id> {
+        self.route.choice(self.locked?).map(|choice| choice.bucket)
     }
 
     fn target(
@@ -119,7 +152,9 @@ impl Planner {
         let per_rad = speed / params.turn_deg_s.max(1.).to_radians();
         let uncertainty = item.uncertainty(now);
         let mut cost = distance;
-        if item.kind == Kind::Ball && strategy != Strategy::Nearest {
+        if item.kind == Kind::Ball
+            && matches!(strategy, Strategy::RoundTrip | Strategy::EstimatedTime)
+        {
             let best_bucket = world
                 .objects()
                 .filter(|other| other.kind == Kind::Bucket && other.eligible(now, cfg))
@@ -208,6 +243,28 @@ impl Planner {
         freeze: bool,
         cfg: &Config,
     ) -> Option<NavigationTarget> {
+        let global = match kind {
+            Kind::Ball => cfg.planner.ball_strategy,
+            Kind::Bucket => cfg.planner.bucket_strategy,
+        } == Strategy::Global;
+        let freeze = freeze
+            || (global
+                && self
+                    .locked
+                    .and_then(|id| world.get(id))
+                    .is_some_and(|item| {
+                        item.visible()
+                            && item.eligible(now, cfg)
+                            && item.kind == kind
+                            && pose.position.distance(item.position) < 450.
+                    }));
+        if global && quality == Quality::Good && !freeze {
+            self.route.refresh(world, pose, kind, now, cfg);
+        } else if quality != Quality::Good || !global {
+            self.route.invalidate();
+        }
+        let use_route =
+            global && quality == Quality::Good && !freeze && self.route.best().is_some();
         let valid = |item: &&Object| {
             let freeze_grace = freeze
                 && Some(item.id) == self.locked
@@ -222,10 +279,28 @@ impl Planner {
                 && !clearance(item.position, cfg.planner.arena_bounds_mm)
                     .is_some_and(|distance| distance < -item.error_mm)
         };
-        let candidates = world
-            .objects()
-            .filter(valid)
-            .map(|item| Self::target(item, world, pose, now, cfg));
+        let clear = |item: &Object| {
+            first_obstruction(pose, item.position, item.id, world, now, cfg).is_none()
+        };
+        let prefer_clear = !freeze
+            && quality == Quality::Good
+            && cfg.planner.tangent_avoidance
+            && cfg.map_control()
+            && (cfg.assist() || cfg.planner.arena_bounds_mm == [0.; 4])
+            && world.objects().filter(valid).any(clear);
+        let reachable = |item: &&Object| valid(item) && (!prefer_clear || clear(item));
+        let ranked = use_route
+            && world
+                .objects()
+                .filter(reachable)
+                .any(|item| self.route.choice(item.id).is_some());
+        let candidates = world.objects().filter(reachable).filter_map(|item| {
+            let mut target = Self::target(item, world, pose, now, cfg);
+            if ranked {
+                target.cost = self.route.choice(item.id)?.cost * cfg.planner.travel_mm_s;
+            }
+            Some(target)
+        });
         let current = candidates.clone().find(|item| Some(item.id) == self.locked);
         if freeze && self.locked.is_some() {
             self.challenger = None;
@@ -240,7 +315,13 @@ impl Planner {
             return None;
         };
         let best = candidates
-            .filter(|item| item.cost - minimum.cost <= minimum.uncertainty.max(item.uncertainty))
+            .filter(|item| {
+                if ranked {
+                    item.cost == minimum.cost
+                } else {
+                    item.cost - minimum.cost <= minimum.uncertainty.max(item.uncertainty)
+                }
+            })
             .min_by(|first, second| {
                 second
                     .source
@@ -253,9 +334,16 @@ impl Planner {
             })
             .unwrap_or(minimum);
         if let Some(old) = current.filter(|_| cfg.planner.target_lock) {
-            let threshold = (old.cost * cfg.planner.switch_advantage.clamp(0., 1.))
-                .max(old.uncertainty.max(best.uncertainty));
-            if best.id == old.id || old.cost - best.cost < threshold || best.source.is_none() {
+            let relative = old.cost * cfg.planner.switch_advantage.clamp(0., 1.);
+            let threshold = if ranked {
+                relative.min(0.6 * cfg.planner.travel_mm_s)
+            } else {
+                relative.max(old.uncertainty.max(best.uncertainty))
+            };
+            if best.id == old.id
+                || old.cost - best.cost < threshold
+                || (!ranked && best.source.is_none())
+            {
                 self.challenger = None;
                 self.streak = 0;
                 return Some(old);
@@ -272,7 +360,8 @@ impl Planner {
         if self.locked.is_some() && self.locked != Some(best.id) {
             self.switches = self.switches.saturating_add(1);
         }
-        self.clear();
+        self.challenger = None;
+        self.streak = 0;
         self.locked = Some(best.id);
         Some(best)
     }

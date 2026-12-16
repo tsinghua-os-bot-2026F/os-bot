@@ -502,6 +502,13 @@ def stage(mode, job):
         fat, old = split_card(backup, work)
         readable, repaired = checked_root(old, work, job)
         baseline = readable if repaired else old
+        if mode == 'pull' and extract(readable, 'root/aka00-race-p0', job / 'logs/race.json'):
+            for name in ('race.log', 'control.csv', 'map.csv', 'race.log.prev', 'control.csv.prev',
+                         'map.csv.prev', 'akars.toml'):
+                extract(readable, 'root/' + name, job / 'logs' / name)
+            (job / 'race-only').write_text('P0\n')
+            print('已识别比赛版，保留本机离线镜像。')
+            return
         export_logs(readable, job / 'logs')
         if mode == 'pull':
             hook = work / 'startup'

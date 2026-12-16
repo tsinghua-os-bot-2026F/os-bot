@@ -74,6 +74,7 @@ pub struct ChassisConfig {
     pub cam_exposure_100us: u32,
     pub cam_gain: u16,
     pub cam_wb_temp_k: u16,
+    pub cam_auto_wb: bool,
     /// `lock_exposure = true` 且未指定全手动曝光/白平衡时，锁定前丢弃的自动收敛预热帧数。
     pub cam_warmup_frames: u8,
     pub camera_mmap: bool,
@@ -159,6 +160,7 @@ impl Default for ChassisConfig {
             cam_exposure_100us: 0,
             cam_gain: 0,
             cam_wb_temp_k: 0,
+            cam_auto_wb: false,
             cam_warmup_frames: 3,
             camera_mmap: false,
             brake_decel_mm_s2: 0.0,
@@ -205,6 +207,7 @@ pub enum GrabTurnDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct GrabConfig {
+    pub settled_pickup: bool,
     /// “够近可抓”的面积阈值。
     pub grab_area: f32,
     /// “太近了、先后退”的面积阈值,须大于 grab_area;相等时每次抓取起手都会
@@ -253,6 +256,7 @@ pub struct GrabConfig {
 impl Default for GrabConfig {
     fn default() -> Self {
         Self {
+            settled_pickup: false,
             grab_area: GRAB_AREA,
             grab_area_max: GRAB_AREA_MAX,
             grab_offset_px: 0,
@@ -332,6 +336,7 @@ pub struct BucketConfig {
     pub yolo_min_color_ratio: f32,
     pub instant_stop_release: bool,
     pub min_brake_ms: u64,
+    pub stop_confirm_timeout_ms: u64,
     pub prior_turn_deg: f32,
     pub prior_turn_speed: i32,
     pub prior_decel_deg: f32,
@@ -350,6 +355,7 @@ pub struct BucketConfig {
     pub adaptive_dead_zone: bool,
     /// 松爪后是否将机械臂归位与倒车退离并行重叠。
     pub parallel_deposit_home: bool,
+    pub stop_after_deposit: bool,
     /// 编码器定距投桶后退目标距离(mm), 0 = 纯按 deposit_backoff_ms 定时。
     pub deposit_backoff_dist_mm: f32,
     /// 强光高光空洞补偿: 当填充度 >= 0.65 且包围盒占满画面时用包围盒补偿面积比。
@@ -404,6 +410,7 @@ impl Default for BucketConfig {
             yolo_min_color_ratio: 0.12,
             instant_stop_release: false,
             min_brake_ms: 60,
+            stop_confirm_timeout_ms: 0,
             prior_turn_deg: 0.0,
             prior_turn_speed: 0,
             prior_decel_deg: 30.0,
@@ -416,6 +423,7 @@ impl Default for BucketConfig {
             min_cy_frac: 0.0,
             adaptive_dead_zone: false,
             parallel_deposit_home: false,
+            stop_after_deposit: false,
             deposit_backoff_dist_mm: 0.0,
             specular_hole_fill: false,
             fast_confirm_area: 0.0,
@@ -448,10 +456,13 @@ pub struct ArmConfig {
     pub clamp_early_poll_ms: u64,
     pub clamp_early_interval_ms: u64,
     pub clamp_stall_delta_pulse: i32,
+    pub clamp_stable_samples: u8,
+    pub pre_lower_min_ms: u64,
     /// 爪子张开角度(舵机2)。
     pub id2_angle_open: f32,
     /// 爪子闭合角度(舵机2)。
     pub id2_angle_close: f32,
+    pub held_tighten_deg: f32,
     /// 舵机全量程角度,用于角度→脉宽映射。
     pub angle_max: f32,
     /// 脉宽下限(对应 0°)。
@@ -507,8 +518,11 @@ impl Default for ArmConfig {
             clamp_early_poll_ms: 0,
             clamp_early_interval_ms: 25,
             clamp_stall_delta_pulse: 12,
+            clamp_stable_samples: 2,
+            pre_lower_min_ms: 0,
             id2_angle_open: ID2_ANGLE_OPEN,
             id2_angle_close: ID2_ANGLE_CLOSE,
+            held_tighten_deg: 0.0,
             angle_max: ANGLE_MAX,
             pulse_min: PULSE_MIN,
             pulse_max: PULSE_MAX,
@@ -667,6 +681,7 @@ impl Default for CameraGeometry {
 pub struct WorldMapConfig {
     pub enabled: bool,
     pub observe_only: bool,
+    pub assist_only: bool,
     pub max_balls: usize,
     pub max_buckets: usize,
     pub ball_memory_sec: u64,
@@ -685,6 +700,7 @@ impl Default for WorldMapConfig {
         Self {
             enabled: false,
             observe_only: true,
+            assist_only: false,
             max_balls: 24,
             max_buckets: 8,
             ball_memory_sec: 45,
@@ -707,11 +723,18 @@ pub enum Strategy {
     Nearest,
     RoundTrip,
     EstimatedTime,
+    Global,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct PlannerConfig {
+    pub discount: f32,
+    pub bearing_lock: bool,
+    pub contact_loop: bool,
+    pub smart_exit: bool,
+    pub tangent_avoidance: bool,
+    pub exit_straight_mm: f32,
     pub ball_strategy: Strategy,
     pub bucket_strategy: Strategy,
     pub target_lock: bool,
@@ -729,6 +752,12 @@ impl Default for PlannerConfig {
     fn default() -> Self {
         Self {
             ball_strategy: Strategy::Nearest,
+            discount: 0.95,
+            bearing_lock: false,
+            contact_loop: false,
+            smart_exit: false,
+            tangent_avoidance: false,
+            exit_straight_mm: 110.,
             bucket_strategy: Strategy::Nearest,
             target_lock: true,
             switch_advantage: 0.20,
@@ -754,6 +783,7 @@ pub enum ScanMode {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct NavigationConfig {
+    pub scan_speed: i32,
     pub initial_scan: ScanMode,
     pub sector_count: usize,
     pub fast_turn_angle_deg: f32,
@@ -768,6 +798,7 @@ pub struct NavigationConfig {
 impl Default for NavigationConfig {
     fn default() -> Self {
         Self {
+            scan_speed: 0,
             initial_scan: ScanMode::Adaptive,
             sector_count: 24,
             fast_turn_angle_deg: 90.,
@@ -782,23 +813,72 @@ impl Default for NavigationConfig {
 }
 
 impl Config {
+    pub fn pickup_aim_px(&self, image_width: i32, area: f32) -> i32 {
+        let full_at = if self.grab.settled_pickup { 0.68 } else { 1.0 };
+        let fraction = (area / (self.grab.grab_area * full_at).max(0.001))
+            .clamp(0., 1.)
+            .sqrt();
+        (self.grab.grab_offset_px as f32 * image_width as f32
+            / self.chassis.reference_frame_width.max(1.)
+            * fraction)
+            .round() as i32
+    }
+
     pub fn mapping(&self) -> bool {
         self.world_map.enabled && self.localization.enabled
     }
 
-    pub fn smart(&self) -> bool {
+    pub fn map_control(&self) -> bool {
         self.mapping()
             && !self.world_map.observe_only
-            && self.localization.calibrated
-            && self.camera.calibrated
             && self.arm.grab_verify
+            && (self.world_map.assist_only
+                || (self.localization.calibrated && self.camera.calibrated))
             && self.mapping_valid()
+    }
+
+    pub fn smart(&self) -> bool {
+        !self.world_map.assist_only && self.map_control()
+    }
+
+    pub fn assist(&self) -> bool {
+        self.world_map.assist_only && self.map_control()
     }
 
     pub fn mapping_valid(&self) -> bool {
         let map = self.world_map;
         let [min_x, min_y, max_x, max_y] = self.planner.arena_bounds_mm;
         self.camera.valid()
+            && (self.navigation.scan_speed == 0
+                || (map.assist_only
+                    && (1..=self.chassis.idle_speed).contains(&self.navigation.scan_speed)))
+            && (!self.grab.settled_pickup
+                || (map.assist_only
+                    && self.arm.grab_verify
+                    && (0.0..=3.0).contains(&self.arm.held_tighten_deg)
+                    && self.arm.id2_angle_close >= self.arm.held_tighten_deg
+                    && (1..=40).contains(&self.chassis.center_margin)
+                    && (0.0..=0.15).contains(&self.grab.grab_hysteresis_frac)
+                    && self.grab.grab_turn_count == 0
+                    && (0.15..=0.65).contains(&self.grab.grab_area)
+                    && (self.grab.grab_area + 0.04..=0.85).contains(&self.grab.grab_area_max)
+                    && (1..=20).contains(&self.grab.settle_stable_px)
+                    && (50..=500).contains(&self.grab.grab_confirm_ms)
+                    && (40..=200).contains(&self.grab.grab_backoff_ms)
+                    && (5.0..=60.).contains(&self.chassis.stop_v_mm_s)
+                    && (50.0..=3000.).contains(&self.chassis.brake_decel_mm_s2)
+                    && self.arm.verify_after_close))
+            && (!map.assist_only
+                || (!map.observe_only
+                    && !self.chassis.use_encoder_odom
+                    && !self.chassis.arena_map
+                    && self.chassis.explore_drive_ms == 0
+                    && self.navigation.initial_scan == ScanMode::Adaptive
+                    && self.navigation.turn_brake_ms <= 400
+                    && (1..=100).contains(&self.motor.speed_scale)
+                    && (0..=100).contains(&self.motor.min_speed)
+                    && (1..=100).contains(&self.chassis.idle_speed)
+                    && (1..=100).contains(&self.bucket.search_speed)))
             && self.localization.frame_delay_ms <= 170
             && self.motor.ppr > 0
             && (10.0..=300.).contains(&self.chassis.wheel_diameter_mm)
@@ -818,6 +898,8 @@ impl Config {
             && (0.01..=1.).contains(&self.bucket.yolo_handoff_area)
             && (0.02..=1.).contains(&self.bucket.area_deposit)
             && self.planner.switch_confirm_frames > 0
+            && (0.90..=1.0).contains(&self.planner.discount)
+            && (100.0..=250.0).contains(&self.planner.exit_straight_mm)
             && self.planner.max_grab_retries > 0
             && self.planner.failed_ball_cooldown_sec <= 600
             && (100..=2000).contains(&self.localization.pose_history_ms)
@@ -846,6 +928,23 @@ impl Config {
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CONFIG: std::cell::Cell<Option<Config>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_config(cfg: Config, run: impl FnOnce()) {
+    struct Restore(Option<Config>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_CONFIG.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_CONFIG.replace(Some(cfg)));
+    run();
+}
+
 /// 板端默认配置路径,与二进制 `/root/akars` 同目录。
 pub const DEFAULT_CONFIG_PATH: &str = "/root/akars.toml";
 
@@ -856,6 +955,10 @@ pub fn init(cfg: Config) {
 
 /// 读取当前配置;未 [`init`] 时返回默认值(单元测试走这条路径)。
 pub fn get() -> Config {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_CONFIG.get() {
+        return cfg;
+    }
     CONFIG.get().copied().unwrap_or_default()
 }
 
@@ -890,7 +993,18 @@ pub fn checked(path: &Path) -> Result<Config, String> {
     if !ignored.is_empty() {
         return Err(format!("unknown fields: {ignored:?}"));
     }
-    if cfg.world_map.enabled && (!cfg.mapping() || !cfg.mapping_valid()) {
+    if cfg.bucket.stop_confirm_timeout_ms > 0
+        && (!cfg.bucket.instant_stop_release
+            || !(cfg.assist() || cfg.smart() || cfg.chassis.use_encoder_odom)
+            || !(5.0..=100.).contains(&cfg.chassis.stop_v_mm_s)
+            || cfg.bucket.stop_confirm_timeout_ms
+                <= cfg.bucket.brake_ms.max(cfg.bucket.min_brake_ms))
+    {
+        return Err("invalid encoder stop confirmation parameters".into());
+    }
+    if (cfg.world_map.enabled || cfg.world_map.assist_only || cfg.grab.settled_pickup || cfg.navigation.scan_speed != 0)
+        && (!cfg.mapping() || !cfg.mapping_valid())
+    {
         return Err("invalid map or localization parameters".into());
     }
     Ok(cfg)

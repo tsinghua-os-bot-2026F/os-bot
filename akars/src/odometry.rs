@@ -154,6 +154,7 @@ pub struct Odometry {
     last_enc: Option<(i32, i32)>,
     last_time: Option<Instant>,
     vel_time: Option<Instant>,
+    max_wheel_mm_s: f32,
     bucket_xy: Option<(f32, f32)>,
     stall_since: Option<Instant>,
     sweep_accum_rad: f32,
@@ -171,6 +172,7 @@ impl Default for Odometry {
             last_enc: None,
             last_time: None,
             vel_time: None,
+            max_wheel_mm_s: 0.,
             bucket_xy: None,
             stall_since: None,
             sweep_accum_rad: 0.0,
@@ -318,6 +320,7 @@ impl Odometry {
             if (0.008..=0.30).contains(&dt) {
                 let inst_v = ds / dt;
                 let inst_w = dtheta / dt;
+                self.max_wheel_mm_s = dist_l.abs().max(dist_r.abs()) / dt;
                 // High-resolution encoders (4680 PPR -> ~0.04 mm/tick) detect physical
                 // standstill reliably in a single frame. Snap directly when stationary over
                 // >= 15 ms and decay faster (0.75) while braking so `is_physically_stopped`
@@ -370,12 +373,19 @@ impl Odometry {
 
     /// Kinematic stopping distance (mm) from current forward speed: `v^2/(2a) + v*tau`.
     pub fn braking_distance_mm(&self, decel_mm_s2: f32, latency_ms: u64) -> f32 {
-        if decel_mm_s2 <= 1.0 || self.v_mm_s <= 0.0 {
+        Self::stop_distance(self.v_mm_s, decel_mm_s2, latency_ms)
+    }
+
+    pub(crate) fn reverse_braking_mm(&self, decel_mm_s2: f32, latency_ms: u64) -> f32 {
+        Self::stop_distance(-self.v_mm_s, decel_mm_s2, latency_ms)
+    }
+
+    fn stop_distance(speed: f32, decel_mm_s2: f32, latency_ms: u64) -> f32 {
+        if decel_mm_s2 <= 1.0 || speed <= 0.0 {
             return 0.0;
         }
-        let v = self.v_mm_s;
         let tau = latency_ms as f32 / 1000.0;
-        (v * v) / (2.0 * decel_mm_s2) + v * tau
+        (speed * speed) / (2.0 * decel_mm_s2) + speed * tau
     }
 
     /// True when the chassis is physically stationary according to live encoders.
@@ -383,6 +393,10 @@ impl Odometry {
         self.has_fresh_velocity(now, Duration::from_millis(160))
             && self.v_mm_s.abs() <= stop_v_mm_s.max(5.0)
             && self.omega_rad_s.abs() <= 0.25
+    }
+
+    pub(crate) fn wheels_stopped(&self, threshold_mm_s: f32) -> bool {
+        self.max_wheel_mm_s <= threshold_mm_s
     }
 
     /// Euclidean travel distance (mm) from a reference pose `(x0, y0)`.
@@ -549,6 +563,17 @@ pub enum Alignment {
     LostPose,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResetCause {
+    #[default]
+    Startup,
+    EncoderLink,
+    EncoderJump,
+    SampleGap,
+    WheelStall,
+    Drift,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Localizer {
     pub odom: Odometry,
@@ -559,6 +584,7 @@ pub struct Localizer {
     pub error_deg: f32,
     pub path_mm: f32,
     pub resets: u32,
+    pub last_reset: ResetCause,
     wheel_progress: [Option<(Instant, i32)>; 2],
     stalled: [Option<i32>; 2],
 }
@@ -574,6 +600,7 @@ impl Default for Localizer {
             error_deg: 0.,
             path_mm: 0.,
             resets: 0,
+            last_reset: ResetCause::Startup,
             wheel_progress: [None; 2],
             stalled: [None; 2],
         }
@@ -618,11 +645,10 @@ impl Localizer {
             let speed_limit = 3200. * elapsed * cfg.motor.ppr as f32
                 / (PI * cfg.chassis.wheel_diameter_mm.max(1.))
                 + 100.;
-            if delta > MAX_STEP_TICKS as u32
-                || delta as f32 > speed_limit
-                || (elapsed > 0.38 && (moving || delta > 12))
-            {
-                self.invalidate();
+            if delta > MAX_STEP_TICKS as u32 || delta as f32 > speed_limit {
+                self.reset(ResetCause::EncoderJump);
+            } else if elapsed > 0.38 && (moving || delta > 12) {
+                self.reset(ResetCause::SampleGap);
             }
         }
         for (index, reading) in readings.into_iter().enumerate() {
@@ -638,7 +664,7 @@ impl Localizer {
             }
         }
         if self.stalled.iter().any(Option::is_some) {
-            self.invalidate();
+            self.reset(ResetCause::WheelStall);
             return;
         }
         let (distance, turn, _) = self.odom.integrate(
@@ -659,8 +685,13 @@ impl Localizer {
     }
 
     pub fn invalidate(&mut self) {
+        self.reset(ResetCause::EncoderLink);
+    }
+
+    fn reset(&mut self, cause: ResetCause) {
         *self = Self {
             resets: self.resets.saturating_add(1),
+            last_reset: cause,
             path_mm: self.path_mm,
             stalled: self.stalled,
             ..Self::default()
@@ -672,7 +703,7 @@ impl Localizer {
             || self.error_deg >= cfg.localization.max_heading_error_deg
         {
             let continuous = self.odom;
-            self.invalidate();
+            self.reset(ResetCause::Drift);
             self.odom = continuous;
         }
     }
@@ -736,6 +767,13 @@ impl Localizer {
         Err(Alignment::OutOfHistory)
     }
 
+    pub(crate) fn lock_heading(&mut self, turn: f32) {
+        let reference = self.odom.pose();
+        let uncertainty = self.error_mm;
+        self.correct(reference, Point::default(), turn, false);
+        self.error_mm = uncertainty;
+    }
+
     pub fn correct(&mut self, reference: Pose, delta: Point, turn: f32, paired: bool) {
         let shift = Pose {
             position: Point {
@@ -768,9 +806,7 @@ impl Localizer {
     }
 
     pub fn anchor_at_deposit(&mut self, cfg: &Config) {
-        self.error_mm = self
-            .error_mm
-            .min(cfg.localization.max_pose_error_mm * 0.35);
+        self.error_mm = self.error_mm.min(cfg.localization.max_pose_error_mm * 0.35);
         self.error_deg = self
             .error_deg
             .min(cfg.localization.max_heading_error_deg * 0.35);

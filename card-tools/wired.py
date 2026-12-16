@@ -13,9 +13,17 @@ from stage import (BOOT, EDITABLE, LOGS, ROOT, VENDOR_FIP, assemble, backup_job,
 
 HERE = ROOT / 'card-tools/wired'
 OUT = ROOT / 'workstream-c/out/wired'
+FEEDBACK_APP = ROOT / 'akars/target/perception/akars'
 HOST = Path.home() / '.local/share/aka00-wired'
 CLIENT = ROOT.parents[1] / '.ssh'
 INIT = 'usr/bin/chenlongos-init'
+SERVICE = 'etc/init.d/chenlongos-akars'
+MODEL_SERVICE = ROOT / 'akars/scripts/round4-chenlongos-akars.init'
+KNOWN_SERVICES = {
+    'd6a887226a4989e3d1efdf000f6e589f8319d4acc99ee727dbe65a1447f112fd',
+    'e768699cc2138afd8eb3b77d2902e201b13388c7f55e80e6effdfe07b7447a4f',
+    'e7a0084dea0088cfae918dc3bbb625a62cd13ddc903f23abc5a99916813a45d1',
+}
 TREE = 'aka-00-sg2002.dtb'
 TREE_SHA = '15cfedde72d0cdb1d14a60481762b9b6f9adf9de26ae8d892e0dcbc9979951d9'
 ASSETS = {
@@ -39,15 +47,23 @@ def environment():
     os.environ['LC_ALL'] = 'C'
 
 
-def kernel_image(r3=False):
+def kernel_image(r3=False, hybrid=False, feedback=False):
     for tool in ('mkimage', 'dumpimage', 'fdtget'):
         require(shutil.which(tool), 'WSL Ubuntu 缺少 ' + tool)
-    output = OUT.with_name('wired-r3') if r3 else OUT
+    require(not (r3 and hybrid), '请选择一个有线版本')
+    output = OUT.with_name('wired-feedback' if feedback else 'wired-hybrid' if hybrid else 'wired-r3' if r3 else 'wired')
     kernel = output / 'starryos.uimg'
     require((output / 'SHA256SUMS').read_text().strip() == digest(kernel) + '  starryos.uimg', '内核摘要错误')
     run('bash', ROOT / 'workstream-c/verify-fit.sh', kernel)
     payload = kernel.read_bytes()
-    require((b'cvi-camera jpu-v3-' in payload) == r3, '所选内核与相机版本不符')
+    require((b'cvi-camera jpu-v3-' in payload) == (r3 or hybrid), '所选内核与相机版本不符')
+    require((b'[aka00-hybrid]' in payload) == hybrid, '所选内核与混合加载模式不符')
+    if hybrid:
+        run(sys.executable, '-IB', ROOT / 'workstream-c/verify/check_hybrid.py', kernel)
+    if feedback:
+        require(all(marker in payload for marker in (b'rr_slice_us=1000', b'UVC invalid exposure range',
+                                                      b'UVC automatic exposure mode unavailable')),
+                '缺少调度或曝光驱动标记')
     require(all(marker in payload for marker in (b'wired12', b'cvitek,ethernet', b'aka00_eth',
                                                  b'mode=poll-single', b'SDHCI FIFO timeout')), '内核缺少有线或存储支持')
     require(not any(marker in payload for marker in (b'aka00_wifi_boot', b'SDIO1 HW init', b'wlan0 device registered')),
@@ -55,27 +71,37 @@ def kernel_image(r3=False):
     return kernel
 
 
-def package_boot():
-    kernel = kernel_image()
+def package_boot(hybrid=False, feedback=False):
+    kernel = kernel_image(hybrid=hybrid, feedback=feedback)
+    output = kernel.parent
     tree = ROOT / TREE
     require(digest(tree) == TREE_SHA, '设备树与本车不匹配')
     with tempfile.TemporaryDirectory(prefix='aka-boot-') as folder:
         boot = vendor_boot(Path(folder), kernel, tree, wired=True)
-        copy(boot, OUT / 'boot.sd')
-        (OUT / 'boot.txt').write_text(run('dumpimage', '-l', boot))
-        (OUT / 'boot.sd.sha256').write_text(digest(boot) + '  boot.sd\n')
-        print('wired12 boot.sd', digest(boot))
+        copy(boot, output / 'boot.sd')
+        (output / 'boot.txt').write_text(run('dumpimage', '-l', boot))
+        (output / 'boot.sd.sha256').write_text(digest(boot) + '  boot.sd\n')
+        print(output.name, 'boot.sd', digest(boot))
 
 
-def check(r3=False):
-    kernel = kernel_image(r3)
+def check(r3=False, hybrid=False, feedback=False):
+    kernel = kernel_image(r3, hybrid, feedback)
+    if feedback:
+        app = FEEDBACK_APP.read_bytes()
+        require(app[:5] == b'\x7fELF\x02' and app[18:20] == b'\xf3\0'
+                and all(s in app for s in (b'cam_auto_wb', b'[encoder-summary]', b'braking for fresh encoder samples')),
+                '请用 akars/scripts/build-perception.sh 重编含编码器和曝光修复的 akars')
+        print('配套 /root/akars SHA-256', digest(FEEDBACK_APP))
     for tool in ('debugfs', 'e2fsck', 'mcopy', 'mdir', 'fsck.fat'):
         require(shutil.which(tool), 'WSL Ubuntu 缺少 ' + tool)
     for name, expected in ASSETS.items():
         require(digest(HERE / 'assets' / name) == expected, '有线工具校验失败 ' + name)
-    for name in ('chenlongos-init', 'aka00-wired'):
-        require(b'\r' not in (HERE / name).read_bytes(), '请按 Linux LF 格式保存 ' + name)
-        run('sh', '-n', HERE / name)
+    scripts = [HERE / 'chenlongos-init', HERE / 'aka00-wired']
+    if hybrid:
+        scripts.extend([HERE / 'chenlongos-hybrid', MODEL_SERVICE])
+    for script in scripts:
+        require(b'\r' not in script.read_bytes(), '请按 Linux LF 格式保存 ' + script.name)
+        run('sh', '-n', script)
     require((CLIENT / 'aka00_wired_ed25519').is_file(), '缺少电脑端 SSH 密钥')
     require((HOST / 'host_ed25519').is_file() and (HOST / 'host_ed25519').stat().st_mode & 0o077 == 0,
             '主机密钥缺失或权限错误')
@@ -100,16 +126,27 @@ def contents(work):
     return files
 
 
-def install(image, work):
+def install(image, work, hybrid=False, feedback=False):
     files = contents(work)
     before = work / 'previous-init'
     require(extract(image, INIT, before), '缺少启动入口')
     previous = before.read_bytes().replace(b'\r\n', b'\n')
-    wired = previous == (HERE / 'chenlongos-init').read_bytes().replace(b'\r\n', b'\n')
+    standard = (HERE / 'chenlongos-init').read_bytes().replace(b'\r\n', b'\n')
+    wired = previous in (standard, standard.split(b'if [ -x /root/warmup.sh ]')[0],
+                         (HERE / 'chenlongos-hybrid').read_bytes())
     if not wired:
         verify_offline(image)
-        require(previous == (ROOT / 'akars/scripts/round4-standby-init').read_bytes().replace(b'\r\n', b'\n'),
+        standby = (ROOT / 'akars/scripts/round4-standby-init').read_bytes().replace(b'\r\n', b'\n')
+        require(previous in (standby, standby.split(b'if [ -x /root/warmup.sh ]')[0]),
                 '仅接收本车手动待机版，拒绝覆盖自定义开机脚本。')
+    changes = {INIT: HERE / ('chenlongos-hybrid' if hybrid else 'chenlongos-init')}
+    if feedback:
+        changes['root/akars'] = FEEDBACK_APP
+    if hybrid:
+        service = work / 'previous-service'
+        require(extract(image, SERVICE, service) and digest(service) in KNOWN_SERVICES | {digest(MODEL_SERVICE)},
+                '控制服务有自定义修改，拒绝覆盖。')
+        changes[SERVICE] = MODEL_SERVICE
     require('Fast link dest: "chenlongos-init"' in debug(image, 'stat /usr/bin/starry-run-case-tests'),
             '启动入口不匹配')
     require('File not found' in debug(image, 'stat /root/disable-ssh'), '卡上手动禁用了 SSH，保留原样。')
@@ -136,7 +173,7 @@ def install(image, work):
                 and re.search(r'Mode:\s+' + mode, debug(image, 'stat /' + name)), '文件校验失败 ' + name)
     for folder in ('etc/dropbear', 'root/.ssh'):
         require(re.search(r'Mode:\s+0700\b', debug(image, 'stat /' + folder)), '权限错误 ' + folder)
-    replace_files(image, {INIT: HERE / 'chenlongos-init'}, work)
+    replace_files(image, changes, work)
     check_root(image)
     print(run('e2fsck', '-fn', image))
 
@@ -146,8 +183,8 @@ def app_hashes(image, work):
     return {name: digest(work / 'item') for name in sorted(names) if extract(image, name, work / 'item')}
 
 
-def prepare(job, r3):
-    kernel = check(r3)
+def prepare(job, r3=False, hybrid=False, feedback=False):
+    kernel = check(r3, hybrid, feedback)
     backup = job / 'before.img'
     require(not (job / 'ready.img').exists(), '候选镜像已经存在')
     with tempfile.TemporaryDirectory(prefix='aka-wired-') as folder:
@@ -163,9 +200,13 @@ def prepare(job, r3):
         hashes = app_hashes(current, work)
         require({'root/akars', 'root/akars.toml', 'etc/init.d/chenlongos-akars'} <= hashes.keys(), '卡上缺少应用或配置')
         image = remove_factory_ap(current, work)
-        install(image, work)
+        install(image, work, hybrid, feedback)
+        if feedback:
+            hashes['root/akars'] = digest(FEEDBACK_APP)
+        if hybrid:
+            hashes[SERVICE] = digest(MODEL_SERVICE)
         require(hashes == app_hashes(image, work), '应用、模型、配置或日志被修改')
-        print('保留原卡应用及配置', len(hashes), hashes['root/akars.toml'])
+        print('核对卡内文件', len(hashes), 'akars.toml', hashes['root/akars.toml'])
         update_boot(fat, work, kernel, boot, wired=True)
         run('fsck.fat', '-n', fat)
         assemble(backup, job / 'ready.img', fat, image)
@@ -173,18 +214,20 @@ def prepare(job, r3):
 
 
 def main():
-    if sys.argv[1:] == ['boot']:
-        package_boot()
+    if sys.argv[1:] in (['boot'], ['boot-hybrid'], ['boot-feedback']):
+        package_boot(hybrid=sys.argv[1] != 'boot', feedback=sys.argv[1] == 'boot-feedback')
         return
     action, stamp = sys.argv[1:]
     r3 = action.endswith('-r3')
-    action = action.removesuffix('-r3')
+    feedback = action.endswith('-feedback')
+    hybrid = feedback or action.endswith('-hybrid')
+    action = action.removesuffix('-feedback' if feedback else '-r3' if r3 else '-hybrid')
     require(re.fullmatch(r'\d{8}-\d{6}-\d{3}', stamp) and action in ('check', 'wired'), '参数错误')
     store = backup_store()
     if action == 'check':
-        check(r3)
+        check(r3, hybrid, feedback)
     else:
-        prepare(backup_job(store, stamp), r3)
+        prepare(backup_job(store, stamp), r3, hybrid, feedback)
 
 
 if __name__ == '__main__':

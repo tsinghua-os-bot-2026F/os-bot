@@ -5,7 +5,6 @@ use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct SerialPort {
@@ -27,12 +26,16 @@ impl SerialPort {
             .custom_flags(flags)
             .open(path)?;
         configure(file.as_raw_fd(), baudrate)?;
-        Ok(Self {
+        Ok(Self::from_file(file))
+    }
+
+    pub(crate) fn from_file(file: File) -> Self {
+        Self {
             file,
             rx_buf: [0u8; 64],
             rx_pos: 0,
             rx_len: 0,
-        })
+        }
     }
 
     /// Write bytes directly to the UART TX FIFO without waiting for physical wire drain.
@@ -50,13 +53,16 @@ impl SerialPort {
     }
 
     pub fn read_byte(&mut self, timeout: Duration) -> io::Result<Option<u8>> {
+        self.read_byte_until(Instant::now() + timeout)
+    }
+
+    pub(crate) fn read_byte_until(&mut self, deadline: Instant) -> io::Result<Option<u8>> {
         if self.rx_pos < self.rx_len {
             let b = self.rx_buf[self.rx_pos];
             self.rx_pos += 1;
             return Ok(Some(b));
         }
 
-        let deadline = Instant::now() + timeout;
         loop {
             match self.file.read(&mut self.rx_buf) {
                 Ok(n) if n > 0 => {
@@ -83,8 +89,13 @@ impl SerialPort {
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::Interrupted {
-                    thread::sleep(Duration::from_millis(1));
+                    return Err(err);
                 }
+            } else if rc > 0 && pfd.revents & linux::POLLIN == 0 {
+                return Err(io::Error::other(format!(
+                    "serial poll revents={:#x}",
+                    pfd.revents
+                )));
             }
         }
     }

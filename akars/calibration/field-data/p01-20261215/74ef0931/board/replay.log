@@ -1,0 +1,57 @@
+akars: OK
+route_bench: OK
+map_frames: OK
+06-p0.toml: OK
+07-p1.toml: OK
+p01-field.sh: OK
+06-p0.toml [map] observe_only=false calibrated=false smart_ready=false assist_ready=true
+07-p1.toml [map] observe_only=false calibrated=false smart_ready=false assist_ready=true
+检查通过，未启动运动或采集。
+akars/calibration/field-data/map-observe-20261213/field-86137229/static-samples.csv: OK
+akars/calibration/field-data/map-observe-20261213/field-b0b4d4be/static-samples.csv: OK
+akars/profiles/04-map-observe.toml: OK
+akars/profiles/05-map-smart.toml: OK
+akars/profiles/06-p0.toml: OK
+akars/profiles/07-p1.toml: OK
+akars/test-images: OK
+akars/test-p0: OK
+akars/test-r6: OK
+docs/image-1/K30.jpg: OK
+docs/image-1/K60.jpg: OK
+docs/image-1/K90.jpg: OK
+docs/image-1/Kmin.jpg: OK
+7aa0cbf74e1fa4d708ff4a763f87421707eb382a4b1a91d880b33d2ddf9cfcbc  direct/test-images
+f906a1d291ed8320b1d0f127c3807d1f0cfca1bfa112c4ea3c913aaeacdb8dd0  direct/test-p0
+403ab9c930c897714f213ba4e2653a3c5b21fd473308551bc0a9e315560970f0  direct/test-r6
+
+running 3 tests
+test bucket::tests::p0_release_waits_for_stop_past_nominal_brake_or_aborts_without_opening ... ok
+test robot::tests::p0_moving_wheel_blocks_release_even_with_low_average_velocity ... ok
+test robot::tests::p0_visual_grab_verify_deposit_and_stop ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.12s
+
+
+running 11 tests
+test p01_replay_stationary_board_detections_keep_visual_control ... ok
+test p1_arc_requires_clearance_distance_time_and_recent_reverse_encoder ... ok
+test p1_assist_retargets_a_blocked_lane_without_forgetting_the_ball ... ok
+test p1_contact_requires_repeated_stopped_verified_delivery_and_fresh_identity ... ok
+test p1_cross_angle_contact_requires_reobserved_anchor_and_consistent_centers ... ok
+test p1_exit_rejects_obstacles_inside_braking_distance_and_short_retreat ... ok
+test p1_heading_only_needs_a_unique_anchor_clear_edges_and_slow_motion ... ok
+test p1_reset_diagnostics_distinguish_sample_gap_jump_and_link_failure ... ok
+test p1_route_cache_invalidates_on_motion_new_target_and_cooldown ... ok
+test p1_tangent_stays_outside_and_requires_calibration_for_translation ... ok
+test p1_ten_ball_benchmark_with_replanning_and_single_multi_bucket_layouts ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.60s
+
+
+running 3 tests
+test tests::p1_alternating_buckets_keep_independent_contacts_and_visual_locks ... ok
+test tests::p1_follow_bucket_photos_through_projection_loss_and_revisit ... ok
+test tests::p1_revisit_same_bucket_from_different_directions_over_ten_deliveries ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+
