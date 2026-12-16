@@ -1,0 +1,98 @@
+--- a/usr/bin/chenlongos-init
++++ b/usr/bin/chenlongos-init
+@@ -1,46 +1,44 @@
+ #!/bin/sh
+ read -r BD_init_script _bd_idle < /proc/uptime || BD_init_script=na
+-# No Ethernet link or SSH login is required to start the controller.
+-if [ ! -e /root/disable-ssh ]; then
+-    setsid nohup /bin/sh /etc/init.d/aka00-wired </dev/null >/dev/null 2>&1 &
+-fi
++
++# Start wired maintenance after the controller has been submitted. Standby
++# and startup errors must also leave the maintenance path available.
++start_wired() {
++    if [ ! -e /root/disable-ssh ]; then
++        setsid nohup /bin/sh /etc/init.d/aka00-wired </dev/null >/dev/null 2>&1 &
++    fi
++}
++trap 'start_wired' EXIT
+ if [ -e /root/disable-hunt ]; then
+     echo '[boot] automatic hunt disabled, staying in standby'
+     exit 0
+ fi
+ 
+-# One start per boot. An operator stop or a hardware fault must not respawn hunt.
+ echo '[boot] automatic hunt, red bucket deposit'
+-unset AKARS_NO_BUCKET
+-# Check all three sizes in the existing BusyBox invocation. The
+-# on-card program stays authoritative for maintenance and fallback.
+-unset AKARS_BOOT_RAM
++unset AKARS_NO_BUCKET AKARS_BOOT_RAM
++
++# The kernel publishes success only after it finishes writing each file.
++# Missing boot data selects the on-card files without retrying a failed hunt.
+ model_ok=0
+ ram_ok=0
+ disk_ok=0
+-while read -r perms links uid gid bytes rest; do
+-    case "$bytes $rest" in
+-        "3540016 "*/tmp/tennis-v4-lab.cvimodel) model_ok=1 ;;
+-        "2345936 "*/tmp/akars-637df8f5) ram_ok=1 ;;
+-        "2345936 "*/root/akars) disk_ok=1 ;;
+-    esac
+-done <<BOOT_FILES
+-$(/bin/busybox ls -ln /tmp/tennis-v4-lab.cvimodel /tmp/akars-637df8f5 /root/akars 2>/dev/null)
+-BOOT_FILES
+-if [ -z "${AKARS_MODEL:-}" ] && [ -r /tmp/tennis-v4-lab.cvimodel ] && [ "$model_ok" = 1 ]; then
+-    export AKARS_MODEL=/tmp/tennis-v4-lab.cvimodel
+-fi
+-# Only a successfully staged, per-boot executable is eligible. Never
+-# attempt a second launch if a running controller exits or faults.
+-if [ "$disk_ok$ram_ok" = 11 ] && [ ! -e /root/disable-ram-app ] &&
+-    [ -x /tmp/akars-637df8f5 ] && [ -r /proc/aka00_boot ]; then
++if [ -r /proc/aka00_boot ]; then
+     while read -r tag phase value; do
+-        if [ "$phase" = app_prestaged ]; then
+-            export AKARS_BOOT_RAM=1
+-            break
+-        fi
++        case "$phase" in
++            model_prestaged) model_ok=1 ;;
++            app_size_match) disk_ok=1 ;;
++            app_prestaged) ram_ok=1 ;;
++        esac
+     done < /proc/aka00_boot
+ fi
++if [ "$model_ok" = 1 ] && [ -z "${AKARS_MODEL:-}" ] && [ -r /tmp/tennis-v4-lab.cvimodel ]; then
++    export AKARS_MODEL=/tmp/tennis-v4-lab.cvimodel
++fi
++if [ "$disk_ok$ram_ok" = 11 ] && [ ! -e /root/disable-ram-app ] && [ -x /tmp/akars-0dce59af ]; then
++    export AKARS_BOOT_RAM=1
++fi
+ read -r BD_hook_done _bd_idle < /proc/uptime || BD_hook_done=na
+-export BD_init_script BD_hook_done
+-exec /bin/sh /etc/init.d/chenlongos-akars start
++
++# Reuse the init shell. The same service still handles manual start/stop.
++set -- start
++. /etc/init.d/chenlongos-akars
+--- a/etc/init.d/chenlongos-akars
++++ b/etc/init.d/chenlongos-akars
+@@ -12,7 +12,7 @@
+ AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
+ PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
+ LOG="$AKARS_HOME/akars-boot.log"
+-RAM_APP=/tmp/akars-637df8f5
++RAM_APP=/tmp/akars-0dce59af
+ controller_bin="$AKARS_HOME/akars"
+ if [ "$AKARS_HOME" = /root ] && [ "${AKARS_BOOT_RAM:-}" = 1 ] && [ -x "$RAM_APP" ]; then
+     controller_bin="$RAM_APP"
+@@ -56,7 +56,7 @@
+         sync
+         exit 1
+     fi
+-    mkdir -p "${PIDFILE%/*}" || exit 1
++    [ -d "${PIDFILE%/*}" ] || mkdir -p "${PIDFILE%/*}" || exit 1
+     : >"$PIDFILE" || exit 1
+     read -r BD_before_launch _bd_idle < /proc/uptime || BD_before_launch=na
+     echo "[bootdiag] init_script mono_s=${BD_init_script:-na}

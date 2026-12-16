@@ -1,0 +1,42 @@
+--- a/os/StarryOS/kernel/src/entry.rs
++++ b/os/StarryOS/kernel/src/entry.rs
+@@ -72,7 +72,7 @@
+     #[cfg(feature = "boot-app-lab")]
+     {
+         ax_runtime::bootdiag::mark("app_prestage_begin");
+-        const APP: &[u8; 2_345_960] = include_bytes!("akars-0dce59af.bin");
++        const APP: &[u8; 2_346_440] = include_bytes!("akars-de347f52.bin");
+         // Keep the on-card size check used by the init hook. All three
+         // checks now complete before userspace, without a BusyBox ls process.
+         let size_matches = FS_CONTEXT
+@@ -82,7 +82,7 @@
+         if size_matches {
+             ax_runtime::bootdiag::mark("app_size_match");
+         }
+-        match stage_boot_file("/tmp/akars-0dce59af", APP, 0o500) {
++        match stage_boot_file("/tmp/akars-de347f52", APP, 0o500) {
+             Ok(()) => ax_runtime::bootdiag::mark("app_prestaged"),
+             Err(err) => warn!("Controller staging failed: {err:?}"),
+         }
+--- a/os/StarryOS/kernel/src/mm/loader.rs
++++ b/os/StarryOS/kernel/src/mm/loader.rs
+@@ -736,7 +736,7 @@
+     }
+ 
+     let trace =
+-        cfg!(feature = "quiet-boot") && matches!(path, "/root/akars" | "/tmp/akars-0dce59af");
++        cfg!(feature = "quiet-boot") && matches!(path, "/root/akars" | "/tmp/akars-de347f52");
+     #[cfg(feature = "quiet-boot")]
+     if trace {
+         ax_runtime::bootdiag::mark("akars_load_begin");
+--- a/os/StarryOS/kernel/src/syscall/task/execve.rs
++++ b/os/StarryOS/kernel/src/syscall/task/execve.rs
+@@ -113,7 +113,7 @@
+         }
+     };
+     #[cfg(feature = "quiet-boot")]
+-    let is_akars = matches!(path.as_str(), "/root/akars" | "/tmp/akars-0dce59af");
++    let is_akars = matches!(path.as_str(), "/root/akars" | "/tmp/akars-de347f52");
+     #[cfg(feature = "quiet-boot")]
+     if is_akars {
+         ax_runtime::bootdiag::mark("akars_exec");

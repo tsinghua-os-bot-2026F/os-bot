@@ -1,0 +1,536 @@
+diff -ru -x target src/image_bridge.rs /home/fzx/.cache/os-bot-wire-speed.B4R7R5/parallel-boot/g-fast-1215/akars/src/image_bridge.rs
+--- a/akars/src/image_bridge.rs	2026-12-14 12:43:27.000000000 +0800
++++ b/akars/src/image_bridge.rs	2026-12-15 23:40:43.392983957 +0800
+@@ -433,7 +433,13 @@
+         tmp_u.clear();
+         tmp_u.extend_from_slice(&dst[dw * dh..dw * dh + count * 2]);
+         let (blue, red) = tmp_u.split_at(count);
+-        for (index, pair) in dst[dw * dh..].as_chunks_mut::<2>().0.iter_mut().take(count).enumerate() {
++        for (index, pair) in dst[dw * dh..]
++            .as_chunks_mut::<2>()
++            .0
++            .iter_mut()
++            .take(count)
++            .enumerate()
++        {
+             pair.copy_from_slice(&if format == YuvNv12 {
+                 [blue[index], red[index]]
+             } else {
+@@ -682,10 +688,30 @@
+     }
+ 
+     // Exact 2:1 zero-allocation SWAR fast path (e.g. 640x360 -> 320x180 inside 320x192, strided or packed).
+-    if pad_left == 0 && (pad_top & 1) == 0 && resized_w * 2 == sw && resized_h * 2 == sh && (sw & 3) == 0 && (sh & 3) == 0 {
++    if pad_left == 0
++        && (pad_top & 1) == 0
++        && resized_w * 2 == sw
++        && resized_h * 2 == sh
++        && (sw & 3) == 0
++        && (sh & 3) == 0
++    {
+         scale_plane_2_to_1_strided(s_y, sw, sh, d_y, layout.y_stride, pad_top);
+-        scale_i422_chroma_2_to_1_i420_strided(s_u, src_chroma_w, sh, d_u, layout.uv_stride, pad_top / 2);
+-        scale_i422_chroma_2_to_1_i420_strided(s_v, src_chroma_w, sh, d_v, layout.uv_stride, pad_top / 2);
++        scale_i422_chroma_2_to_1_i420_strided(
++            s_u,
++            src_chroma_w,
++            sh,
++            d_u,
++            layout.uv_stride,
++            pad_top / 2,
++        );
++        scale_i422_chroma_2_to_1_i420_strided(
++            s_v,
++            src_chroma_w,
++            sh,
++            d_v,
++            layout.uv_stride,
++            pad_top / 2,
++        );
+         return Ok(());
+     }
+ 
+@@ -698,8 +724,22 @@
+         && sh % 10 == 0
+     {
+         scale_plane_5_to_3_strided(s_y, sw, sh, d_y, layout.y_stride, pad_top);
+-        scale_i422_chroma_5_to_3_i420_strided(s_u, src_chroma_w, sh, d_u, layout.uv_stride, pad_top / 2);
+-        scale_i422_chroma_5_to_3_i420_strided(s_v, src_chroma_w, sh, d_v, layout.uv_stride, pad_top / 2);
++        scale_i422_chroma_5_to_3_i420_strided(
++            s_u,
++            src_chroma_w,
++            sh,
++            d_u,
++            layout.uv_stride,
++            pad_top / 2,
++        );
++        scale_i422_chroma_5_to_3_i420_strided(
++            s_v,
++            src_chroma_w,
++            sh,
++            d_v,
++            layout.uv_stride,
++            pad_top / 2,
++        );
+         return Ok(());
+     }
+ 
+@@ -784,15 +824,32 @@
+         let mut dx = 0usize;
+         while dx + 4 <= dst_w {
+             let sx = dx * 2;
+-            out[dx] = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2) >> 2) as u8;
+-            out[dx + 1] = ((r0[sx + 2] as u32 + r0[sx + 3] as u32 + r1[sx + 2] as u32 + r1[sx + 3] as u32 + 2) >> 2) as u8;
+-            out[dx + 2] = ((r0[sx + 4] as u32 + r0[sx + 5] as u32 + r1[sx + 4] as u32 + r1[sx + 5] as u32 + 2) >> 2) as u8;
+-            out[dx + 3] = ((r0[sx + 6] as u32 + r0[sx + 7] as u32 + r1[sx + 6] as u32 + r1[sx + 7] as u32 + 2) >> 2) as u8;
++            out[dx] = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2)
++                >> 2) as u8;
++            out[dx + 1] = ((r0[sx + 2] as u32
++                + r0[sx + 3] as u32
++                + r1[sx + 2] as u32
++                + r1[sx + 3] as u32
++                + 2)
++                >> 2) as u8;
++            out[dx + 2] = ((r0[sx + 4] as u32
++                + r0[sx + 5] as u32
++                + r1[sx + 4] as u32
++                + r1[sx + 5] as u32
++                + 2)
++                >> 2) as u8;
++            out[dx + 3] = ((r0[sx + 6] as u32
++                + r0[sx + 7] as u32
++                + r1[sx + 6] as u32
++                + r1[sx + 7] as u32
++                + 2)
++                >> 2) as u8;
+             dx += 4;
+         }
+         while dx < dst_w {
+             let sx = dx * 2;
+-            out[dx] = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2) >> 2) as u8;
++            out[dx] = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2)
++                >> 2) as u8;
+             dx += 1;
+         }
+     }
+@@ -835,7 +892,8 @@
+         let out = &mut dst[(pad_top + dy) * dst_stride..(pad_top + dy) * dst_stride + dst_w];
+         for (dx, pixel) in out.iter_mut().enumerate() {
+             let sx = dx * 2;
+-            *pixel = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2) >> 2) as u8;
++            *pixel = ((r0[sx] as u32 + r0[sx + 1] as u32 + r1[sx] as u32 + r1[sx + 1] as u32 + 2)
++                >> 2) as u8;
+         }
+     }
+ }
+@@ -1242,12 +1300,16 @@
+             dst[dst_row + offset..dst_row + offset + 8].copy_from_slice(&average.to_ne_bytes());
+         }
+         for col in packed..chroma_w {
+-            dst[dst_row + col] = (src[row0 + col] as u16 + src[row1 + col] as u16).div_ceil(2) as u8;
++            dst[dst_row + col] =
++                (src[row0 + col] as u16 + src[row1 + col] as u16).div_ceil(2) as u8;
+         }
+     }
+ }
+ 
+-#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
++#[expect(
++    clippy::too_many_arguments,
++    reason = "The hot path takes independent plane dimensions, strides and buffers"
++)]
+ fn yuv422p_to_rgb_planar_scalar(
+     y_plane: &[u8],
+     u_plane: &[u8],
+@@ -1375,7 +1437,10 @@
+     Ok((info.width as u32, info.height as u32))
+ }
+ 
+-#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
++#[expect(
++    clippy::too_many_arguments,
++    reason = "The hot path takes independent plane dimensions, strides and buffers"
++)]
+ fn resize_pack_rgb_planar(
+     src: &[u8],
+     src_w: u32,
+@@ -1430,7 +1495,10 @@
+     }
+ }
+ 
+-#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
++#[expect(
++    clippy::too_many_arguments,
++    reason = "The hot path takes independent plane dimensions, strides and buffers"
++)]
+ fn pack_rgb_planar_copy(
+     src: &[u8],
+     src_w: u32,
+@@ -1462,7 +1530,10 @@
+     }
+ }
+ 
+-#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
++#[expect(
++    clippy::too_many_arguments,
++    reason = "The hot path takes independent plane dimensions, strides and buffers"
++)]
+ fn clear_letterbox_padding(
+     dst: &mut [u8],
+     dst_w: u32,
+@@ -1547,7 +1618,10 @@
+     weight: u32,
+ }
+ 
+-#[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
++#[expect(
++    clippy::too_many_arguments,
++    reason = "The hot path takes independent plane dimensions, strides and buffers"
++)]
+ fn interpolate_channel(
+     src: &[u8],
+     src00: usize,
+@@ -1577,7 +1651,11 @@
+     let x2 = (cx + w / 2.0) as i32;
+     let y2 = (cy + h / 2.0) as i32;
+ 
+-    let color = if detection.cls == 1 { Rgb([255, 156, 0]) } else { Rgb([0, 255, 0]) };
++    let color = if detection.cls == 1 {
++        Rgb([255, 156, 0])
++    } else {
++        Rgb([0, 255, 0])
++    };
+     draw_hollow_rect(image, x1, y1, x2, y2, color, 2);
+ 
+     let label = format!("{} {:.2}", detection.cls, detection.score);
+@@ -2095,7 +2173,10 @@
+             &mut cxc,
+             &mut cyc,
+         );
+-        assert_eq!(fast, reference, "5:4 kernel must be bit-exact with generic bilinear");
++        assert_eq!(
++            fast, reference,
++            "5:4 kernel must be bit-exact with generic bilinear"
++        );
+     }
+ 
+     #[test]
+@@ -2171,7 +2252,11 @@
+         downsample_i422_chroma_to_i420(s_u, &mut tmp_u, sw / 2, sh);
+         downsample_i422_chroma_to_i420(s_v, &mut tmp_v, sw / 2, sh);
+ 
+-        for (dw, dh, aligned) in [(320usize, 192usize, false), (320, 192, true), (384, 224, true)] {
++        for (dw, dh, aligned) in [
++            (320usize, 192usize, false),
++            (320, 192, true),
++            (384, 224, true),
++        ] {
+             let layout = Yuv420Layout::for_tensor(dw, dh, aligned);
+             let mut fast = vec![0xAA; layout.total_bytes];
+             let mut pre = ImagePreprocessor::new();
+@@ -2197,7 +2282,14 @@
+                 s_y,
+                 sw,
+                 sh,
+-                &mut PlaneWindow { buf: dy, stride: layout.y_stride, w: rw, h: rh, x: pl, y: pt },
++                &mut PlaneWindow {
++                    buf: dy,
++                    stride: layout.y_stride,
++                    w: rw,
++                    h: rh,
++                    x: pl,
++                    y: pt,
++                },
+                 &mut xc,
+                 &mut yc,
+             );
+@@ -2207,7 +2299,14 @@
+                 &tmp_u,
+                 sw / 2,
+                 sh / 2,
+-                &mut PlaneWindow { buf: du, stride: layout.uv_stride, w: rw / 2, h: rh / 2, x: pl / 2, y: pt / 2 },
++                &mut PlaneWindow {
++                    buf: du,
++                    stride: layout.uv_stride,
++                    w: rw / 2,
++                    h: rh / 2,
++                    x: pl / 2,
++                    y: pt / 2,
++                },
+                 &mut cxc,
+                 &mut cyc,
+             );
+@@ -2215,7 +2314,14 @@
+                 &tmp_v,
+                 sw / 2,
+                 sh / 2,
+-                &mut PlaneWindow { buf: dv, stride: layout.uv_stride, w: rw / 2, h: rh / 2, x: pl / 2, y: pt / 2 },
++                &mut PlaneWindow {
++                    buf: dv,
++                    stride: layout.uv_stride,
++                    w: rw / 2,
++                    h: rh / 2,
++                    x: pl / 2,
++                    y: pt / 2,
++                },
+                 &mut cxc,
+                 &mut cyc,
+             );
+diff -ru -x target src/main.rs /home/fzx/.cache/os-bot-wire-speed.B4R7R5/parallel-boot/g-fast-1215/akars/src/main.rs
+--- a/akars/src/main.rs	2026-12-15 11:54:06.930052440 +0800
++++ b/akars/src/main.rs	2026-12-15 23:40:34.368984900 +0800
+@@ -184,6 +184,22 @@
+     }
+ }
+ 
++/// The init script starts the controller directly instead of through `setsid`
++/// and `nohup`: each of those is one more exec on the way to the first frame.
++/// With `AKARS_DETACH` set the controller does their work itself: it leaves the
++/// launcher's session and ignores hangups.
++fn detach_from_launcher() {
++    if env::var_os("AKARS_DETACH").is_none() {
++        return;
++    }
++    // SAFETY: both calls change only this process's signal disposition and session.
++    unsafe {
++        libc::signal(libc::SIGHUP, libc::SIG_IGN);
++        // Fails harmlessly when the process already leads a session.
++        libc::setsid();
++    }
++}
++
+ fn main() {
+     let main_enter = akars::bootdiag::now();
+     let command = match parse_cli(env::args().skip(1)) {
+@@ -197,6 +213,7 @@
+ 
+     match command {
+         Command::Hunt(cli) => {
++            detach_from_launcher();
+             install_signal_handlers();
+             run_hunt(cli, main_enter);
+         }
+diff -ru -x target src/startup.rs /home/fzx/.cache/os-bot-wire-speed.B4R7R5/parallel-boot/g-fast-1215/akars/src/startup.rs
+--- a/akars/src/startup.rs	2026-12-14 12:43:27.000000000 +0800
++++ b/akars/src/startup.rs	2026-12-15 23:42:25.804986800 +0800
+@@ -1,6 +1,6 @@
+ //! One-shot camera and TPU initialization for hunt.
+ use akars::camera::UsbCamera;
+-use akars::tpu::{open_model, YoloModel};
++use akars::tpu::{open_model, InferTiming, InferenceConfig, YoloModel};
+ use std::path::Path;
+ use std::thread;
+ use std::time::Instant;
+@@ -12,6 +12,7 @@
+             open_model(path)
+                 .map_err(|e| format!("[tpu] failed to open model {}: {e}", path.display()))
+         },
++        warm_tpu,
+     )?;
+     let info = camera.info();
+     eprintln!(
+@@ -21,6 +22,38 @@
+     Ok((camera, model))
+ }
+ 
++/// The first TPU forward after power-up takes 250-300 ms, eight to ten times
++/// the steady state, and the hunt loop rejects a result that old as a stale
++/// frame. Pay that cost here, while the camera thread is still opening the
++/// device, so the first real frame meets a warm TPU. A failure only leaves the
++/// cold first inference as it was.
++fn warm_tpu(model: &mut YoloModel) {
++    let start = Instant::now();
++    let (width, height) = model.input_dimensions();
++    let Ok(len) = model.input_buffer_len() else {
++        eprintln!("[hunt] tpu warmup skipped: no input buffer");
++        return;
++    };
++    akars::bootdiag::mark("tpu_warmup_begin");
++    let scratch = vec![0u8; len];
++    let mut timing = InferTiming::default();
++    match model.infer_yuv420_timed(
++        &scratch,
++        width,
++        height,
++        InferenceConfig::default(),
++        Some(&mut timing),
++    ) {
++        Ok(_) => eprintln!(
++            "[hunt] tpu warmup fwd_us={} total_us={}",
++            timing.forward_us,
++            start.elapsed().as_micros()
++        ),
++        Err(err) => eprintln!("[hunt] tpu warmup failed: {err}"),
++    }
++    akars::bootdiag::mark("tpu_warmup");
++}
++
+ fn timed<T>(open: impl FnOnce() -> T) -> (T, u128) {
+     let start = Instant::now();
+     let result = open();
+@@ -30,6 +63,7 @@
+ fn load_pair<C: Send, M>(
+     camera: impl Fn() -> Result<C, String> + Sync,
+     model: impl FnOnce() -> Result<M, String>,
++    warm: impl FnOnce(&mut M),
+ ) -> Result<(C, M), String> {
+     // Keep the vendor runtime on the inference thread. Join the camera even
+     // when model loading fails, so no worker outlives a failed startup.
+@@ -40,7 +74,11 @@
+             .spawn_scoped(scope, || timed(&camera))
+         {
+             Ok(worker) => {
+-                let loaded = timed(model);
++                let mut loaded = timed(model);
++                // The model opens before the camera; warm the TPU in that gap.
++                if let Ok(net) = &mut loaded.0 {
++                    warm(net);
++                }
+                 let opened = worker
+                     .join()
+                     .map_err(|_| "[camera] initialization panicked")?;
+@@ -48,7 +86,12 @@
+             }
+             Err(err) => {
+                 eprintln!("[hunt] cannot start camera thread ({err}), loading sequentially");
+-                Ok((false, timed(&camera), timed(model)))
++                let opened = timed(&camera);
++                let mut loaded = timed(model);
++                if let Ok(net) = &mut loaded.0 {
++                    warm(net);
++                }
++                Ok((false, opened, loaded))
+             }
+         }
+     })?;
+@@ -84,18 +127,64 @@
+                 recv.recv_timeout(Duration::from_secs(3)).unwrap();
+                 Ok(2)
+             },
++            |_: &mut i32| {},
+         );
+         assert_eq!(pair, Ok((1, 2)));
+     }
+ 
+     #[test]
++    fn model_is_warmed_while_the_camera_is_still_opening() {
++        use std::sync::atomic::{AtomicBool, Ordering};
++        use std::sync::Arc;
++        let warmed = Arc::new(AtomicBool::new(false));
++        let seen = warmed.clone();
++        let pair = load_pair(
++            move || {
++                let deadline = Instant::now() + Duration::from_secs(3);
++                while !seen.load(Ordering::SeqCst) {
++                    assert!(
++                        Instant::now() < deadline,
++                        "the camera thread was joined before the TPU was warmed"
++                    );
++                    thread::sleep(Duration::from_millis(1));
++                }
++                Ok(1)
++            },
++            || Ok(2),
++            move |net: &mut i32| {
++                *net *= 2;
++                warmed.store(true, Ordering::SeqCst);
++            },
++        );
++        assert_eq!(pair, Ok((1, 4)));
++    }
++
++    #[test]
++    fn a_model_that_fails_to_open_is_not_warmed() {
++        let failed = load_pair(
++            || Ok(1),
++            || Err::<(), _>("tpu".into()),
++            |_: &mut ()| panic!("a missing model cannot be warmed"),
++        );
++        assert_eq!(failed.unwrap_err(), "tpu");
++    }
++
++    #[test]
+     fn either_failure_drops_the_other_device_before_returning() {
+         use std::sync::Arc;
+         let token = Arc::new(());
+-        let camera_failed = load_pair(|| Err::<(), _>("camera".into()), || Ok(token.clone()));
++        let camera_failed = load_pair(
++            || Err::<(), _>("camera".into()),
++            || Ok(token.clone()),
++            |_: &mut Arc<()>| {},
++        );
+         assert_eq!(camera_failed.unwrap_err(), "camera");
+         assert_eq!(Arc::strong_count(&token), 1);
+-        let model_failed = load_pair(|| Ok(token.clone()), || Err::<(), _>("model".into()));
++        let model_failed = load_pair(
++            || Ok(token.clone()),
++            || Err::<Arc<()>, _>("model".into()),
++            |_: &mut Arc<()>| {},
++        );
+         assert_eq!(model_failed.unwrap_err(), "model");
+         assert_eq!(Arc::strong_count(&token), 1);
+     }
+@@ -105,6 +194,7 @@
+         let failed = load_pair(
+             || Err::<(), _>("camera".into()),
+             || Err::<(), _>("tpu".into()),
++            |_: &mut ()| {},
+         );
+         assert_eq!(failed.unwrap_err(), "camera\ntpu");
+     }
+diff -ru -x target src/tpu.rs /home/fzx/.cache/os-bot-wire-speed.B4R7R5/parallel-boot/g-fast-1215/akars/src/tpu.rs
+--- a/akars/src/tpu.rs	2026-12-14 12:43:27.000000000 +0800
++++ b/akars/src/tpu.rs	2026-12-15 23:40:43.460983950 +0800
+@@ -24,15 +24,18 @@
+     if shapes.len() < 2 {
+         return None;
+     }
+-    let mut classes = shapes.iter().enumerate().filter_map(|(ci, &[b, c, gh, gw])| {
+-        if b != 1 || c <= 0 || c == 64 || gh <= 0 || gw <= 0 {
+-            return None;
+-        }
+-        let has_reg = shapes.iter().enumerate().any(|(ri, &[rb, rc, rgh, rgw])| {
+-            ri != ci && rb == 1 && rc == 64 && rgh == gh && rgw == gw
++    let mut classes = shapes
++        .iter()
++        .enumerate()
++        .filter_map(|(ci, &[b, c, gh, gw])| {
++            if b != 1 || c <= 0 || c == 64 || gh <= 0 || gw <= 0 {
++                return None;
++            }
++            let has_reg = shapes.iter().enumerate().any(|(ri, &[rb, rc, rgh, rgw])| {
++                ri != ci && rb == 1 && rc == 64 && rgh == gh && rgw == gw
++            });
++            has_reg.then_some(c)
+         });
+-        has_reg.then_some(c)
+-    });
+     let first = classes.next()?;
+     classes.all(|count| count == first).then_some(first)
+ }
+@@ -399,6 +402,12 @@
+             self.input_format
+         }
+ 
++        /// Size of the model's input buffer, for a caller that prepares an
++        /// image without a camera frame.
++        pub fn input_buffer_len(&self) -> Result<usize, TpuError> {
++            self.input_buffer().map(|(_, len)| len)
++        }
++
+         pub fn infer_timed(
+             &mut self,
+             frame: &CameraFrame,
+@@ -1024,6 +1033,12 @@
+             Err(TpuError::new(
+                 "akars was built without SG2002 TPU runtime support",
+             ))
++        }
++
++        pub fn input_buffer_len(&self) -> Result<usize, TpuError> {
++            Err(TpuError::new(
++                "akars was built without SG2002 TPU runtime support",
++            ))
+         }
+ 
+         pub fn infer_yuv420_timed(

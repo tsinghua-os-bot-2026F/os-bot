@@ -1,0 +1,154 @@
+--- a/akars/src/robot.rs
++++ b/akars/src/robot.rs
+@@ -225,6 +225,9 @@
+     unsafe_range: bool,
+     // 连续漏检帧数;在宽限期内先保持不动等球重现,超过阈值才判定真丢并搜索。
+     miss_count: i32,
++    // 只有本次启动以来从未选中过球，才可以在有效空帧上立即搜索。
++    // 过期帧、抓取和投放都会清空跟踪记录，不能据此重新启用启动逻辑。
++    has_seen_ball: bool,
+     // 转向阶段:直线 / 修正脉冲 / 静置。
+     steer_phase: SteerPhase,
+     // 抓取状态机当前阶段。
+@@ -253,6 +256,12 @@
+     bucket: bucket::BucketTrack,
+ }
+ 
++impl RobotState {
++    fn should_search(&self, grace_frames: i32) -> bool {
++        self.miss_count > 0 && (!self.has_seen_ball || self.miss_count > grace_frames)
++    }
++}
++
+ impl Default for RobotState {
+     fn default() -> Self {
+         Self {
+@@ -269,6 +278,7 @@
+             backoff_retries: 0,
+             unsafe_range: false,
+             miss_count: 0,
++            has_seen_ball: false,
+             steer_phase: SteerPhase::Straight,
+             grab_phase: GrabPhase::Idle,
+             arm_pre_lowered_at: None,
+@@ -527,6 +537,7 @@
+     );
+     let mut fresh_after = Instant::now();
+     let mut first_inference = true;
++    let mut first_control = true;
+     let mut capture_failures = 0u64;
+     let mut inference_failures = 0u64;
+     let mut stale_frames = 0u64;
+@@ -534,6 +545,7 @@
+     let mut previous_sequence = 0;
+ 
+     arm.grab_pos();
++    crate::bootdiag::mark("arm_prepare_done");
+ 
+     eprintln!("[hunt] waiting for first frame");
+     // 一直跑到收到 SIGINT/SIGTERM 为止:调用方传入的帧数上限不再生效。
+@@ -1050,6 +1062,10 @@
+             continue;
+         }
+         stale_frames = 0;
++        if first_control {
++            crate::bootdiag::mark("first_fresh_detection");
++            first_control = false;
++        }
+         if hybrid_bucket {
+             if let Some(bucket) = bucket::verified_yolo_bucket(
+                 bucket::FrameView {
+@@ -1082,7 +1098,7 @@
+         let odom_sample = odom_sample
+             .filter(|_| !robot.needs_fresh_capture && pose_trusted(&robot, &motor, &cfg));
+         // 追球期若进入原地盲搜旋转，清除过期的视觉桶提示并累加 360° 扫描角。
+-        if robot.miss_count > cfg.grab.lost_grace_frames {
++        if robot.should_search(cfg.grab.lost_grace_frames) {
+             recent_bucket = None;
+             if let Some((dth, _)) = odom_sample.filter(|_| robot.search.driving_until.is_none()) {
+                 robot.odom.accumulate_sweep(dth);
+@@ -1888,7 +1904,7 @@
+         robot.vel_pi.reset();
+         robot.reverse_braked = false;
+ 
+-        if robot.miss_count <= cfg.grab.lost_grace_frames {
++        if !robot.should_search(cfg.grab.lost_grace_frames) {
+             // 宽限期内:刚才还看得到球,先停住等它重现,别急着盲搜。
+             eprintln!(
+                 "[detect] missed {}/{} frames, holding",
+@@ -1917,6 +1933,7 @@
+         }
+         return None;
+     };
++    robot.has_seen_ball = true;
+     robot.miss_count = 0;
+     robot.next_search_hint = None;
+     robot.search = BallSearch::default();
+@@ -4081,11 +4098,67 @@
+         assert_eq!(feed(&[ball(480., 160., 50.)]), Some(480));
+     }
+     #[test]
++    fn reset_track_after_seeing_a_ball_does_not_rearm_cold_start() {
++        let mut robot = RobotState::default();
++        let mut motor = Motor::mock();
++        let mut arm = Arm::mock();
++        handle_detections(
++            &[ball(320., 180., 22.)],
++            640,
++            360,
++            None,
++            &mut robot,
++            &mut motor,
++            &mut arm,
++        );
++        on_frame_error(&mut robot, &mut motor, &mut arm);
++        assert!(!motor.is_commanding_motion());
++        handle_detections(&[], 640, 360, None, &mut robot, &mut motor, &mut arm);
++        assert!(!motor.is_commanding_motion());
++    }
++
++    #[test]
++    fn cold_start_empty_frame_starts_search_immediately() {
++        use crate::commands::{take, Event};
++        let mut robot = RobotState::default();
++        let mut motor = Motor::mock();
++        let mut arm = Arm::mock();
++        take();
++        handle_detections(&[], 640, 360, None, &mut robot, &mut motor, &mut arm);
++        assert!(motor.is_commanding_motion());
++        let wheels: Vec<_> = take()
++            .into_iter()
++            .filter_map(|event| match event {
++                Event::Motor(0x10, payload) => {
++                    Some((payload[0], i16::from_be_bytes([payload[1], payload[2]])))
++                }
++                _ => None,
++            })
++            .collect();
++        assert_eq!(wheels.len(), 2);
++        assert_ne!(wheels[0].1, 0);
++        assert_eq!(wheels, [(0, wheels[0].1), (1, -wheels[0].1)]);
++    }
++
++    #[test]
+     fn empty_frames_hold_then_command_opposite_wheels_until_vision_error() {
+         use crate::commands::{take, Event};
+         let mut robot = RobotState::default();
+         let mut motor = Motor::mock();
+         let mut arm = Arm::mock();
++        // Seed an active track so loss-grace holding applies when the ball temporarily disappears.
++        let seeded = Detection {
++            bbox: crate::detector::Box2d {
++                x: 320.0,
++                y: 180.0,
++                w: 80.0,
++                h: 80.0,
++            },
++            score: 0.9,
++            cls: 0,
++            batch_idx: 0,
++        };
++        handle_detections(&[seeded], 640, 360, None, &mut robot, &mut motor, &mut arm);
+         for _ in 0..config::get().grab.lost_grace_frames {
+             handle_detections(&[], 640, 360, None, &mut robot, &mut motor, &mut arm);
+             assert!(!motor.is_commanding_motion());

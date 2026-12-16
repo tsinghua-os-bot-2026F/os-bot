@@ -1,0 +1,101 @@
+--- a/etc/init.d/chenlongos-akars
++++ b/etc/init.d/chenlongos-akars
+@@ -10,14 +10,26 @@
+ fi
+ AKARS_MOTOR="${AKARS_MOTOR:-/dev/ttyS1}"
+ AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
+-PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
+-LOG="$AKARS_HOME/akars-boot.log"
+-RAM_APP=/tmp/akars-0dce59af
++if [ "$AKARS_HOME" = /root ]; then
++    # The live log and the PID file live in memory: nothing is written to the
++    # card before the controller is launched. /root/akars-boot.log and
++    # /run/akars.pid are links to them. Copies on the card follow from the
++    # loop in start_akars, a few seconds into the hunt.
++    PIDFILE="${AKARS_PIDFILE:-/tmp/akars.pid}"
++    LOG=/tmp/akars-boot.log
++else
++    PIDFILE="${AKARS_PIDFILE:-/run/akars.pid}"
++    LOG="$AKARS_HOME/akars-boot.log"
++fi
++LIVE="$AKARS_HOME/akars-boot.live.log"
++PREV="$AKARS_HOME/akars-boot.prev.log"
++RAM_APP=/tmp/akars-de347f52
+ controller_bin="$AKARS_HOME/akars"
+ if [ "$AKARS_HOME" = /root ] && [ "${AKARS_BOOT_RAM:-}" = 1 ] && [ -x "$RAM_APP" ]; then
+     controller_bin="$RAM_APP"
+ fi
+ unset AKARS_BOOT_RAM
++first=1
+ 
+ running() {
+     [ -f "$PIDFILE" ] || return 1
+@@ -27,6 +39,17 @@
+     [ "$exe" = "$AKARS_HOME/akars" ] || { [ "$AKARS_HOME" = /root ] && [ "$exe" = "$RAM_APP" ]; }
+ }
+ 
++# Copy the live log to the card. The first copy of a boot turns the card's
++# copy of the boot before it into the previous log.
++save_log() {
++    [ "$LOG" = /tmp/akars-boot.log ] || return 0
++    if [ "$first" = 1 ]; then
++        first=0
++        [ ! -e "$LIVE" ] || mv -f "$LIVE" "$PREV"
++    fi
++    cp "$LOG" "$LIVE" && sync
++}
++
+ stop_akars() {
+     if running; then
+         kill -TERM "$pid" || return 1
+@@ -41,37 +64,46 @@
+         fi
+     fi
+     /bin/busybox rm -f "$PIDFILE" || return 1
+-    sync
++    first=0
++    save_log
+ }
+ 
+ start_akars() {
+     running && return 0
++    read -r BD_running_checked _bd_idle < /proc/uptime || BD_running_checked=na
+     cd "$AKARS_HOME" || exit 1
+     if [ -f "$LOG" ]; then
+-        mv -f "$LOG" "$AKARS_HOME/akars-boot.prev.log" || exit 1
++        mv -f "$LOG" "${LOG%.log}.prev.log" || exit 1
+     fi
++    read -r BD_log_rotated _bd_idle < /proc/uptime || BD_log_rotated=na
+     echo "[boot] hunt-fix model=$MODEL motor=$AKARS_MOTOR arm=$AKARS_ARM executable=$controller_bin" >"$LOG" || exit 1
+     if [ ! -x "$AKARS_HOME/akars" ] || [ ! -r "$MODEL" ] || [ ! -r "$AKARS_HOME/akars.toml" ]; then
+         echo "[boot] missing executable, model or configuration" >>"$LOG"
+         sync
+         exit 1
+     fi
++    read -r BD_files_checked _bd_idle < /proc/uptime || BD_files_checked=na
+     [ -d "${PIDFILE%/*}" ] || mkdir -p "${PIDFILE%/*}" || exit 1
+     : >"$PIDFILE" || exit 1
+     read -r BD_before_launch _bd_idle < /proc/uptime || BD_before_launch=na
+     echo "[bootdiag] init_script mono_s=${BD_init_script:-na}
+ [bootdiag] hook_done mono_s=${BD_hook_done:-na}
+ [bootdiag] service_start mono_s=${BD_service_start:-na}
++[bootdiag] running_checked mono_s=${BD_running_checked:-na}
++[bootdiag] log_rotated mono_s=${BD_log_rotated:-na}
++[bootdiag] files_checked mono_s=${BD_files_checked:-na}
+ [bootdiag] before_launch mono_s=${BD_before_launch:-na}" >>"$LOG"
+-    setsid nohup "$controller_bin" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
++    # The controller detaches itself, so no setsid or nohup runs before it.
++    AKARS_DETACH=1 "$controller_bin" hunt "$MODEL" --config "$AKARS_HOME/akars.toml" \
+         --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" \
+         >>"$LOG" 2>&1 </dev/null &
+     controller=$!
+     echo "$controller" >"$PIDFILE"
++    first=1
+     (
+         while sleep 5; do
+             [ "$(cat "$PIDFILE" 2>/dev/null)" = "$controller" ] && kill -0 "$controller" 2>/dev/null || break
+-            sync
++            save_log
+         done
+     ) </dev/null >/dev/null 2>&1 &
+ }

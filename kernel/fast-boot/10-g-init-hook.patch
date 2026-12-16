@@ -1,0 +1,11 @@
+--- a/usr/bin/chenlongos-init
++++ b/usr/bin/chenlongos-init
+@@ -51,7 +51,7 @@
+ if [ "$model_ok" = 1 ] && [ -z "${AKARS_MODEL:-}" ] && [ -r /tmp/tennis-v4-lab.cvimodel ]; then
+     export AKARS_MODEL=/tmp/tennis-v4-lab.cvimodel
+ fi
+-if [ "$disk_ok$ram_ok" = 11 ] && [ ! -e /root/disable-ram-app ] && [ -x /tmp/akars-0dce59af ]; then
++if [ "$disk_ok$ram_ok" = 11 ] && [ ! -e /root/disable-ram-app ] && [ -x /tmp/akars-de347f52 ]; then
+     export AKARS_BOOT_RAM=1
+ fi
+ read -r BD_hook_done _bd_idle < /proc/uptime || BD_hook_done=na

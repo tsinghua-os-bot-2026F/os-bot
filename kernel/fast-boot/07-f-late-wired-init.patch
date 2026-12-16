@@ -1,0 +1,37 @@
+--- a/usr/bin/chenlongos-init
++++ b/usr/bin/chenlongos-init
+@@ -1,14 +1,31 @@
+ #!/bin/sh
+ read -r BD_init_script _bd_idle < /proc/uptime || BD_init_script=na
+ 
+-# Start wired maintenance after the controller has been submitted. Standby
+-# and startup errors must also leave the maintenance path available.
++# The maintenance service waits until the controller has a frame. Its reports
++# and syncs would otherwise compete with library loading and camera setup on
++# the single core. Standby, launch errors and a controller that is gone start
++# it at once; a camera that never delivers a frame times out after 40 s.
+ start_wired() {
+     if [ ! -e /root/disable-ssh ]; then
+         setsid nohup /bin/sh /etc/init.d/aka00-wired </dev/null >/dev/null 2>&1 &
+     fi
+ }
+-trap 'start_wired' EXIT
++wired_after_first_frame() {
++    waited=0
++    while [ "$waited" -lt 40 ]; do
++        if [ -z "${controller:-}" ] || ! running; then
++            break
++        fi
++        if [ "$waited" -ge 5 ] && grep -q -F '[bootdiag] first_frame ' "${LOG:-/root/akars-boot.log}" 2>/dev/null; then
++            sleep 1
++            break
++        fi
++        waited=$((waited + 1))
++        sleep 1
++    done
++    start_wired
++}
++trap '( wired_after_first_frame ) </dev/null >/dev/null 2>&1 &' EXIT
+ if [ -e /root/disable-hunt ]; then
+     echo '[boot] automatic hunt disabled, staying in standby'
+     exit 0
