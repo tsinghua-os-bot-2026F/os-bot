@@ -45,7 +45,7 @@ with open(sys.argv[1], encoding='utf-8') as stream:
 if tests:
     raise SystemExit(f'Missing test executables: {tests}')
 PY
-    cp profiles/{01-safe-baseline,04-map-observe,05-map-smart,06-p0,07-p1}.toml "$replay/akars/profiles/"
+    cp profiles/{01-safe-baseline,04-map-observe,05-map-smart,06-p0,07-p1,08-p2}.toml "$replay/akars/profiles/"
     cp --parents calibration/field-data/map-observe-20261213/field-{86137229,b0b4d4be}/static-samples.csv "$replay/akars/"
     cp ../docs/image-1/K{90,60,30,min}.jpg "$replay/docs/image-1/"
     (cd "$replay" && find akars docs -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

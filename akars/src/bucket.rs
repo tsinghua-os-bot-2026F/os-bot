@@ -1282,22 +1282,24 @@ fn uf_find(parent: &mut [i32], mut x: usize) -> usize {
 
 // ── 趋近控制 ──────────────────────────────────────────────────────────────
 
-/// 趋近桶时的两轮速度。照搬参考 `tennis.cpp:424-434`：比例转向 + 中心死区 +
-/// 两级速度。`cx` 与 `half_w` 都在全分辨率坐标系里。`polarity` 来自
-/// `[chassis] turn_reverse`：轮子通道与物理左右反接的底盘用它把差速镜像，
-/// 使修正朝物理上正确的一侧；死区/幅值/速度档与极性无关。
-fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32) -> (i32, i32) {
-    let settings = config::get();
-    let cfg = settings.bucket;
-    let (approach_spd, brake_spd) = approach_speeds(&cfg);
+/// The same steering law applies to the legacy and calibrated speed curves.
+fn steer(cfg: &config::BucketConfig, spd: i32, off: i32, half_w: i32, polarity: i32) -> (i32, i32) {
     let half_w = half_w.max(1);
-    let off = cx - half_w;
     let bias = if off.abs() <= cfg.center_dead_zone {
         0
     } else {
         (cfg.k_turn * off as f32 / half_w as f32) as i32
     };
     let bias = bias.clamp(-cfg.max_bias, cfg.max_bias) * polarity;
+    ((spd + bias).clamp(-100, 100), (spd - bias).clamp(-100, 100))
+}
+
+fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32) -> (i32, i32) {
+    let settings = config::get();
+    let cfg = settings.bucket;
+    let (approach_spd, brake_spd) = approach_speeds(&cfg);
+    let half_w = half_w.max(1);
+    let off = cx - half_w;
     let spd = if area_ratio >= cfg.area_brake {
         brake_spd
     } else if settings.grab.settled_pickup {
@@ -1312,7 +1314,112 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
     } else {
         approach_spd
     };
-    ((spd + bias).clamp(-100, 100), (spd - bias).clamp(-100, 100))
+    steer(&cfg, spd, off, half_w, polarity)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ApproachFeedback {
+    pub speed: f32,
+    pub stop_mm: f32,
+}
+
+impl ApproachFeedback {
+    pub(crate) fn fresh(
+        odom: &crate::odometry::Odometry,
+        now: Instant,
+        age_ms: u64,
+        settings: &config::Config,
+    ) -> Option<Self> {
+        let chassis = &settings.chassis;
+        if !odom.has_fresh_velocity(now, Duration::from_millis(85))
+            || age_ms > 170
+            || !odom.v_mm_s.is_finite()
+            || !chassis.brake_decel_mm_s2.is_finite()
+            || chassis.brake_decel_mm_s2 <= 1.
+        {
+            return None;
+        }
+        let latency = age_ms
+            .saturating_add(chassis.brake_lookahead_ms / 2)
+            .max(120);
+        Some(Self {
+            speed: odom.v_mm_s,
+            stop_mm: odom.braking_distance_mm(chassis.brake_decel_mm_s2, latency),
+        })
+    }
+}
+
+// S1 motion.csv (2026-12-17): at 23/35/50/70/80% red the measured remaining
+// travel was about 360/205/92/40/20 mm. Interpolate conservative budgets,
+// never use them to authorize release. Commands are logical speeds, not PWM.
+pub(crate) fn return_curve(area: f32, cfg: &config::BucketConfig) -> (f32, f32) {
+    let (far, slow) = approach_speeds(cfg);
+    // Shed the extra cruise speed before the original 23% landmark. The measured
+    // distance budget is independent of the requested speed, including below 23%.
+    let end = cfg.cruise_end_area.clamp(0.01, 0.23);
+    let entry = if end < 0.23 { far.min(70).max(slow) } else { far };
+    if area < 0.23 {
+        let t = ((area - end) / (0.23 - end).max(f32::EPSILON)).clamp(0., 1.);
+        let budget = 650. - 330. * (area / 0.23).clamp(0., 1.);
+        return (far as f32 + (entry - far) as f32 * t, budget);
+    }
+    let knots = [
+        (0.23, entry as f32, 320.),
+        (0.30, 58., 218.),
+        (0.35, 51., 166.),
+        (0.40, 46., 130.),
+        (cfg.area_brake, 32., 80.),
+        (0.60, 27., 52.),
+        (0.70, 24., 32.),
+        (0.80, slow as f32, 16.),
+    ];
+    for &[(a, command, budget), (b, next, remaining)] in knots.array_windows::<2>() {
+        if area <= b {
+            let t = ((area - a) / (b - a)).clamp(0., 1.);
+            return (
+                command + (next - command) * t,
+                budget + (remaining - budget) * t,
+            );
+        }
+    }
+    (slow as f32, 16.)
+}
+
+// None requests an active brake, never a release. A high water mark keeps a
+// cropped or flickering red component from putting us back in the fast zone.
+fn return_speed(
+    peak: f32,
+    off: i32,
+    half: i32,
+    feedback: Option<ApproachFeedback>,
+    cfg: &config::BucketConfig,
+) -> Option<i32> {
+    let (far, slow) = approach_speeds(cfg);
+    let (target, budget) = return_curve(peak, cfg);
+    let target = (target.round() as i32).clamp(slow, far);
+    let Some(fb) = feedback else {
+        return Some(if peak >= cfg.area_brake {
+            slow
+        } else {
+            target.min(46)
+        });
+    };
+    if fb.speed > 95. && fb.stop_mm > budget {
+        return None;
+    }
+    let limit = if off.abs() > half.max(1) / 3 || fb.speed < -35. {
+        if peak >= cfg.area_brake {
+            slow
+        } else {
+            46
+        }
+    } else {
+        far
+    };
+    // Ease down as the predicted stopping distance consumes the margin.
+    let fraction = ((budget - fb.stop_mm) / (budget * 0.20)).clamp(0., 1.);
+    let speed = slow + ((target - slow) as f32 * fraction).round() as i32;
+    Some(speed.min(limit.max(slow)))
 }
 
 // ── 状态机 ────────────────────────────────────────────────────────────────
@@ -1494,6 +1601,8 @@ pub enum BucketPhase {
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
 #[derive(Clone, Copy, Debug)]
 pub struct BucketTrack {
+    approach_feedback: Option<ApproachFeedback>,
+    peak_area: f32,
     exit_wheels: Option<(i32, i32)>,
     mapped: Option<Option<BucketResult>>,
     mapped_confirmed: bool,
@@ -1514,6 +1623,8 @@ pub struct BucketTrack {
 impl Default for BucketTrack {
     fn default() -> Self {
         Self {
+            approach_feedback: None,
+            peak_area: 0.,
             mapped: None,
             exit_wheels: None,
             mapped_confirmed: false,
@@ -1532,6 +1643,49 @@ impl Default for BucketTrack {
 }
 
 impl BucketTrack {
+    pub(crate) fn set_approach_feedback(&mut self, feedback: Option<ApproachFeedback>) {
+        self.approach_feedback = feedback;
+    }
+
+    fn drive_approach(
+        &mut self,
+        motor: &mut Motor,
+        r: BucketResult,
+        off: i32,
+        half: i32,
+        cfg: &config::BucketConfig,
+        feedback: Option<ApproachFeedback>,
+    ) {
+        let base = if cfg.predictive_approach {
+            self.peak_area = self.peak_area.max(r.area_ratio);
+            let Some(speed) = return_speed(self.peak_area, off, half, feedback, cfg) else {
+                motor.brake();
+                if let (Some(trial), Some(fb)) = (&mut motor.p0_trial, feedback) {
+                    trial.predictive_brake(r.area_ratio, off, fb.stop_mm);
+                }
+                if bucket_log() {
+                    eprintln!(
+                        "[bucket] predictive brake area={:.3} feedback={feedback:?}",
+                        r.area_ratio
+                    );
+                }
+                return;
+            };
+            steer(cfg, speed, off, half, turn_polarity())
+        } else {
+            bucket_approach_command(r.area_ratio, half + off, half, turn_polarity())
+        };
+        let (left, right) =
+            crate::robot::p0::bucket_command(motor, base, r.area_ratio, off, half, cfg, feedback);
+        motor.drive(left, right);
+        if bucket_log() {
+            eprintln!(
+                "[bucket] approach area={:.3} cx={} off={} L={} R={}",
+                r.area_ratio, r.cx, off, left, right
+            );
+        }
+    }
+
     pub(crate) fn set_exit_wheels(&mut self, wheels: Option<(i32, i32)>) {
         self.exit_wheels = wheels;
     }
@@ -1562,6 +1716,8 @@ impl BucketTrack {
 
     /// Abort an in-flight bucket search/approach (e.g. mid-lift verify detected a dropped ball).
     pub fn abort(&mut self) {
+        self.approach_feedback = None;
+        self.peak_area = 0.;
         self.mapped = None;
         self.mapped_confirmed = false;
         self.last_find_theta = None;
@@ -1965,6 +2121,7 @@ impl BucketTrack {
         physically_stopped: bool,
         odom_theta_rad: Option<f32>,
     ) -> BucketOutcome {
+        let feedback = self.approach_feedback.take();
         let hybrid = has_yolo_bucket && cfg.vision_mode == config::BucketVisionMode::Hybrid;
         let mapped = self.mapped.take();
         let mapped_confirmed = std::mem::take(&mut self.mapped_confirmed);
@@ -2077,14 +2234,16 @@ impl BucketTrack {
                         if self.confirm >= cfg.confirm_frames || fast_confirmed {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
+                            self.peak_area = r.area_ratio;
                             if mapped_confirmed && r.area_ratio < cfg.area_deposit {
-                                let (left, right) = bucket_approach_command(
-                                    r.area_ratio,
-                                    r.cx - offset,
+                                self.drive_approach(
+                                    motor,
+                                    r,
+                                    r.cx - center,
                                     width / 2,
-                                    turn_polarity(),
+                                    cfg,
+                                    feedback,
                                 );
-                                motor.drive(left, right);
                             } else {
                                 motor.brake();
                             }
@@ -2150,6 +2309,7 @@ impl BucketTrack {
                         self.lost = 0;
                         self.previous = Some(r);
                         if r.area_ratio >= cfg.area_deposit {
+                            self.peak_area = self.peak_area.max(r.area_ratio);
                             let start = *self.aligning_since.get_or_insert(now);
                             if now.saturating_duration_since(start) >= Duration::from_secs(2) {
                                 self.start();
@@ -2194,23 +2354,7 @@ impl BucketTrack {
                         } else {
                             self.confirm = 0;
                             self.aligning_since = None;
-                            let (l, rr) = bucket_approach_command(
-                                r.area_ratio,
-                                r.cx - offset,
-                                width / 2,
-                                turn_polarity(),
-                            );
-                            motor.drive(l, rr);
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] approach area={:.3} cx={} off={} L={} R={}",
-                                    r.area_ratio,
-                                    r.cx,
-                                    r.cx - center,
-                                    l,
-                                    rr
-                                );
-                            }
+                            self.drive_approach(motor, r, r.cx - center, width / 2, cfg, feedback);
                         }
                     }
                 }
@@ -2287,6 +2431,114 @@ mod tests {
             None,
         );
     }
+    #[test]
+    fn fast_return_rejoins_the_measured_curve_without_increasing_brake_budget() {
+        let settings: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let base = settings.bucket;
+        for (speed, end) in [(80, 0.16), (85, 0.13)] {
+            let cfg = config::BucketConfig {
+                approach_speed: speed,
+                cruise_end_area: end,
+                ..base
+            };
+            assert_eq!(return_curve(end, &cfg).0, speed as f32);
+            assert_eq!(return_curve(0.23, &cfg), (70., 320.));
+            assert_eq!(return_speed(0.1, 0, 320, None, &cfg), Some(46));
+            let fast = Some(ApproachFeedback { speed: 605., stop_mm: 310. });
+            assert_eq!(return_speed(0.1, 0, 320, fast, &cfg), Some(speed));
+            assert_eq!(return_speed(0.30, 0, 320, fast, &cfg), None);
+            let mut last = speed as f32;
+            for i in 0..=1000 {
+                let area = i as f32 / 1000.;
+                let (cmd, budget) = return_curve(area, &cfg);
+                let original = return_curve(area, &base);
+                assert!(cmd <= last && cmd >= 20.);
+                assert_eq!(budget, original.1);
+                if area >= 0.23 {
+                    assert_eq!(cmd, original.0);
+                }
+                last = cmd;
+            }
+        }
+    }
+
+    #[test]
+    fn calibrated_returns_use_the_same_far_command_and_brake_on_overspeed() {
+        for profile in [
+            include_str!("../profiles/06-p0.toml"),
+            include_str!("../profiles/07-p1.toml"),
+            include_str!("../profiles/08-p2.toml"),
+        ] {
+            let settings: config::Config = toml::from_str(profile).unwrap();
+            let cfg = &settings.bucket;
+            assert!(settings.assist() && cfg.predictive_approach);
+            let cruising = Some(ApproachFeedback {
+                speed: 495.,
+                stop_mm: 214.,
+            });
+            let settled = Some(ApproachFeedback {
+                speed: 30.,
+                stop_mm: 4.,
+            });
+            assert_eq!(
+                return_speed(0.20, 0, 320, cruising, cfg),
+                Some(settings.chassis.chase_speed_far)
+            );
+            assert_eq!(return_speed(0.20, 150, 320, cruising, cfg), Some(46));
+            assert_eq!(return_speed(0.35, 0, 320, cruising, cfg), None);
+            assert_eq!(return_speed(0.2, 0, 320, None, cfg), Some(46));
+            assert_eq!(return_speed(0.5, 0, 320, None, cfg), Some(20));
+            assert_eq!(return_speed(0.5, 0, 320, settled, cfg), Some(32));
+            assert_eq!(return_speed(0.8, 0, 320, settled, cfg), Some(20));
+            let mut last = cfg.approach_speed;
+            for i in 0..90 {
+                let speed = return_speed(i as f32 / 100., 0, 320, settled, cfg).unwrap();
+                assert!((cfg.brake_speed..=last).contains(&speed));
+                last = speed;
+            }
+        }
+    }
+
+    #[test]
+    fn stale_wheels_or_frame_disable_fast_return() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
+        let t = Instant::now();
+        let mut odom = crate::odometry::Odometry::default();
+        odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, t);
+        let now = t + Duration::from_millis(50);
+        odom.update_timed(-500, 500, &cfg.chassis, cfg.motor.ppr, now);
+        let fast = ApproachFeedback::fresh(&odom, now, 75, &cfg).unwrap();
+        let slow = ApproachFeedback::fresh(&odom, now, 140, &cfg).unwrap();
+        assert!(slow.stop_mm > fast.stop_mm && fast.stop_mm > 0.);
+        assert!(ApproachFeedback::fresh(&odom, now, 171, &cfg).is_none());
+        assert!(
+            ApproachFeedback::fresh(&odom, now + Duration::from_millis(86), 75, &cfg).is_none()
+        );
+    }
+
+    #[test]
+    fn mapped_bucket_brakes_on_first_frame_and_resets_after_each_trip() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/08-p2.toml")).unwrap();
+        config::with_test_config(cfg, || {
+            let mut rig = Rig::new();
+            let frame = no_bucket_frame();
+            let tick = |rig: &mut Rig, area, speed, stop_mm| {
+                rig.track.bind_frame_confirmed(Some(sample_box(area)), true);
+                rig.track
+                    .set_approach_feedback(Some(ApproachFeedback { speed, stop_mm }));
+                hybrid_tick(rig, &cfg.bucket, &frame, None, false);
+                rig.motor.last_sent_pwm()
+            };
+            rig.track.start();
+            assert_eq!(tick(&mut rig, 0.6, 420., 162.), None);
+            assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+            let near = tick(&mut rig, 0.81, 30., 4.).unwrap();
+            assert_eq!(tick(&mut rig, 0.18, 30., 4.), Some(near));
+            rig.track.start();
+            assert!(tick(&mut rig, 0.18, 30., 4.).unwrap().0 > near.0);
+        });
+    }
+
     #[test]
     fn mapped_hsv_handoff_requires_fresh_confirmation_before_release() {
         let mut rig = Rig::new();

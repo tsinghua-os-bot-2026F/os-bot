@@ -58,6 +58,7 @@ impl PendingMotor {
 
         let mut motor = Motor {
             port: Some(self.port),
+            p0_trial: None,
             trace: crate::command_trace::CommandTrace::from_env()?,
             speed_scale: self.config.speed_scale,
             min_speed: self.config.min_speed,
@@ -145,6 +146,7 @@ impl EncoderReader {
 }
 
 pub struct Motor {
+    pub(crate) p0_trial: Option<Box<crate::robot::p0::Trial>>,
     port: Option<SerialPort>,
     trace: Option<crate::command_trace::CommandTrace>,
     speed_scale: i32,
@@ -187,6 +189,7 @@ impl Motor {
     #[cfg(test)]
     pub fn mock() -> Self {
         Self {
+            p0_trial: None,
             port: None,
             trace: None,
             speed_scale: MotorConfig::default().speed_scale,
@@ -219,6 +222,9 @@ impl Motor {
     }
 
     pub(crate) fn trace_frame(&mut self, stamp: Option<crate::frame_feed::Stamp>) {
+        if let Some(trial) = &mut self.p0_trial {
+            trial.frame = stamp;
+        }
         if let Some(trace) = &mut self.trace {
             trace.frame(stamp);
         }

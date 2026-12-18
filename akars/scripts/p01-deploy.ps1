@@ -25,7 +25,7 @@ function Test-AkarsPackage {
     if (Get-ChildItem -LiteralPath "$root/src", "$root/examples" -Recurse -File |
             Where-Object LastWriteTimeUtc -gt $built | Select-Object -First 1) { return $false }
 
-    $names = 'akars', 'route_bench', 'map_frames', '06-p0.toml', '07-p1.toml', 'p01-field.sh'
+    $names = 'akars', 'route_bench', 'map_frames', '06-p0.toml', '07-p1.toml', '08-p2.toml', 'p01-field.sh'
     $lines = @(Get-Content -LiteralPath $manifest)
     if ($lines.Count -ne $names.Count) { return $false }
     foreach ($name in $names) {
@@ -33,7 +33,7 @@ function Test-AkarsPackage {
         $hash = (Get-FileHash -LiteralPath "$package/$name").Hash.ToLowerInvariant()
         if ($lines -cnotcontains "$hash  $name") { return $false }
     }
-    foreach ($file in 'profiles/06-p0.toml', 'profiles/07-p1.toml', 'scripts/p01-field.sh') {
+    foreach ($file in 'profiles/06-p0.toml', 'profiles/07-p1.toml', 'profiles/08-p2.toml', 'scripts/p01-field.sh') {
         $hash = (Get-FileHash -LiteralPath "$root/$file").Hash.ToLowerInvariant()
         if ($lines -cnotcontains "$hash  $(Split-Path -Leaf $file)") { return $false }
     }
@@ -64,7 +64,7 @@ if test -L "$entry" || { test -e "$entry" && ! grep -q '^# akars-p01-deploy ' "$
     echo '车端 /tmp/akars.sh 已被其他文件占用，未覆盖。' >&2
     exit 1
 fi
-if test -f "$entry" && grep -Fxq '# akars-p01-deploy v2 __HASH__' "$entry" &&
+if test -f "$entry" && grep -Fxq '# akars-p01-deploy v3 __HASH__' "$entry" &&
    sh "$entry" check >&2; then
     echo ready
 else
@@ -92,7 +92,7 @@ umask 077
 cd __REMOTE__
 cat > launch.sh <<'LAUNCH'
 #!/bin/sh
-# akars-p01-deploy v2 __HASH__
+# akars-p01-deploy v3 __HASH__
 set -eu
 cd __REMOTE__
 echo '__HASH__  SHA256SUMS' | sha256sum -c -
@@ -101,10 +101,14 @@ case "$#" in
     1) case "$1" in
            1) set -- run-p0 ;;
            2|3|10) set -- run-p1 "$1" ;;
-           check|grip|run-p0|observe-p0|observe-p1) ;;
-           *) echo '用法 sh /tmp/akars.sh [check|1|2|3|10]' >&2; exit 2 ;;
+           check|grip|run-p0|observe-p0|observe-p1|observe-p2) ;;
+           *) echo '用法 sh /tmp/akars.sh [check|1|2|3|10|observe-p2|p2 次数]' >&2; exit 2 ;;
        esac ;;
-    2) test "$1" = run-p1 || exit 2 ;;
+    2) case "$1" in
+           p2) set -- run-p2 "$2" ;;
+           run-p1|run-p2) ;;
+           *) exit 2 ;;
+       esac ;;
     *) exit 2 ;;
 esac
 exec sh ./p01-field.sh "$@"
@@ -125,5 +129,7 @@ Write-Host '  单球 P0   sh /tmp/akars.sh 1'
 Write-Host '  双球 P1   sh /tmp/akars.sh 2'
 Write-Host '  三球 P1   sh /tmp/akars.sh 3'
 Write-Host '  十球 P1   sh /tmp/akars.sh 10'
+Write-Host '  双红桶观察 P2  sh /tmp/akars.sh observe-p2'
+Write-Host '  双红桶多球 P2  sh /tmp/akars.sh p2 3   （3 可改为 1 到 10）'
 Write-Host '  夹爪标定  在电脑上双击 16-夹爪标定.cmd'
 Write-Host '运动前倒计时 10 秒。重启后再次双击 15。关机前先导出 /tmp 下的测试日志。'

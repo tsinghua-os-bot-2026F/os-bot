@@ -240,7 +240,7 @@ class Guide:
                 self.diagram.create_text(10, 24+43*n, anchor="w", font=(FONT, -13, "bold"),
                     fill=GREEN if row["passed"] else AMBER,
                     text=f"{placement(fit.CHECK[n])}    {row['error_mm']:.1f} mm   {row['bearing_error_deg']:+.1f}°")
-            self.help.config(text="已生成两档候选配置。实车球、桶测距仍需另行验证。"
+            self.help.config(text="已生成候选配置。实车球、桶测距仍需另行验证。"
                              if passed else "只保存诊断数据。先检查尺子起点、板面和相机位置，再重测。")
             self.status.config(text="每处允许位置误差 ≤ 80 mm、方位误差 ≤ 5°。原车配置未改动。",
                                fg=GREEN if passed else AMBER)

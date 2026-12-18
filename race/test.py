@@ -17,14 +17,28 @@ from hybrid_qemu import put
 from storage_qemu import debugfs
 
 
+def xthead_qemu():
+    base = Path.home() / ".cache/aka00-xthead-verify"
+    exe = Path(os.environ.get("AKA_XTHEAD_QEMU",
+        base / "xuantie-qemu-riscv64-x86_64-linux/bin/qemu-system-riscv64"))
+    require(exe.is_file(), "缺少支持 C906FDV 的玄铁 QEMU，请设置 AKA_XTHEAD_QEMU")
+    env = os.environ.copy()
+    libs = base / "libs"
+    search = [str(libs / p) for p in ("usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib", "lib")]
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(search + [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p])
+    return [exe, "-L", "/usr/share/qemu", "-bios", "/usr/share/qemu/opensbi-riscv64-generic-fw_dynamic.bin",
+            "-machine", "virt", "-cpu", "c906fdv"], env
+
+
 def boot(image, label, expected):
     kernel = BUILD / "race-qemu/starryos.bin"
     log = BUILD / f"qemu-{label}.log"
-    args = ["qemu-system-riscv64", "-machine", "virt", "-cpu", "thead-c906", "-m", "512M",
+    emulator, env = xthead_qemu()
+    args = [*emulator, "-m", "512M",
             "-nographic", "-monitor", "none", "-no-reboot", "-net", "none", "-kernel", kernel,
             "-device", "virtio-blk-pci,drive=disk0", "-drive", f"id=disk0,if=none,format=raw,file={image}"]
     output = bytearray()
-    with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+    with subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
             deadline = time.monotonic() + 100
             with selectors.DefaultSelector() as events:
@@ -55,12 +69,9 @@ def test_boot(work):
     kernel = BUILD / "race-qemu/starryos.bin"
     require((kernel.parent / "SHA256SUMS").read_text().strip() == digest(kernel) + "  starryos.bin"
             and (HERE / "init.sh").read_bytes() in kernel.read_bytes(), "模拟内核启动脚本不一致")
-    toolchain = Path(os.environ.get("AKARS_TOOLCHAIN_DIR", Path.home() / ".cache" /
-                     "Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.4.0"))
     image = work / "test.img"
     shutil.copyfile(RELEASE / "rootfs.img", image)
-    put(image, work, "/lib/libc.so", (toolchain / "sysroot/usr/lib64/lp64d/libc.so").read_bytes())
-    print("仅在 QEMU 临时副本使用工具链 libc，保留发布包原车 libc。")
+    print("玄铁 C906FDV 模拟启动，使用发布镜像原车 libc 和 AKARS。")
     boot(image, "akars", b"[race] finished exit=1\r")
     first = debugfs(image, "cat /root/race.log")
     (BUILD / "qemu-hunt.log").write_bytes(first)
@@ -86,6 +97,39 @@ echo RACE_ARGS_OK
     debugfs(image, "rm /root/aka00-race-p0", True)
     boot(image, "idle", b"[race] missing race files, idle")
     require(debugfs(image, "cat /root/race.log") == second, "无标记时不应运行")
+
+
+def test_inode_release(work):
+    # Free enough adjacent inodes to trigger e2fsck's block-wide scan if
+    # deleted directories retain links or invalid extent headers.
+    image = work / "inode-release.img"
+    shutil.copyfile(RELEASE / "rootfs.img", image)
+    put(image, work, "/root/akars", b"""#!/bin/sh
+set -e
+cd /root
+i=0
+while [ "$i" -lt 26 ]; do
+    /bin/busybox mkdir "test-$i"
+    echo check >"test-$i/a"
+    i=$((i+1))
+done
+echo live > retained
+echo new > truncated
+: > truncated
+i=0
+while [ "$i" -lt 26 ]; do
+    /bin/busybox rm "test-$i/a"
+    /bin/busybox rmdir "test-$i"
+    i=$((i+1))
+done
+/bin/busybox sync
+echo DELETE_PROBE_OK
+""")
+    boot(image, "inode-release", b"[race] finished exit=0\r")
+    require(b"DELETE_PROBE_OK" in debugfs(image, "cat /root/race.log"), "删除测试未完成")
+    require(debugfs(image, "cat /root/retained") == b"live\n", "保留文件内容错误")
+    require(b"Size: 0" in debugfs(image, "stat /root/truncated"), "截断文件长度异常")
+    print("删除 26 个文件及其目录后 ext4 完整检查通过，保留文件和截断文件均正常")
 
 
 def test_card(work, source):
@@ -138,6 +182,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="race-tests-") as temp:
         work = Path(temp)
         test_boot(work)
+        test_inode_release(work)
         require(start == digest(RELEASE / "SHA256SUMS"), "测试期间发布包变动")
         (RELEASE / "tested.sha256").write_text(start + "\n")
         if options.image:

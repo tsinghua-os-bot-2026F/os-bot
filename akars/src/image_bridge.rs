@@ -498,6 +498,24 @@ pub fn yuv422p_to_rgb_planar(
     let (r_plane, rest) = dst.split_at_mut(y_size);
     let (g_plane, b_plane) = rest.split_at_mut(y_size);
 
+    #[cfg(target_arch = "riscv64")]
+    {
+        unsafe extern "C" {
+            fn akars_i422_rgb(
+                y: *const u8, u: *const u8, v: *const u8,
+                r: *mut u8, g: *mut u8, b: *mut u8, pairs: usize,
+            );
+        }
+        // Width is even and all plane sizes were checked above. Each lane
+        // consumes one chroma pair and reads/writes exactly two pixels.
+        unsafe {
+            akars_i422_rgb(
+                y_plane.as_ptr(), u_plane.as_ptr(), v_plane.as_ptr(),
+                r_plane.as_mut_ptr(), g_plane.as_mut_ptr(), b_plane.as_mut_ptr(), chroma_size,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "riscv64"))]
     yuv422p_to_rgb_planar_scalar(y_plane, u_plane, v_plane, r_plane, g_plane, b_plane, w, h);
     Ok(())
 }
@@ -1257,6 +1275,7 @@ fn downsample_i422_chroma_to_i420(src: &[u8], dst: &mut [u8], chroma_w: usize, h
     }
 }
 
+#[cfg(any(not(target_arch = "riscv64"), test))]
 #[expect(clippy::too_many_arguments, reason = "The hot path takes independent plane dimensions, strides and buffers") ]
 fn yuv422p_to_rgb_planar_scalar(
     y_plane: &[u8],
@@ -1335,6 +1354,7 @@ pub(crate) fn rgb_from_yuv422p(
     Ok(image)
 }
 
+#[cfg(any(not(target_arch = "riscv64"), test))]
 #[inline]
 fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
@@ -1803,6 +1823,29 @@ mod tests {
     use image::codecs::jpeg::JpegEncoder;
     #[cfg(feature = "imaging")]
     use image::{ExtendedColorType, Rgb, RgbImage};
+
+    #[test]
+    fn i422_rgb_matches_reference_for_short_and_partial_vectors() {
+        for pairs in [1, 3, 15, 16, 17, 31, 32, 33, 319, 320, 321, 65536] {
+            let mut src = vec![0u8; 4 * pairs];
+            for i in 0..pairs {
+                src[i * 2] = (i * 127) as u8;
+                src[i * 2 + 1] = (i * 71 + 255) as u8;
+                src[2 * pairs + i] = i as u8;
+                src[3 * pairs + i] = (i / 256) as u8;
+            }
+            let mut expected = vec![0x55; 6 * pairs + 2];
+            let (r, gb) = expected[1..].split_at_mut(2 * pairs);
+            let (g, b) = gb.split_at_mut(2 * pairs);
+            super::yuv422p_to_rgb_planar_scalar(
+                &src[..2 * pairs], &src[2 * pairs..3 * pairs], &src[3 * pairs..],
+                r, g, b, 2 * pairs, 1,
+            );
+            let mut got = vec![0x55; expected.len()];
+            super::yuv422p_to_rgb_planar(&src, &mut got[1..], (2 * pairs) as i32, 1).unwrap();
+            assert_eq!(got, expected, "pairs={pairs}");
+        }
+    }
 
     #[test]
     fn race_384_planes_match_generic_scaler() {

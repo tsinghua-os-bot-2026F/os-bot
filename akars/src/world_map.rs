@@ -354,6 +354,9 @@ impl WorldMap {
                     State::Deposited => 0,
                     State::Lost => 1,
                     State::Tentative => 2,
+                    // Both P2 landmarks may be out of view while chasing a ball.
+                    // Reuse a slot only after missed observations, expiry or a reset.
+                    State::Confirmed if kind == Kind::Bucket && cfg.dual_bucket() => return None,
                     State::Confirmed => 3,
                     _ => return None,
                 };

@@ -158,8 +158,10 @@ impl Drop for Trace {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(writer) = self.writer.take() {
-            if !matches!(writer.join(), Ok(Ok(()))) {
-                eprintln!("[trace] writer failed");
+            match writer.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("[trace] writer failed: {error}"),
+                Err(_) => eprintln!("[trace] writer thread panicked"),
             }
         }
         if self.lost > 0 {
@@ -493,8 +495,10 @@ impl Drop for MapTrace {
     fn drop(&mut self) {
         self.sender.take();
         if let Some(worker) = self.worker.take() {
-            if !matches!(worker.join(), Ok(Ok(()))) {
-                eprintln!("[map] trace write failed");
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => eprintln!("[map] trace write failed: {error}"),
+                Err(_) => eprintln!("[map] trace worker panicked"),
             }
         }
     }

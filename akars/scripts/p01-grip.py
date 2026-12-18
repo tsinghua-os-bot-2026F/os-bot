@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import queue
 import re
-from statistics import median
 import subprocess
 import threading
 import time
@@ -23,7 +22,16 @@ SSH = ["ssh.exe", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
        "-o", "ServerAliveInterval=3", "-o", "ServerAliveCountMax=2",
        "-F", str(ROOT.parent / "card-tools/wired/ssh_config"),
        "aka00-wired", "sh /tmp/akars.sh grip"]
-GRID = [(x, w) for w in (308, 296, 320) for x in (364, 344, 384)]
+# Distance scan at a horizontally safe center. Width 308 was already measured
+# at x=414 and remains the reference. Each new width is tried once.
+DISTANCE_X = 414
+REFERENCE_WIDTH = 308
+FARTHER_WIDTHS = (258, 268, 278, 288, 298)
+CLOSER_WIDTHS = (318, 328, 338, 348, 358)
+WIDTHS = FARTHER_WIDTHS + CLOSER_WIDTHS
+PLAN = [(DISTANCE_X, w) for w in WIDTHS]
+PREVIEW_X_TOL = 4
+WIDTH_TOL = 5
 LABELS = {"clean": "直接夹稳", "push": "挤动后夹住", "miss": "挤走或空夹",
           "drop": "抬起后掉球", "unsure": "看不清"}
 RESULTS = {"held": "抬起和保持两次回读均夹住", "miss": "闭爪回读为空夹",
@@ -72,18 +80,21 @@ def evidence(folder):
 def report(base):
     """Make the report from the original per-attempt records, including rejected attempts."""
     records, details = [], []
-    cells = {p: [] for p in GRID}
+    completed = {}
     for folder in sorted(base.glob("t[0-9][0-9][0-9]")):
         if not (folder / "received").exists():
             continue
         row, shots = evidence(folder)
         records.append(row)
         key = int(row["target_x"]), int(row["target_w"])
-        if key in cells and row["label"] in LABELS and row["label"] != "unsure":
-            cells[key].append(row)
-        title = (f'{folder.name}　实测 x {row["median_x"]}　宽 {row["median_w"]}　'
+        if key in PLAN and row["label"] in LABELS:
+            completed[key] = row
+        target = f'目标 x {key[0]} / 宽 {key[1]}　' if key in PLAN else ""
+        title = (f'{folder.name}　{target}实测 x {row["median_x"]}　宽 {row["median_w"]}　'
                  f'面积 {row["median_area"]}　{RESULTS[row["result"]]}　'
                  f'{LABELS.get(row["label"], "未标记")}')
+        if row["preclose_dx"] != "":
+            title += f'　闭爪前横移 {row["preclose_dx"]:+.1f} px'
         photos = []
         for frame in shots:
             if frame["stage"] not in STAGES:
@@ -98,19 +109,22 @@ def report(base):
             writer = csv.DictWriter(f, fieldnames=list(records[0]))
             writer.writeheader()
             writer.writerows(records)
-    matrix = []
-    for w in (296, 308, 320):
-        matrix.append(f"<tr><th>宽 {w}</th>")
-        for x in (344, 364, 384):
-            rows = cells[x, w]
-            wins = [r for r in rows if r["clean"]]
-            color = "good" if len(wins) >= 3 and len(rows) == len(wins) else ""
-            value = f"{len(wins)} / {len(rows)}" if rows else "待测"
-            if wins:
-                value += "<small>实测中位 x %.1f　宽 %.1f</small>" % tuple(
-                    median(float(r[k]) for r in wins) for k in ("median_x", "median_w"))
-            matrix.append(f'<td class="{color}">{value}</td>')
-        matrix.append("</tr>")
+    matrix = ["<tr><th>目标球心 x=414</th>" + "".join(
+        f"<th>宽 {w}<small>{'更远' if w < REFERENCE_WIDTH else '更近'}</small></th>"
+        for w in WIDTHS) + "</tr>",
+              "<tr><th>本轮一次</th>"]
+    for key in PLAN:
+        row = completed.get(key)
+        if not row:
+            matrix.append("<td>待测</td>")
+            continue
+        color = "good" if row["clean"] else ""
+        value = LABELS[row["label"]]
+        value += f'<small>实测 x {row["median_x"]}　宽 {row["median_w"]}</small>'
+        if row["preclose_dx"] != "":
+            value += f'<small>闭爪前横移 {row["preclose_dx"]:+.1f} px</small>'
+        matrix.append(f'<td class="{color}">{value}</td>')
+    matrix.append("</tr>")
     page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <title>AKARS 夹爪标定</title><style>
 body{max-width:1150px;margin:32px auto;padding:0 20px;background:#f1f5f9;color:#162e42;font:16px/1.7 "Microsoft YaHei",sans-serif}
@@ -119,14 +133,15 @@ table{width:100%;table-layout:fixed}td,th{background:#edf3fa;text-align:center;p
 .good{background:#b8ebd3}small{display:block}div{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:14px;margin-top:12px}
 img{display:block;width:100%;border-radius:6px}a{font-size:14px;color:#166491;text-decoration:none}
 </style><h1>夹爪标定　/　640 × 360</h1>
-<p>每格为直接夹稳次数 / 有明确人工评价的试抓次数。直接夹稳要求现场未见明显挤球、两次抬起回读均通过且关键照片齐全。
-同一格至少三次全部通过时标绿，仍需检查相邻位置。看不清、未下爪和纯拍照不计入分母。</p>
-<table><tr><th>远 → 近</th><th>x 344</th><th>x 364</th><th>x 384</th></tr>"""
+<p>本轮固定球心 x=414，每个未测框宽只抓一次。宽 308 是上一轮 x=414 的已测参考，不重复试抓。
+绿色表示本次直接夹稳、抬起和保持回读均通过且关键照片齐全。单次结果不能证明该距离稳定。
+框宽越小表示球越远，框宽越大表示球越近。底部贴边时仍可参考完整的左右边界，左右边界被遮挡则该次无效。</p>
+<table>"""
     page += "".join(matrix) + """</table>
 <p>点击图片可看原图。图注为相对本轮起点的收帧时间和单球检测中心。爪子遮挡可能改变检测框，需看图复核。
 <a href="summary.csv">下载逐次汇总</a></p>""" + "".join(reversed(details)) + "</html>"
     (base / "index.html").write_text(page, encoding="utf-8")
-    return {key: (sum(r["clean"] for r in rows), len(rows)) for key, rows in cells.items()}
+    return {key: row["label"] for key, row in completed.items()}
 
 
 class Link:
@@ -265,8 +280,8 @@ class Survey:
         self.mode = "connect"
         self.ready = self.aligned = self.waiting = False
         self.latest = 0
-        self.selected = GRID[0]
-        self.counts = dict.fromkeys(GRID, (0, 0))
+        self.selected = PLAN[0]
+        self.completed = {}
         self.buttons = {}
         self.verdict = {}
         self.review = None
@@ -304,18 +319,20 @@ class Survey:
         right.pack(side="left", anchor="n", fill="both", expand=True)
         self.title = ttk.Label(right, text="", style="Title.TLabel")
         self.title.pack(anchor="w")
-        ttk.Label(right, text="点选位置　格内为直接夹稳 / 有效评价", style="Hint.TLabel").pack(anchor="w", pady=3)
+        ttk.Label(right, text="固定 x=414　点选未测距离档，每档只抓一次", style="Hint.TLabel").pack(anchor="w", pady=3)
         grid = ttk.Frame(right)
         grid.pack(fill="x")
-        for c, x in enumerate((344, 364, 384), 1):
-            ttk.Label(grid, text=f"x {x}", anchor="center").grid(row=0, column=c, sticky="ew")
+        for c in range(1, 6):
             grid.columnconfigure(c, weight=1)
-        for r, w in enumerate((296, 308, 320), 1):
-            ttk.Label(grid, text=f"宽 {w} ").grid(row=r, column=0)
-            for c, x in enumerate((344, 364, 384), 1):
-                key = (x, w)
+        for row, caption, widths in ((0, "更远　框窄", FARTHER_WIDTHS),
+                                     (2, "更近　框宽", CLOSER_WIDTHS)):
+            ttk.Label(grid, text=caption).grid(row=row, column=0, padx=(0, 4), sticky="w")
+            for c, width in enumerate(widths, 1):
+                key = (DISTANCE_X, width)
+                ttk.Label(grid, text=f"宽 {width}", anchor="center").grid(
+                    row=row, column=c, sticky="ew")
                 btn = ttk.Button(grid, width=6, command=lambda p=key: self.select(p))
-                btn.grid(row=r, column=c, padx=2, pady=2, sticky="ew")
+                btn.grid(row=row + 1, column=c, padx=2, pady=2, sticky="ew")
                 self.buttons[key] = btn
         self.home = ttk.Button(right, text="1   清空爪下，复位并张爪", command=lambda: self.confirm("home"))
         self.home.pack(fill="x", pady=(12, 4))
@@ -324,12 +341,12 @@ class Survey:
         self.go.pack(fill="x", pady=3)
         self.photo = ttk.Button(right, text="只拍照，不动作", command=lambda: self.request("photo"))
         self.photo.pack(fill="x", pady=3)
-        self.note = ttk.Label(right, text="车轮不参与标定。放好一个球，按画面提示微调。每次动作前有 3 秒等待。",
-                              wraplength=278, justify="left", style="Hint.TLabel")
+        self.note = ttk.Label(right, text=f"固定球心 x={DISTANCE_X}。框宽 308 是已测参考，本轮扫描更远和更近各 5 档。每次确认后等 3 秒，车轮不动。",
+                              wraplength=330, justify="left", style="Hint.TLabel")
         self.note.pack(anchor="w", pady=(6, 0))
         bottom = ttk.Frame(root, padding=(16, 5, 16, 12))
         bottom.pack(fill="x")
-        self.label = ttk.Label(bottom, text="试抓后按实际情况选择，系统会保存评价并选中下一个位置。")
+        self.label = ttk.Label(bottom, text=f"x={DISTANCE_X} 距离扫描，共 {len(PLAN)} 抓。每抓重新摆球，评价后只切换目标。")
         self.label.pack(anchor="w", pady=(0, 5))
         choices = ttk.Frame(bottom)
         choices.pack(fill="x")
@@ -352,21 +369,22 @@ class Survey:
 
     def refresh(self):
         x, w = self.selected
-        self.title.configure(text=f"目标    x {x}   ·   宽 {w}")
+        self.title.configure(text=f"目标    x {x}   ·   宽 {w}" if self.mode != "complete" else "本轮标定已完成")
         preview = self.mode == "preview"
         valid = preview and self.ready and self.aligned and time.monotonic() - self.latest < 1
         self.home.configure(state="normal" if preview else "disabled")
         self.photo.configure(state="normal" if preview else "disabled")
         self.go.configure(state="normal" if valid else "disabled")
         for key, button in self.buttons.items():
-            good, total = self.counts[key]
-            button.configure(text=f"{good} / {total}" if total else "—",
+            button.configure(text="已测" if key in self.completed else "待测",
                              style="Action.TButton" if key == self.selected else "TButton",
-                             state="normal" if preview else "disabled")
+                             state="normal" if preview and key not in self.completed else "disabled")
         for button in self.verdict.values():
             button.configure(state="normal" if self.mode == "label" else "disabled")
 
     def select(self, key):
+        if self.mode != "preview" or key in self.completed or key not in PLAN:
+            return
         self.selected, self.aligned = key, False
         self.refresh()
 
@@ -381,7 +399,7 @@ class Survey:
         for pos in (tx-tw/2, tx+tw/2):
             c.create_line(pos, 0, pos, 360, fill="#24d9ff", width=2, dash=(6, 3))
         c.create_line(tx, 0, tx, 360, fill="#24d9ff", width=2)
-        self.aligned = bool(usable and abs(tx-x) <= 7 and abs(tw-w) <= 5)
+        self.aligned = bool(usable and abs(tx-x) <= PREVIEW_X_TOL and abs(tw-w) <= WIDTH_TOL)
         if n:
             color = "#55ff99" if self.aligned else "#ffcc4d"
             c.create_rectangle(x-w/2, y-h/2, x+w/2, y+h/2, outline=color, width=3)
@@ -389,9 +407,9 @@ class Survey:
         text = "只放一颗球，距离镜头约 11.5 cm"
         if n == 1:
             move = []
-            if abs(tx-x) > 7:
+            if abs(tx-x) > PREVIEW_X_TOL:
                 move.append("画面向右" if x < tx else "画面向左")
-            if abs(tw-w) > 5:
+            if abs(tw-w) > WIDTH_TOL:
                 move.append("靠近镜头" if w < tw else "远离镜头")
             text = "　·　".join(move) or ("位置合适，松手后再确认" if usable else "球框受遮挡，请重新摆放")
         elif n > 1:
@@ -439,7 +457,7 @@ class Survey:
     def finish(self, args, folder):
         _, result = args
         self.review = folder
-        self.counts = report(self.link.base)
+        self.completed = report(self.link.base)
         self.open_btn.configure(state="normal")
         self.label.configure(text=f"{folder.name}　{RESULTS[result]}　照片和日志已保存。")
         self.mode = "preview"
@@ -451,7 +469,10 @@ class Survey:
             self.mode = "label"
             self.status.configure(text="回看本次试抓    ·    已保存到电脑")
             self.guidance.configure(text="请按现场情况选择下方结果")
-            self.reading.configure(text="即使最后夹住了，只要明显推了球，也请选择“挤动后夹住”。")
+            row, _ = evidence(folder)
+            dx = row["preclose_dx"]
+            shift = f"闭爪前横移 {dx:+.1f} px（右为正）" if dx != "" else "闭爪前球心不可用"
+            self.reading.configure(text=f"实测 x {row['median_x']}　宽 {row['median_w']}　{shift}，请结合照片判断。")
             self.screen.delete("all")
             self.stills = []
             for i, stage in enumerate(("before", "preclose", "closing2", "hold")):
@@ -470,13 +491,18 @@ class Survey:
         if self.mode != "label":
             return
         (self.review / "label.txt").write_text(label + "\n", encoding="ascii")
-        self.counts = report(self.link.base)
-        self.mode = "preview"
-        pending = [p for p in GRID if self.counts[p][1] == 0]
-        self.label.configure(text=f"{self.review.name}　已记录“{LABELS[label]}”　"
-                             + (f"还剩 {len(pending)} 个位置待测。" if pending
-                                else "九个位置均已测过，可点选表现好及相邻的位置各复测两次。"))
-        self.select(pending[0] if pending and label != "unsure" else self.selected)
+        self.completed = report(self.link.base)
+        pending = [key for key in PLAN if key not in self.completed]
+        message = f"x={DISTANCE_X} 已测 {len(self.completed)} / {len(PLAN)} 个距离档。"
+        self.label.configure(text=f"{self.review.name}　已记录“{LABELS[label]}”　{message}")
+        if pending:
+            self.mode = "preview"
+            self.select(pending[0])
+        else:
+            self.mode = "complete"
+            self.status.configure(text="本轮完成    ·    已保存到电脑")
+            self.guidance.configure(text="所有位置已测完，点击下方“查看报告”回看。")
+            self.refresh()
 
     def open_report(self):
         os.startfile(str(self.link.base / "index.html"))

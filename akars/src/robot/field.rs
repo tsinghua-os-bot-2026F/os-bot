@@ -89,7 +89,7 @@ impl Evidence {
 
     pub(super) fn grip_phase(
         &mut self,
-        camera: &mut super::UsbCamera,
+        camera: &mut crate::frame_feed::Requested,
         buffer: &mut crate::camera::CameraFrame,
         sequence: u64,
         phase: super::GrabPhase,
@@ -132,7 +132,7 @@ impl Evidence {
             return;
         }
         let elapsed = started.elapsed().as_millis();
-        match camera.frame_view(buffer) {
+        match camera.capture(buffer, Instant::now()).map(|_| buffer.view()) {
             Ok(frame)
                 if (frame.width, frame.height) == (640, 360)
                     && frame.pixels.len() >= 640 * 360 * 2 =>
@@ -372,6 +372,7 @@ pub(super) struct View {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PickupControl {
+    fast_correction: bool,
     brake: Option<Instant>,
     stable: Option<(Instant, i32, i32, u8, bool)>,
     invalid_since: Option<Instant>,
@@ -459,9 +460,15 @@ impl PickupControl {
             *entry = (now, view.offset, view.width, 0, ready);
         }
         entry.3 = entry.3.saturating_add(1);
-        entry.3 >= 3
-            && now.saturating_duration_since(entry.0)
-                >= Duration::from_millis(cfg.grab.grab_confirm_ms)
+        // Only shorten the wait for a clear correction, never for lowering the arm.
+        let mut confirm_ms = cfg.grab.grab_confirm_ms;
+        if self.fast_correction && !ready && !view.clipped
+            && (view.offset.abs() >= cfg.chassis.center_margin + 6
+                || view.area.max(view.filtered) <= cfg.grab.grab_area - 0.015)
+        {
+            confirm_ms = confirm_ms.min(75);
+        }
+        entry.3 >= 3 && now.saturating_duration_since(entry.0) >= Duration::from_millis(confirm_ms)
     }
 
     pub(super) fn decide(
@@ -665,7 +672,7 @@ pub(super) fn pickup(
     cfg: &Config,
 ) -> Pickup {
     let feedback = motor.encoder_healthy()
-        && robot.spatial.quality != crate::odometry::Quality::Lost
+        && (cfg.p0_visual() || robot.spatial.quality != crate::odometry::Quality::Lost)
         && robot
             .spatial
             .last_poll
@@ -679,6 +686,7 @@ pub(super) fn pickup(
         }
         robot.scan = Scan::default();
     }
+    robot.pickup.fast_correction = robot.p0_review;
     let action = robot.pickup.decide(
         view,
         robot.arm_pre_lowered_at,
@@ -751,6 +759,19 @@ pub(super) fn pickup(
     action
 }
 
+fn turn_projection(travel: f32, omega: f32, goal: f32, sample_s: f32, anticipate: bool) -> f32 {
+    // If just short of the setpoint, waiting a whole encoder interval can
+    // already carry the ball across the grip window. Bound the extra lookahead.
+    let extra = if anticipate && (0.030..=0.085).contains(&goal)
+        && travel > 0. && omega.abs() >= 0.30
+    {
+        (0.60 * sample_s).clamp(0., 0.012)
+    } else {
+        0.
+    };
+    travel + omega.abs() * (0.068 + extra)
+}
+
 fn adjust(
     robot: &mut RobotState,
     motor: &mut Motor,
@@ -777,8 +798,16 @@ fn adjust(
         speed
     };
     let mut travel = 0.;
+    let mut trim = 0;
+    let mut projected = 0.;
+    let correction = super::p0::Correction::new(speed, turn, goal);
+    correction.record(motor, robot, "begin", 0., 0., None);
     while !super::stop_requested() && Instant::now() < deadline {
-        motor.drive(signed, if turn { -signed } else { signed });
+        let drive = (
+            signed + trim.max(0),
+            if turn { -signed } else { signed + (-trim).max(0) },
+        );
+        motor.drive(drive.0, drive.1);
         std::thread::sleep(
             deadline
                 .saturating_duration_since(Instant::now())
@@ -791,21 +820,35 @@ fn adjust(
         super::poll_position(robot, motor, cfg, true);
         if before == motor.encoder_sample_time || epoch != robot.spatial.local.resets {
             motor.brake();
+            correction.record(motor, robot, "feedback_lost", travel, projected, None);
             robot.pickup.feedback_lost = Some(Instant::now());
             eprintln!("[pickup] interrupted adjustment, braking for fresh encoder samples");
             break;
         }
         let odom = &robot.spatial.local.odom;
         let pose = odom.pose();
-        let projected = if turn {
+        projected = if turn {
             travel = wrap_angle(origin.heading - pose.heading) * speed.signum() as f32;
-            travel + odom.omega_rad_s.abs() * 0.068
+            let sample_s = motor.encoder_sample_time.zip(before)
+                .map(|(end, start)| end.saturating_duration_since(start).as_secs_f32())
+                .unwrap_or_default();
+            turn_projection(travel, odom.omega_rad_s, goal, sample_s,
+                robot.p0_review && robot.pickup.alignment.stalled == 0)
         } else {
             travel = origin.backed_mm(pose.position) * -speed.signum() as f32;
             travel
                 + odom.v_mm_s.abs() * 0.015
                 + odom.v_mm_s.powi(2) / (2. * cfg.chassis.brake_decel_mm_s2)
         };
+        correction.record(motor, robot, "sample", travel, projected, Some(drive));
+        if motor.p0_trial.as_ref().is_some_and(|trial| trial.pickup()) && !turn && speed > 0 {
+            let delta_mm = wrap_angle(pose.heading - origin.heading) * cfg.chassis.wheel_base_mm;
+            if !delta_mm.is_finite() || delta_mm.abs() > 5.0 {
+                robot.field_abort = Some("p0_creep_wheel_mismatch");
+                break;
+            }
+            trim = super::p0::wheel_trim(delta_mm, goal - projected, odom.v_mm_s);
+        }
         let reverse_limit = if turn { -0.025 } else { -3. };
         if travel < reverse_limit {
             robot.field_abort = Some("adjust_direction_mismatch");
@@ -817,6 +860,7 @@ fn adjust(
     }
     motor.brake();
     let now = Instant::now();
+    correction.record(motor, robot, "brake", travel, projected, None);
     eprintln!("[pickup] correction turn={turn} speed={speed} goal={goal:.3} measured={travel:.3} elapsed_ms={}",now.duration_since(started).as_millis());
     robot.pickup.brake(now);
     robot.gate.reset();
@@ -837,6 +881,7 @@ pub(super) struct Scan {
     direction: i32,
     reverse: bool,
     weak_pause: bool,
+    review_hold: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -949,6 +994,11 @@ impl Scan {
         self.started.is_some()
     }
 
+    pub(super) fn hold_for_review(&mut self) {
+        // Fixed extension per stop. Fluctuating candidates cannot renew it.
+        self.review_hold = true;
+    }
+
     pub(super) fn stationary(&self, now: Instant, odom: &Odometry) -> bool {
         self.pause.is_some_and(|since| {
             now.saturating_duration_since(since) >= Duration::from_millis(210)
@@ -993,7 +1043,8 @@ impl Scan {
             if wait >= Duration::from_millis(1200) {
                 return ScanStep::End;
             }
-            if wait < Duration::from_millis(300 + cfg.localization.frame_delay_ms)
+            let review_ms = if self.review_hold { 100 } else { 0 };
+            if wait < Duration::from_millis(300 + cfg.localization.frame_delay_ms + review_ms)
                 || !fresh
                 || !stopped(odom, pause, now, cfg)
             {
@@ -1008,6 +1059,7 @@ impl Scan {
                 self.total = 0.;
                 eprintln!("[search] sweep complete, checking the seam in reverse");
             }
+            self.review_hold = false;
             self.pause = None;
             self.segment = Some(now);
             self.angle = 0.;
@@ -1027,5 +1079,45 @@ impl Scan {
         }
         let speed = cfg.navigation.scan_speed - if self.reverse { 3 } else { 0 };
         ScanStep::Spin(self.direction * speed.max(1))
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn short_turn_anticipation_only_changes_final_sample_of_a_moving_turn() {
+        for (travel, omega, dt, goal) in [
+            (0.029264, -0.48376, 0.019571, 0.067063),
+            (0.016781, 0.33147, 0.019807, 0.040295),
+        ] {
+            assert!(turn_projection(travel, omega, goal, dt, false) < goal);
+            assert!(turn_projection(travel, omega, goal, dt, true) >= goal);
+        }
+        for (travel, omega, goal) in [(0.02, 0.2, 0.04), (0.02, 0.4, 0.12), (-0.01, 0.4, 0.04)] {
+            assert_eq!(turn_projection(travel, omega, goal, 0.02, true), travel + omega * 0.068);
+        }
+        assert!(turn_projection(0.02, 0.4, 0.06, 0.5, true) < 0.06);
+    }
+
+    #[test]
+    fn early_correction_still_needs_three_frames_and_never_advances_grip() {
+        let mut cfg = Config::default();
+        cfg.grab.grab_confirm_ms = 105;
+        cfg.chassis.center_margin = 12;
+        let t = Instant::now();
+        for (enabled, ready, offset, early) in [
+            (false, false, 40, false), (true, false, 40, true),
+            (true, true, 4, false), (true, false, 13, false),
+        ] {
+            let mut ctl = PickupControl { fast_correction: enabled, ..Default::default() };
+            let v = View { area: cfg.grab.grab_area + 0.01, filtered: cfg.grab.grab_area + 0.01,
+                offset, width: 311, clipped: false, age_ms: 60 };
+            assert!(!ctl.stable(v, ready, t, &cfg));
+            assert!(!ctl.stable(v, ready, t + Duration::from_millis(76), &cfg));
+            assert_eq!(ctl.stable(v, ready, t + Duration::from_millis(95), &cfg), early);
+            assert!(ctl.stable(v, ready, t + Duration::from_millis(106), &cfg));
+        }
     }
 }

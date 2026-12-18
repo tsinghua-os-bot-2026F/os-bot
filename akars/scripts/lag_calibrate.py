@@ -20,7 +20,7 @@ except ModuleNotFoundError:  # Python 3.10 in the existing TPU test environment.
     import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILES = ("06-p0.toml", "07-p1.toml")
+PROFILES = ("06-p0.toml", "07-p1.toml", "08-p2.toml")
 SWEEPS = ("Left", "Right", "Verify")
 STEPS = np.arange(171)
 
@@ -424,7 +424,7 @@ def main():
         else:
             files = [ROOT / "profiles" / name for name in PROFILES]
             before = [p.read_bytes() for p in files]
-            require((args.mode == "apply") == (args.output is not None), "写入两份配置需指定新备份目录 --output")
+            require((args.mode == "apply") == (args.output is not None), "写入配置需指定新备份目录 --output")
             report = preflight(args.folders, before) if args.mode == "train" else validate(args.folders, before)
             if args.mode == "apply":
                 commit(files, before, report, args.output)

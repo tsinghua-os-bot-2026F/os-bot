@@ -119,6 +119,7 @@ enum Command {
     #[cfg(feature = "imaging")]
     GripCal(PathBuf, PathBuf, PathBuf),
     LagLink,
+    CameraDeadline { raised_drive: bool },
     LagTurn(PathBuf, PathBuf, akars::lag_cal::Sweep),
     MapCheck(PathBuf),
     CameraWarm(CameraWarmCli),
@@ -255,6 +256,13 @@ fn main() {
             akars::robot::watch_lag_disconnect();
             if let Err(error) = akars::robot::grip_cal::run(&model, &profile, &folder) {
                 eprintln!("[grip] {error}");
+                std::process::exit(1);
+            }
+        }
+        Command::CameraDeadline { raised_drive } => {
+            akars::robot::install_signal_handlers();
+            if let Err(err) = akars::robot::camera_deadline_probe(raised_drive) {
+                eprintln!("[camera-check] failed {err}");
                 std::process::exit(1);
             }
         }
@@ -1242,6 +1250,18 @@ fn parse_cli(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             Ok(Command::GripCal(model.into(), profile.into(), folder.into()))
         }
+        Some("camera-deadline") => {
+            args.next();
+            let raised_drive = match args.next().as_deref() {
+                None => false,
+                Some("--wheels-raised") if args.next().as_deref() == Some("--drive") => true,
+                _ => return Err("use camera-deadline [--wheels-raised --drive]".into()),
+            };
+            if args.next().is_some() {
+                return Err("extra camera-deadline argument".into());
+            }
+            Ok(Command::CameraDeadline { raised_drive })
+        }
         Some("lag-link") => {
             args.next();
             if args.next().is_some() {
@@ -1800,6 +1820,11 @@ mod tests {
         let parse = |args: &[&str]| parse_cli(args.iter().map(|arg| arg.to_string()));
         assert!(matches!(parse(&["lag-link"]), Ok(Command::LagLink)));
         assert!(parse(&["lag-link", "--drive"]).is_err());
+        assert!(matches!(parse(&["camera-deadline"]), Ok(Command::CameraDeadline { raised_drive: false })));
+        assert!(parse(&["camera-deadline", "--drive"]).is_err());
+        assert!(parse(&["camera-deadline", "--wheels-raised"]).is_err());
+        assert!(matches!(parse(&["camera-deadline", "--wheels-raised", "--drive"]),
+            Ok(Command::CameraDeadline { raised_drive: true })));
         for mode in ["left", "right", "verify"] {
             assert!(parse(&["lag-turn", "model", "cfg", mode]).is_err());
             assert!(matches!(

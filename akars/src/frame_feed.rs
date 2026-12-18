@@ -12,6 +12,81 @@ pub struct Stamp {
     pub delivered: Instant,
 }
 
+// Demand-driven capture preserves the synchronous frame order, but a blocked
+// device ioctl never owns the motor thread or a lock needed to brake.
+pub(crate) const CONTROL_WAIT: Duration = Duration::from_millis(120);
+
+pub(crate) struct Requested {
+    request: std::sync::mpsc::SyncSender<CameraFrame>,
+    reply: std::sync::mpsc::Receiver<io::Result<(CameraFrame, Instant)>>,
+    failed: bool,
+}
+
+impl Requested {
+    pub(crate) fn failed(&self) -> bool {
+        self.failed
+    }
+
+    pub(crate) fn open(mut camera: UsbCamera) -> io::Result<Self> {
+        Self::spawn(move |frame| camera.get_frame_into(frame))
+    }
+
+    pub(crate) fn spawn(
+        mut read: impl FnMut(&mut CameraFrame) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (request, requests) = std::sync::mpsc::sync_channel(1);
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("camera-request".into())
+            .spawn(move || {
+                while let Ok(mut frame) = requests.recv() {
+                    let result = read(&mut frame).map(|()| (frame, Instant::now()));
+                    if send.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            request,
+            reply,
+            failed: false,
+        })
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        buffer: &mut CameraFrame,
+        start: Instant,
+    ) -> io::Result<Instant> {
+        use std::sync::mpsc::RecvTimeoutError;
+        // A deadline failure is terminal. Never consume a delayed reply as the
+        // next request's frame, even if the worker returns after the timeout.
+        if self.failed {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.failed = true;
+        self.request
+            .try_send(std::mem::take(buffer))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        let result = self
+            .reply
+            .recv_timeout(CONTROL_WAIT.saturating_sub(start.elapsed()));
+        // Check elapsed time as well: a delayed scheduler may wake up with an
+        // already populated channel even though the deadline has expired.
+        if start.elapsed() >= CONTROL_WAIT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let reply = result.map_err(|error| match error {
+            RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+            RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+        })?;
+        self.failed = false;
+        let (frame, delivered) = reply?;
+        *buffer = frame;
+        Ok(delivered)
+    }
+}
+
 struct Slot {
     frame: CameraFrame,
     event: Option<Stamp>,

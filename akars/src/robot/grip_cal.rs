@@ -25,6 +25,14 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const READ: Duration = Duration::from_millis(40);
 const WINDOW: u64 = 850;
 
+// The fixed-width points are only for the valid horizontal sweep. The distance
+// scan keeps x=414, where every requested width has room on both sides.
+// The original calibration range and the driving profiles stay independent.
+fn right_sweep(x: i32, w: i32) -> bool {
+    (w == 308 && matches!(x, 414 | 424 | 434 | 444 | 454 | 464 | 474))
+        || (x == 414 && matches!(w, 258 | 268 | 278 | 288 | 298 | 318 | 328 | 338 | 348 | 358))
+}
+
 // Reject stale commands. Losing the controller prevents issuing the next
 // servo command once the heartbeat expires, including during a trial.
 struct Link {
@@ -290,10 +298,15 @@ impl Trial {
             arr.sort_by(f32::total_cmp);
         }
         self.median = (xs[2], ws[2], areas[2]);
+        let x_limit = if right_sweep(self.target.0, self.target.1) {
+            4.
+        } else {
+            7.
+        };
         Ok(ok
             && xs[4] - xs[0] <= 9.
             && ws[4] - ws[0] <= 9.
-            && (xs[2] - self.target.0 as f32).abs() <= 7.
+            && (xs[2] - self.target.0 as f32).abs() <= x_limit
             && (ws[2] - self.target.1 as f32).abs() <= 5.)
     }
 
@@ -569,7 +582,8 @@ pub fn run(model: &Path, profile: &Path, folder: &Path) -> Result<()> {
                 } else {
                     let x = args[1].parse::<i32>()?;
                     let w = args[2].parse::<i32>()?;
-                    if !ready || !(324..=404).contains(&x) || !(288..=322).contains(&w) {
+                    let original = (324..=404).contains(&x) && (288..=322).contains(&w);
+                    if !ready || !(original || right_sweep(x, w)) {
                         return Err("尚未复位或目标不在标定范围".into());
                     }
                     crate::lag_cal::exclusive()?;

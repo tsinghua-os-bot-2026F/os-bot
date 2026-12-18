@@ -5,6 +5,14 @@ use akars::tpu::{open_model, InferTiming, InferenceConfig};
 use std::error::Error;
 use std::time::{Duration, Instant};
 
+fn scaled_metric(value: f32, scale: f32) -> i32 {
+    if value.is_finite() {
+        (value * scale).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+    } else {
+        0
+    }
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [command, path, fixtures @ ..] = args.as_slice() {
@@ -38,10 +46,30 @@ fn main() -> Result<(), Box<dyn Error>> {
             return Ok(());
         }
     }
-    let [model_path, profile, mode, seconds] = args.as_slice() else {
-        return Err("usage: perception_bench MODEL PROFILE sync|latest|async|both|mmap SECONDS".into());
+    let (model_path, profile, mode, seconds, discard_frames) = match args.as_slice() {
+        [model_path, profile, mode, seconds] => (model_path, profile, mode, seconds, 0),
+        [model_path, profile, mode, seconds, optional_discard] => {
+            let discard_frames: usize = optional_discard.parse()?;
+            if discard_frames > 300 {
+                return Err("DISCARD_FRAMES must be 0..300".into());
+            }
+            (model_path, profile, mode, seconds, discard_frames)
+        }
+        _ => {
+            return Err("usage: perception_bench MODEL PROFILE sync|latest|async|both|mmap SECONDS [DISCARD_FRAMES]".into());
+        }
     };
-    if !matches!(mode.as_str(), "sync" | "latest" | "async" | "both" | "mmap") {
+    run_benchmark(model_path, profile, mode, seconds, discard_frames)
+}
+
+fn run_benchmark(
+    model_path: &str,
+    profile: &str,
+    mode: &str,
+    seconds: &str,
+    discard_frames: usize,
+) -> Result<(), Box<dyn Error>> {
+    if !matches!(mode, "sync" | "latest" | "async" | "both" | "mmap") {
         return Err("unknown mode".into());
     }
     let seconds: u64 = seconds.parse()?;
@@ -59,7 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut model = open_model(model_path)?;
     eprintln!("mode={mode} {}", model.summary());
     let mut camera = Some(camera);
-    let latest = if matches!(mode.as_str(), "latest" | "both") {
+    let latest = if matches!(mode, "latest" | "both") {
         Some(Latest::open(camera.take().unwrap())?)
     } else {
         None
@@ -74,6 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut ball_frames = 0usize;
     let mut luma_sum = 0u64;
     let mut luma_count = 0u64;
+    let mut discarded = 0usize;
     while started.elapsed() < limit {
         let requested = Instant::now();
         let (stamp, frame) = match latest.as_ref() {
@@ -89,7 +118,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let acquired = Instant::now();
         let mut timing = InferTiming::default();
         let inference = InferenceConfig::default();
-        if matches!(mode.as_str(), "async" | "both") {
+        if matches!(mode, "async" | "both") {
             let job = model.start_forward_async(&frame)?;
             std::thread::yield_now();
             model.wait_forward_async_into(job, inference, Some(&mut timing), &mut detections)?;
@@ -97,7 +126,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             model.infer_timed_into(&frame, inference, Some(&mut timing), &mut detections)?;
         }
         let ready = Instant::now();
-        ball_frames += usize::from(detections.iter().any(|item| item.cls == 0));
+        if discarded < discard_frames {
+            discarded += 1;
+            sequence = stamp.sequence;
+            previous = Some(ready);
+            continue;
+        }
+        let best_ball = detections
+            .iter()
+            .filter(|item| item.cls == 0)
+            .max_by(|left, right| left.score.total_cmp(&right.score));
+        let (ball_detected, ball_score_milli, ball_cx10, ball_cy10, ball_w10, ball_h10, ball_area_ppm) =
+            if let Some(item) = best_ball {
+                let area_ppm = item.bbox.w * item.bbox.h * 1_000_000.0 / (640.0 * 360.0);
+                (
+                    1,
+                    scaled_metric(item.score, 1000.0),
+                    scaled_metric(item.bbox.x, 10.0),
+                    scaled_metric(item.bbox.y, 10.0),
+                    scaled_metric(item.bbox.w, 10.0),
+                    scaled_metric(item.bbox.h, 10.0),
+                    scaled_metric(area_ppm, 1.0),
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0)
+            };
+        ball_frames += ball_detected as usize;
         if samples.len() % 30 == 0 {
             let luma = &frame.pixels[..usize::from(frame.width) * usize::from(frame.height)];
             for &pixel in luma.iter().step_by(251) {
@@ -111,6 +165,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             timing.forward_us, timing.postprocess_us,
             (ready - stamp.delivered).as_micros(), (ready - stamp.requested).as_micros(),
             previous.map(|end| ready.duration_since(end).as_micros()).unwrap_or(0),
+            ball_detected, ball_score_milli, ball_cx10, ball_cy10, ball_w10, ball_h10, ball_area_ppm,
         ));
         sequence = stamp.sequence;
         previous = Some(ready);
@@ -125,9 +180,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     eprintln!("quality frames={} ball_frames={ball_frames} mean_y={:.1}",
         samples.len(), luma_sum as f64 / luma_count.max(1) as f64);
-    println!("seq,skipped,capture_us,pre_us,forward_us,post_us,delivered_ready_us,request_ready_us,result_interval_us");
-    for (seq, skipped, capture, pre, forward, post, delivered, request, interval) in samples {
-        println!("{seq},{skipped},{capture},{pre},{forward},{post},{delivered},{request},{interval}");
+    println!("seq,skipped,capture_us,pre_us,forward_us,post_us,delivered_ready_us,request_ready_us,result_interval_us,ball_detected,ball_score_milli,ball_cx10,ball_cy10,ball_w10,ball_h10,ball_area_ppm");
+    for (seq, skipped, capture, pre, forward, post, delivered, request, interval,
+         ball_detected, ball_score_milli, ball_cx10, ball_cy10, ball_w10, ball_h10, ball_area_ppm) in samples {
+        println!("{seq},{skipped},{capture},{pre},{forward},{post},{delivered},{request},{interval},{ball_detected},{ball_score_milli},{ball_cx10},{ball_cy10},{ball_w10},{ball_h10},{ball_area_ppm}");
     }
     Ok(())
 }

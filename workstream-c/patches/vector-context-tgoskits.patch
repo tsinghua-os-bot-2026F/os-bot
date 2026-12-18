@@ -1,0 +1,250 @@
+diff --git a/components/axcpu/Cargo.toml b/components/axcpu/Cargo.toml
+--- a/components/axcpu/Cargo.toml
++++ b/components/axcpu/Cargo.toml
+@@ -28,6 +28,7 @@
+ uspace = ["exception-table"]
+ arm-el2 = ["ax-page-table-entry/arm-el2"]
+ xuantie-c9xx = ["ax-page-table-entry/xuantie-c9xx"]
++sg2002-xtheadvector = []
+ 
+ [dependencies]
+ axbacktrace = { workspace = true }
+diff --git a/components/axcpu/src/riscv/uspace.rs b/components/axcpu/src/riscv/uspace.rs
+--- a/components/axcpu/src/riscv/uspace.rs
++++ b/components/axcpu/src/riscv/uspace.rs
+@@ -16,10 +16,17 @@
+ pub use crate::uspace_common::{ExceptionKind, ExceptionSyndrome, ReturnReason};
+ use crate::{GeneralRegisters, TrapFrame, trap::PageFaultFlags};
+ 
++#[cfg(feature = "sg2002-xtheadvector")]
++#[path = "xthead.rs"]
++mod xthead;
++
+ /// Context to enter user space.
+ #[derive(Debug, Clone, Copy)]
+ #[repr(C)]
+-pub struct UserContext(TrapFrame);
++pub struct UserContext(
++    TrapFrame,
++    #[cfg(feature = "sg2002-xtheadvector")] xthead::VectorState,
++);
+ 
+ impl UserContext {
+     /// Creates a new context with the given entry point, user stack pointer,
+@@ -31,7 +38,7 @@
+         #[cfg(feature = "fp-simd")]
+         sstatus.set_fs(FS::Initial); // set the FPU to initial state
+ 
+-        #[cfg(feature = "xuantie-c9xx")]
++        #[cfg(any(feature = "xuantie-c9xx", feature = "sg2002-xtheadvector"))]
+         {
+             // Enable standard RISC-V VS plus the legacy XThead status bits used
+             // by older C9xx cores. K230 C908V reports standard V in QEMU.
+@@ -44,7 +51,7 @@
+             );
+         }
+ 
+-        Self(TrapFrame {
++        let frame = TrapFrame {
+             regs: GeneralRegisters {
+                 a0: arg0,
+                 sp: ustack_top.as_usize(),
+@@ -52,7 +59,21 @@
+             },
+             sepc: entry,
+             sstatus,
+-        })
++        };
++        Self(
++            frame,
++            #[cfg(feature = "sg2002-xtheadvector")]
++            xthead::VectorState::ZERO,
++        )
++    }
++
++    /// A handler starts at a new instruction, not the interrupted vector lane.
++    /// The signal frame has already captured the interrupted register file.
++    pub fn prepare_signal_entry(&mut self) {
++        #[cfg(feature = "sg2002-xtheadvector")]
++        {
++            self.1 = xthead::VectorState::ZERO;
++        }
+     }
+ 
+     /// Normalizes a cloned user context so it can safely return to user mode.
+@@ -93,7 +114,14 @@
+         riscv::asm::fence_i();
+ 
+         crate::asm::disable_irqs();
++        // The kernel is built for RV64GC. No live vector data belongs to a
++        // kernel thread. Keep the user state private across IRQ dispatch,
++        // blocking syscalls, clone, exec and nested signal handlers.
++        #[cfg(feature = "sg2002-xtheadvector")]
++        self.1.restore();
+         unsafe { enter_user(self) };
++        #[cfg(feature = "sg2002-xtheadvector")]
++        self.1.save();
+ 
+         let scause = scause::read();
+         let ret = if let Ok(cause) = scause.cause().try_into::<I, E>() {
+diff --git a/components/starry-signal/src/api/thread.rs b/components/starry-signal/src/api/thread.rs
+--- a/components/starry-signal/src/api/thread.rs
++++ b/components/starry-signal/src/api/thread.rs
+@@ -199,6 +199,8 @@
+             return SignalOSAction::CoreDump;
+         }
+ 
++        #[cfg(target_arch = "riscv64")]
++        uctx.prepare_signal_entry();
+         uctx.set_ip(prepared.handler);
+         uctx.set_sp(aligned_sp);
+         uctx.set_arg0(prepared.signo as _);
+diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -36,6 +36,7 @@
+     "dep:ax-dma",
+     "dep:axklib",
+     "dep:rdif-pwm",
++    "ax-cpu/sg2002-xtheadvector",
+     "dep:sg2002-tpu",
+     "dep:some-serial",
+     "dep:sg200x-bsp",
+diff --git a/components/axcpu/src/riscv/xthead.rs b/components/axcpu/src/riscv/xthead.rs
+new file mode 100644
+--- /dev/null
++++ b/components/axcpu/src/riscv/xthead.rs
+@@ -0,0 +1,133 @@
++//! SG2002/C906 XTheadVector (0.7.1). Only user code owns vector registers.
++//! TrapFrame stays first in UserContext, as required by enter_user/trap.S.
++//! No pointers or variable lengths from user signal frames are used for I/O.
++
++use core::{arch::naked_asm, mem::offset_of};
++
++const GROUP: usize = 8 * 16;
++const VS: usize = 3 << 23;
++const FS: usize = 3 << 13;
++
++#[repr(C, align(16))]
++#[derive(Debug, Clone, Copy)]
++pub(super) struct VectorState {
++    regs: [u8; 4 * GROUP],
++    vstart: usize,
++    vtype: usize,
++    vl: usize,
++    vxrm: usize,
++    vxsat: usize,
++    // Explicit tail padding as this object also crosses the signal ABI.
++    reserved: usize,
++}
++
++impl VectorState {
++    pub(super) const ZERO: Self = Self {
++        regs: [0; 4 * GROUP],
++        vstart: 0,
++        vtype: 0,
++        vl: 0,
++        vxrm: 0,
++        vxsat: 0,
++        reserved: 0,
++    };
++
++    #[inline]
++    pub(super) fn save(&mut self) {
++        let bytes = unsafe { save_xthead_vector(self) };
++        assert_eq!(bytes, GROUP, "unexpected SG2002 XTheadVector group size");
++    }
++
++    #[inline]
++    pub(super) fn restore(&self) {
++        let bytes = unsafe { restore_xthead_vector(self) };
++        assert_eq!(bytes, GROUP, "unexpected SG2002 XTheadVector group size");
++    }
++}
++
++// Both routines run with IRQs masked, on pinned kernel data. FS is required
++// for VXRM/VXSAT on T-Head. Preserve the incoming FP status, and leave VS off
++// in kernel mode. The user's sstatus is separately saved/restored by trap.S.
++// Use the VL returned by th.vsetvli to check the hardware width BEFORE any
++// vector memory access. Older cores need not implement CSR_VLENB.
++#[unsafe(naked)]
++unsafe extern "C" fn save_xthead_vector(state: &mut VectorState) -> usize {
++    naked_asm!(
++        "
++        li      t1, {enable}
++        csrrs   t3, sstatus, t1
++        csrrw   t0, 0x008, zero
++        sd      t0, {start}(a0)
++        csrr    t0, 0xc21
++        sd      t0, {vtype}(a0)
++        csrr    t0, 0xc20
++        sd      t0, {vl}(a0)
++        csrr    t0, 0x00a
++        sd      t0, {vxrm}(a0)
++        csrr    t0, 0x009
++        sd      t0, {vxsat}(a0)
++
++        mv      t0, a0
++        .long   0x00307ed7  // th.vsetvli t4,zero,e8,m8,d1
++        li      t1, {group}
++        bne     t4, t1, 2f
++        .long   0x02028027  // th.vsb.v v0,(t0)
++        add     t0, t0, t4
++        .long   0x02028427  // th.vsb.v v8,(t0)
++        add     t0, t0, t4
++        .long   0x02028827  // th.vsb.v v16,(t0)
++        add     t0, t0, t4
++        .long   0x02028c27  // th.vsb.v v24,(t0)
++    2:
++        li      t1, {clear}
++        and     t3, t3, t1
++        csrw    sstatus, t3
++        mv      a0, t4
++        ret",
++        enable = const VS | FS, clear = const !VS, group = const GROUP,
++        start = const offset_of!(VectorState, vstart), vtype = const offset_of!(VectorState, vtype),
++        vl = const offset_of!(VectorState, vl), vxrm = const offset_of!(VectorState, vxrm),
++        vxsat = const offset_of!(VectorState, vxsat),
++    )
++}
++
++#[unsafe(naked)]
++unsafe extern "C" fn restore_xthead_vector(state: &VectorState) -> usize {
++    naked_asm!(
++        "
++        li      t1, {enable}
++        csrrs   t3, sstatus, t1
++        csrw    0x008, zero
++        mv      t0, a0
++        .long   0x00307ed7  // th.vsetvli t4,zero,e8,m8,d1
++        li      t1, {group}
++        bne     t4, t1, 2f
++        .long   0x12028007  // th.vlb.v v0,(t0)
++        add     t0, t0, t4
++        .long   0x12028407  // th.vlb.v v8,(t0)
++        add     t0, t0, t4
++        .long   0x12028807  // th.vlb.v v16,(t0)
++        add     t0, t0, t4
++        .long   0x12028c07  // th.vlb.v v24,(t0)
++
++        ld      t0, {vxrm}(a0)
++        csrw    0x00a, t0
++        ld      t0, {vxsat}(a0)
++        csrw    0x009, t0
++        ld      t0, {vtype}(a0)
++        ld      t1, {vl}(a0)
++        .long   0x80537057  // th.vsetvl zero,t1,t0
++        ld      t0, {start}(a0)
++        csrw    0x008, t0
++    2:
++        li      t1, {clear}
++        and     t3, t3, t1
++        csrw    sstatus, t3
++        mv      a0, t4
++        ret",
++        enable = const VS | FS, clear = const !VS, group = const GROUP,
++        start = const offset_of!(VectorState, vstart), vtype = const offset_of!(VectorState, vtype),
++        vl = const offset_of!(VectorState, vl), vxrm = const offset_of!(VectorState, vxrm),
++        vxsat = const offset_of!(VectorState, vxsat),
++    )
++}

@@ -363,6 +363,14 @@ impl Spatial {
                     count += 1;
                 }
             }
+            if cfg.dual_bucket() && count > 2 {
+                // Matching still sees every observation. Only the insertion order
+                // of new landmarks changes. Keep original frame indices.
+                batch[..count].sort_unstable_by(|a, b| {
+                    let range = |obs: &Observation| obs.measurement.local.distance(Point::default());
+                    range(a).total_cmp(&range(b)).then(a.source.cmp(&b.source))
+                });
+            }
             if let Some((shift, turn, paired)) =
                 self.world.correction(&batch[..count], pose, now, cfg)
             {
@@ -582,6 +590,12 @@ impl Spatial {
             .world
             .objects()
             .any(|item| item.kind == kind && item.visible() && item.awaiting_confirmation());
+        let pair = cfg.dual_bucket() && kind == Kind::Bucket;
+        let tracking_pair = pair
+            && (turning_to.is_some()
+                || self.world.objects().any(|entry| {
+                    entry.kind == Kind::Bucket && entry.visible() && entry.eligible(now, cfg)
+                }));
         if !waiting {
             self.confirm_since = None;
         }
@@ -628,7 +642,21 @@ impl Spatial {
             self.reason = "visual_final";
             self.target = None;
             self.nav.clear_search();
-        } else if let Some(source) = nearby.filter(|_| assist && !freeze && fallback.near) {
+        } else if pair
+            && waiting
+            && !freeze
+            && previous.is_none()
+            && turning_to.is_none()
+            && now.saturating_duration_since(*self.confirm_since.get_or_insert(now))
+                < Duration::from_millis(250)
+        {
+            // Give both landmarks a chance to enter this decision before starting a turn.
+            self.reason = "pair_confirm";
+            self.target = None;
+            command = Guidance::Hold;
+        } else if let Some(source) =
+            nearby.filter(|_| assist && !freeze && fallback.near && !tracking_pair)
+        {
             self.reason = "visual_close";
             self.target = None;
             self.plan.clear();
@@ -800,6 +828,9 @@ impl Spatial {
             eprintln!("[map-turn] visual kind={kind:?} id={id}");
         }
         if previous != self.plan.locked {
+            if pair {
+                self.log_bucket_pair();
+            }
             if let Some(item) = previous.and_then(|id| self.world.change(id)) {
                 if matches!(item.state, State::Approaching | State::Selected) {
                     item.state = State::Confirmed;
@@ -816,6 +847,18 @@ impl Spatial {
             Guidance::Legacy
         };
         self.guidance
+    }
+
+    pub(crate) fn log_bucket_pair(&self) {
+        let pose = self.local.odom.pose();
+        for item in self.world.objects().filter(|item| item.kind == Kind::Bucket) {
+            let (distance, angle) = pose.relative(item.position);
+            eprintln!(
+                "[p2] bucket={} range_mm={distance:.0} angle_deg={:.1} visible={} state={:?} selected={}",
+                item.id, angle.to_degrees(), item.visible(), item.state,
+                self.plan.locked == Some(item.id)
+            );
+        }
     }
 
     pub fn continue_bucket(

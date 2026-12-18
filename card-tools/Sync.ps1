@@ -4,7 +4,9 @@ param(
     [switch]$CheckOnly,
     [switch]$R3,
     [switch]$Hybrid,
-    [switch]$Feedback
+    [switch]$Feedback,
+    [switch]$RebuildRoot,
+    [switch]$SelectMode
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -17,6 +19,7 @@ function Invoke-Stage([string]$Stage) {
     $program = if ($Direction -eq 'Wired') { 'card-tools/wired.py' } else { 'card-tools/stage.py' }
     if ($R3) { $Stage += '-r3' }
     if ($Hybrid) { $Stage += '-hybrid' }
+    if ($RebuildRoot) { $Stage += '-rebuild' }
     if ($Feedback) { $Stage += '-feedback' }
     & wsl.exe -d Ubuntu --cd $root --exec python3 -I -B -u $program $Stage $stamp
     if ($LASTEXITCODE -ne 0) { throw "处理镜像失败：$Stage。未继续执行后续步骤。" }
@@ -39,8 +42,21 @@ function Invoke-Device([string]$Task) {
 }
 
 try {
+    if ($SelectMode) {
+        if ($Direction -ne 'Wired' -or !$Feedback -or $CheckOnly -or $RebuildRoot -or $Hybrid -or $R3) {
+            throw '请选择有线向量版交互写卡入口。'
+        }
+        Write-Host 'SG2002 向量修复版，网线调试，上电待机。'
+        Write-Host '1  更新内核和 AKARS，保留卡内配置和日志。'
+        Write-Host '2  重建整个根分区，使用本地 P0 和 384 模型。旧配置和日志只留在刷前备份中。' -ForegroundColor Yellow
+        Write-Host '0  退出'
+        $modeChoice = Read-Host '请选择 1、2 或 0，按回车确认'
+        if ($modeChoice -notin @('1','2')) { Write-Host '已取消。'; return }
+        $RebuildRoot = $modeChoice -eq '2'
+    }
+    if ($RebuildRoot -and !$Feedback) { throw '-RebuildRoot 仅适用于有线向量修复版。' }
     if ($Feedback -and ($Direction -ne 'Wired' -or $Hybrid -or $R3)) { throw '-Feedback 仅适用于 Wired，单独选择即可。' }
-    if ($Feedback) { Write-Host '已选择 wired-feedback，写入 1 ms 调度、相机曝光内核及配套 akars。' }
+    if ($Feedback) { Write-Host '已选择有线向量修复版，写入含 1 ms 调度、相机曝光和向量上下文的内核及配套 AKARS。' }
     if ($R3 -and $Direction -ne 'Wired') { throw '-R3 仅适用于 Wired。' }
     if ($Hybrid -and ($Direction -ne 'Wired' -or $R3)) { throw '-Hybrid 仅适用于 Wired，已含 R3，请勿同时指定 -R3。' }
     if ($Hybrid) { Write-Host '已选择 wired-hybrid，更新待机入口和模型选择脚本。保留有线 SSH，抓球仅手动启动，关闭自动预热。' }
@@ -65,7 +81,9 @@ try {
     } elseif ($Direction -eq 'Wired') {
         $mode = 'wired'
         Write-Host 'SG2002 有线调试版。上电待机，启动 SSH 和单机 DHCP，仅限网线直连电脑。'
-        if ($Feedback) {
+        if ($RebuildRoot) {
+            Write-Host '重建整个 100 MiB 根分区，使用本地 P0 和 384 模型。原有程序、配置和日志只留在备份中。' -ForegroundColor Yellow
+        } elseif ($Feedback) {
             Write-Host '更新 /root/akars 和有线待机系统，沿用卡内配置、标定和模型。'
         } else {
             Write-Host '以本次卡内系统为基础，保留小车应用、配置和模型，安装有线内核及调试工具。'
@@ -104,7 +122,9 @@ try {
         $readyHash = (Get-FileHash -LiteralPath (Join-Path $jobDir 'ready.img')).Hash
         if ($readyHash -eq $beforeHash) { Write-Host '内容完全一致，无需写入。'; return }
         Write-Host "将覆盖磁盘 $($card.Number) $($card.Drive) 的小车系统。请确认启动方式，首次上电请架空车轮，避开机械臂。" -ForegroundColor Yellow
-        if ($Direction -eq 'Wired') {
+        if ($RebuildRoot) {
+            Write-Host '重建模式会替换整份根分区。请核对备份目录，确认接受本地 P0 配置。' -ForegroundColor Yellow
+        } elseif ($Direction -eq 'Wired') {
             Write-Host '已核对小车应用、配置、模型及日志。请检查备份目录和读卡器。'
         } else {
             Write-Host '本次刷写会替换卡上的配置和日志。请确认备份目录正确，且没有更换读卡器。'

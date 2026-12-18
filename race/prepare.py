@@ -27,6 +27,10 @@ def prepare(stage, work):
     init = (HERE / "init.sh").read_text()
     (source / "starryos/src/init.sh").write_text(init)
     if stage == "race-qemu":
+        # Use the same vector trap path without enabling hardware-only MAE PTEs.
+        change(source / "kernel/Cargo.toml",
+               'ax-cpu = { workspace = true, features = ["fp-simd"] }',
+               'ax-cpu = { workspace = true, features = ["fp-simd", "sg2002-xtheadvector"] }')
         return
     board = source / "configs/board/aka-00-sg2002.toml"
     change(board, '"starry-kernel/sg2002"', '"starry-kernel/sg2002-camera-jpu-v3-r3"')

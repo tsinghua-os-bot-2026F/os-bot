@@ -17,7 +17,7 @@ $solver = Join-Path $PSScriptRoot 'lag_calibrate.py'
 $sshConfig = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../card-tools/wired/ssh_config')).Path
 $package = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../target/round6/p0-p1')).Path
 $manifest = (Get-FileHash -LiteralPath "$package/SHA256SUMS").Hash.ToLowerInvariant()
-foreach ($file in 'profiles/06-p0.toml', 'profiles/07-p1.toml', 'scripts/p01-field.sh') {
+foreach ($file in 'profiles/06-p0.toml', 'profiles/07-p1.toml', 'profiles/08-p2.toml', 'scripts/p01-field.sh') {
     $local = Get-FileHash -LiteralPath (Join-Path "$PSScriptRoot/.." $file)
     $built = Get-FileHash -LiteralPath (Join-Path $package (Split-Path -Leaf $file))
     if ($local.Hash -ne $built.Hash) { throw '构建包已过期，请先运行 scripts/race-p0-p1.sh。' }
@@ -118,7 +118,7 @@ if (!(Invoke-LagSequence -UpdateProfiles:$Apply)) {
     return
 }
 if ($Apply) {
-    Write-Host "已验证并更新本地 P0、P1。原配置与复核结果在 $batch/before。请重新构建并部署。"
+    Write-Host "已验证并更新本地 P0、P1、P2。原配置与复核结果在 $batch/before。请重新构建并部署。"
 } else {
     Write-Host "三轮验证通过。配置保持不变，记录在 $batch。"
 }

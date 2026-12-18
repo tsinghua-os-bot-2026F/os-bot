@@ -24,19 +24,32 @@ class MapTools(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / 'scripts' / 'p01-field.sh'
         source = script.read_text(encoding='utf-8').replace('/root/active.cvimodel', 'model')
         source = source.replace('/etc/init.d/chenlongos-akars', 'status.sh').replace('/tmp/akars-field-', './trial-')
-        field = self.root / 'field.sh'
+        field = self.root / 'p01-field.sh'
         field.write_text(source, encoding='utf-8')
-        for name in ('model', '06-p0.toml', '07-p1.toml'):
+        deploy = script.with_name('p01-deploy.ps1').read_text(encoding='utf-8')
+        launcher = deploy.split("cat > launch.sh <<'LAUNCH'\n", 1)[1].split('\nLAUNCH\n', 1)[0]
+        entry = self.root / 'launch.sh'
+        entry.write_text(launcher.replace('__REMOTE__', '"$PWD"'), encoding='utf-8')
+        for name in ('model', '06-p0.toml', '07-p1.toml', '08-p2.toml'):
             (self.root / name).touch()
         (self.root / 'status.sh').write_text('exit 1\n')
         def helper(name, body):
             path = self.root / name
             path.write_text('#!/bin/sh\n' + body + '\n')
             path.chmod(0o700)
-        helper('akars', 'test "$1" = map-check || exit 1; echo smart_ready=false assist_ready=true')
+        helper('akars', '''
+            if [ "$1" = map-observe ]; then
+                test "$*" = "map-observe model --config 08-p2.toml --frames 120" &&
+                    test "$AKARS_MAP_TARGET" = bucket || exit 1
+                echo "observed P2"
+                exit 0
+            fi
+            test "$1" = map-check || exit 1
+            echo smart_ready=false assist_ready=true''')
         helper('sha256sum', 'exit 0')
         (self.root / 'SHA256SUMS').write_text(
             'a' * 64 + '  akars\n' + 'b' * 64 + '  06-p0.toml\n' + 'c' * 64 + '  07-p1.toml\n'
+            + 'd' * 64 + '  08-p2.toml\n'
         )
         helper('pidof', 'exit 1')
         helper('sleep', 'exit 0')
@@ -50,23 +63,26 @@ class MapTools(unittest.TestCase):
             if [ "$MODE" != moving ]; then echo '[hunt] BRAKE and STOP requested'; fi
             if [ "$MODE" = timeout ]; then exit 124; fi
             exit 0''')
-        def run(args, limit, seconds, count, mode='complete'):
+        def run(args, limit, seconds, count, mode='complete', program=field):
             env = dict(os.environ, PATH=f'{self.root}:' + os.environ['PATH'], DURATION=str(seconds),
                        LIMIT=str(limit), COUNT=str(count), MODE=mode)
-            return subprocess.run(['sh', str(field), *args], cwd=self.root, env=env, timeout=4,
+            return subprocess.run(['sh', str(program), *args], cwd=self.root, env=env, timeout=4,
                                   capture_output=True, text=True)
-        for args, limit, duration in [(['run-p0'], 1, 30), (['run-p1', '2'], 2, 60), (['run-p1', '3'], 3, 90),
-                                      (['run-p1'], 10, 180), (['run-p1', '10'], 10, 180)]:
+        cases = [(['run-p0'], 1, 30), (['run-p1', '2'], 2, 60), (['run-p1', '3'], 3, 90),
+                 (['run-p1'], 10, 180), (['run-p1', '10'], 10, 180), (['run-p2', '1'], 1, 30),
+                 (['run-p2', '4'], 4, 120), (['run-p2', '10'], 10, 180)]
+        for args, limit, duration in cases:
             success = run(args, limit, duration, limit)
             self.assertEqual(success.returncode, 0, success)
             self.assertNotEqual(run(args, limit, duration, limit * 10).returncode, 0)
             for mode in ('abort', 'moving', 'timeout'):
                 self.assertNotEqual(run(args, limit, duration, limit, mode).returncode, 0)
-        for args in (['run-p0', '2'], ['run-p1', '0'], ['run-p1', '4'], ['run-p1', '2', '3']):
+        for args in (['run-p0', '2'], ['run-p1', '0'], ['run-p1', '4'], ['run-p1', '2', '3'],
+                     ['run-p2'], ['run-p2', '0'], ['run-p2', '11'], ['run-p2', '01'], ['run-p2', '2', '3']):
             self.assertEqual(run(args, 1, 30, 1).returncode, 2)
         logs = [path.read_text() for path in self.root.glob('trial-*/run.log')]
-        self.assertEqual(len(logs), 25)
-        self.assertEqual(sum('[field] exit_code=124' in log for log in logs), 5)
+        self.assertEqual(len(logs), 5 * len(cases))
+        self.assertEqual(sum('[field] exit_code=124' in log for log in logs), len(cases))
         for log in logs:
             self.assertIn('[field] sha256=' + 'a' * 64 + ' file=akars', log)
             self.assertIn('[hunt] deposit sequence complete', log)
@@ -74,8 +90,16 @@ class MapTools(unittest.TestCase):
             self.assertEqual(log.count('[field] sha256='), 2)
             if 'mode=run-p0' in log:
                 self.assertIn('b' * 64 + ' file=06-p0.toml', log)
+            elif 'mode=run-p2' in log:
+                self.assertIn('d' * 64 + ' file=08-p2.toml', log)
             else:
                 self.assertIn('c' * 64 + ' file=07-p1.toml', log)
+        for args in (['p2'], ['p2', '0'], ['p2', '11'], ['p2', '2', '3']):
+            self.assertEqual(run(args, 1, 30, 1, program=entry).returncode, 2)
+        for args, expected in [(['3'], 'run-p1'), (['p2', '3'], 'run-p2'), (['observe-p2'], 'observed P2')]:
+            result = run(args, 3, 90, 3, program=entry)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertIn(expected, result.stdout)
 
     def test_delay_replay_on_measured_camera_and_encoder_clocks(self):
         calibration = Path(__file__).resolve().parents[1] / 'calibration'

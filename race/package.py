@@ -118,6 +118,8 @@ def validate(package=RELEASE):
     require(meta["sha256"] == {name: digest(package / name) for name in (*BOOT, "akars", "akars.toml")},
             "比赛卡版本记录与实际文件不一致")
     check_kernel(package / "starryos.uimg")
+    run(sys.executable, "-IB", ROOT / "workstream-c/verify/check_vector_elf.py",
+        package / "starryos.uimg", package / "akars")
     with tempfile.TemporaryDirectory() as directory:
         fit = stage.vendor_boot(Path(directory), package / "starryos.uimg",
                                 package / "aka-00-sg2002.dtb")

@@ -51,8 +51,10 @@ turn_reverse = false
 [grab]
 settled_pickup = true
 grab_area = 0.38
-grab_area_max = 0.47
-grab_offset_px = 44
+# Static grip survey selects x=384 (center 320 + 64). Valid clean widths were
+# 296, 308 and 320. Keep the upper gate below the unverified near/clip band.
+grab_area_max = 0.43
+grab_offset_px = 64
 grab_turn_count = 0
 grab_turn_speed = 35
 grab_turn_direction = "left"
@@ -102,7 +104,8 @@ min_area_fullres = 1000
 confirm_frames = 3
 lost_frames = 10
 search_speed = 42
-approach_speed = 58
+approach_speed = 70
+predictive_approach = true
 brake_speed = 20
 area_brake = 0.50
 area_deposit = 0.90

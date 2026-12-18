@@ -13,8 +13,8 @@ export AKARS_TOOLCHAIN_DIR="${AKARS_TOOLCHAIN_DIR:-$HOME/.cache/Xuantie-900-gcc-
 export AKARS_BUILD_ROUTE_BENCH=1
 python3 -B scripts/check_p01.py
 bash scripts/race-cross.sh
-install -m 644 profiles/06-p0.toml profiles/07-p1.toml "$AKARS_OUTPUT_DIR/"
+install -m 644 profiles/06-p0.toml profiles/07-p1.toml profiles/08-p2.toml "$AKARS_OUTPUT_DIR/"
 install -m 755 scripts/p01-field.sh "$AKARS_OUTPUT_DIR/"
 cd "$AKARS_OUTPUT_DIR"
-sha256sum akars route_bench map_frames 06-p0.toml 07-p1.toml p01-field.sh > SHA256SUMS
+sha256sum akars route_bench map_frames 06-p0.toml 07-p1.toml 08-p2.toml p01-field.sh > SHA256SUMS
 sha256sum -c SHA256SUMS

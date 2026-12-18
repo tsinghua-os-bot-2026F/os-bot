@@ -375,6 +375,10 @@ pub struct BucketConfig {
     pub search_speed: i32,
     /// 趋近速度(远方一档)。
     pub approach_speed: i32,
+    /// Use the calibrated red-bucket slowdown curve and fresh wheel feedback.
+    pub predictive_approach: bool,
+    /// Red area fraction at which to ease out of far cruise. 0.23 keeps the original curve.
+    pub cruise_end_area: f32,
     /// 制动区(面积 ≥ area_brake)的蠕行速度。须高于“下单但车不动”的下限,且不高于
     /// approach_speed;加载时会被钳到合法区间(见 bucket.rs 的 `approach_speeds`)。
     pub brake_speed: i32,
@@ -434,6 +438,8 @@ impl Default for BucketConfig {
             lost_frames: BUCKET_LOST_FRAMES,
             search_speed: BUCKET_SEARCH_SPD,
             approach_speed: BUCKET_APPROACH_SPD,
+            predictive_approach: false,
+            cruise_end_area: 0.23,
             brake_speed: BUCKET_BRAKE_SPD,
             area_brake: BUCKET_AREA_BRAKE,
             area_deposit: BUCKET_AREA_DEPOSIT,
@@ -684,6 +690,8 @@ pub struct WorldMapConfig {
     pub assist_only: bool,
     pub max_balls: usize,
     pub max_buckets: usize,
+    /// Protect the two red landmarks and require a unique match at the rim.
+    pub dual_red_buckets: bool,
     pub ball_memory_sec: u64,
     pub bucket_memory_sec: u64,
     pub ball_confirm_frames: u16,
@@ -703,6 +711,7 @@ impl Default for WorldMapConfig {
             assist_only: false,
             max_balls: 24,
             max_buckets: 8,
+            dual_red_buckets: false,
             ball_memory_sec: 45,
             bucket_memory_sec: 300,
             ball_confirm_frames: 3,
@@ -845,10 +854,34 @@ impl Config {
         self.world_map.assist_only && self.map_control()
     }
 
+    /// Only the single-ball field profile. Multi-deposit routing keeps its own arbitration.
+    pub(crate) fn p0_visual(&self) -> bool {
+        self.bucket.stop_after_deposit
+            && self.grab.settled_pickup
+            && !self.chassis.multi_ball
+            && !self.dual_bucket()
+            && self.assist()
+    }
+
+    pub fn dual_bucket(&self) -> bool {
+        self.world_map.dual_red_buckets
+    }
+
     pub fn mapping_valid(&self) -> bool {
         let map = self.world_map;
         let [min_x, min_y, max_x, max_y] = self.planner.arena_bounds_mm;
         self.camera.valid()
+            && (!self.bucket.predictive_approach
+                || (0.01..=0.23).contains(&self.bucket.cruise_end_area))
+            && (!self.dual_bucket()
+                || (map.max_buckets == 2
+                    && map.assist_only
+                    && self.planner.ball_strategy == Strategy::Global
+                    && self.planner.bucket_strategy == Strategy::Global
+                    && self.bucket.chase_bucket
+                    && !self.bucket.stop_after_deposit
+                    && self.bucket.bucket_color == BucketColor::Red
+                    && self.bucket.vision_mode == BucketVisionMode::Hsv))
             && (self.navigation.scan_speed == 0
                 || (map.assist_only
                     && (1..=self.chassis.idle_speed).contains(&self.navigation.scan_speed)))
@@ -992,6 +1025,9 @@ pub fn checked(path: &Path) -> Result<Config, String> {
     let (cfg, ignored) = parse_config(&text).map_err(|error| error.to_string())?;
     if !ignored.is_empty() {
         return Err(format!("unknown fields: {ignored:?}"));
+    }
+    if cfg.dual_bucket() && !cfg.assist() {
+        return Err("dual_red_buckets requires two red HSV buckets and assisted global planning for balls and buckets".into());
     }
     if cfg.bucket.stop_confirm_timeout_ms > 0
         && (!cfg.bucket.instant_stop_release

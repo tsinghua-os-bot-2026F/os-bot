@@ -4,11 +4,17 @@ umask 077
 cd "$(dirname "$0")"
 mode=${1:-check}
 case "$mode" in
-    check|grip|lag|lag-link|lag-left|lag-right|lag-verify|observe-p0|observe-p1|run-p0|run-p1) ;;
-    *) echo '用法 sh p01-field.sh [check|lag|lag-link|observe-p0|observe-p1|run-p0|run-p1]，自动转向请使用 p01-auto-lag.ps1。' >&2; exit 2 ;;
+    check|grip|lag|lag-link|lag-left|lag-right|lag-verify|observe-p0|observe-p1|observe-p2|run-p0|run-p1|run-p2) ;;
+    *) echo '用法 sh p01-field.sh [check|lag|lag-link|observe-p0|observe-p1|observe-p2|run-p0|run-p1|run-p2 次数]，自动转向请使用 p01-auto-lag.ps1。' >&2; exit 2 ;;
 esac
 limit=1
-if [ "$mode" = run-p1 ]; then
+if [ "$mode" = run-p2 ]; then
+    [ "$#" -eq 2 ] || exit 2
+    case "$2" in
+        [1-9]|10) limit=$2 ;;
+        *) echo 'P2 双红桶投放次数应为 1 到 10。' >&2; exit 2 ;;
+    esac
+elif [ "$mode" = run-p1 ]; then
     limit=${2-10}
     case "$limit" in
         2|3|10) ;;
@@ -23,7 +29,7 @@ fi
 sha256sum -c SHA256SUMS
 model=/root/active.cvimodel
 test -r "$model"
-for profile in 06-p0.toml 07-p1.toml; do
+for profile in 06-p0.toml 07-p1.toml 08-p2.toml; do
     result=$(./akars map-check "$profile" 2>&1) || { echo "$result" >&2; exit 1; }
     echo "$profile $result"
     case "$result" in *'smart_ready=false assist_ready=true'*) ;; *) exit 1 ;; esac
@@ -47,6 +53,7 @@ if [ -s /tmp/aka00-384-20411c19.cvimodel ]; then
     test -r "$model"
 fi
 case "$mode" in
+    *-p2) profile=08-p2.toml ;;
     *-p1|lag-verify|grip) profile=07-p1.toml ;;
     *) profile=06-p0.toml ;;
 esac
@@ -94,6 +101,10 @@ case "$mode" in
         ;;
     lag|observe-*)
         frames=120
+        if [ "$mode" = observe-p2 ]; then
+            export AKARS_MAP_TARGET=bucket
+            echo 'P2 双红桶观察，仅采集图像和编码器，预测选桶。'
+        fi
         if [ "$mode" = lag ]; then
             frames=260
             export AKARS_MAP_TARGET=bucket
@@ -104,8 +115,8 @@ case "$mode" in
         tail -5 "$folder/run.log"
         ;;
     run-*)
-        duration=30
-        case "$limit" in 2) duration=60 ;; 3) duration=90 ;; 10) duration=180 ;; esac
+        duration=$((30 * limit))
+        if [ "$duration" -gt 180 ]; then duration=180; fi
         echo "实车运动测试 $mode ，完成 $limit 次投放流程后停车，上限 $duration 秒，10 秒后启动。请清空场地，留出线缆余量，随时准备断电停车。"
         sleep 10
         idle

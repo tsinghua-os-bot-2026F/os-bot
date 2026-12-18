@@ -9,11 +9,15 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage import (BOOT, EDITABLE, LOGS, ROOT, VENDOR_FIP, assemble, backup_job, backup_store, boot_files,
                    check_root, checked_root, copy, debug, digest, export_logs, extract,
-                   remove_factory_ap, replace_files, require, run, split_card, update_boot, vendor_boot, verify_offline)
+                   remove_factory_ap, replace_files, require, root_info, run, split_card, update_boot, vendor_boot, verify_offline)
 
 HERE = ROOT / 'card-tools/wired'
 OUT = ROOT / 'workstream-c/out/wired'
 FEEDBACK_APP = ROOT / 'akars/target/perception/akars'
+FEEDBACK_PROBE = OUT.with_name('wired-feedback') / 'vector-check'
+REBUILD_BASE = ROOT / 'aka00-rootfs.img'
+REBUILD_SHA = '3cbff0279a1a6bb3a1999dbdeabc44885ebe51a5c8b928d24d1b71e5193b798d'
+P0 = ROOT / 'akars/profiles/06-p0.toml'
 HOST = Path.home() / '.local/share/aka00-wired'
 CLIENT = ROOT.parents[1] / '.ssh'
 INIT = 'usr/bin/chenlongos-init'
@@ -84,14 +88,26 @@ def package_boot(hybrid=False, feedback=False):
         print(output.name, 'boot.sd', digest(boot))
 
 
-def check(r3=False, hybrid=False, feedback=False):
+def check(r3=False, hybrid=False, feedback=False, rebuild=False):
+    require(not rebuild or (feedback and hybrid), '重建只支持有线向量修复版')
     kernel = kernel_image(r3, hybrid, feedback)
     if feedback:
+        run(sys.executable, '-IB', ROOT / 'workstream-c/verify/check_vector_elf.py', kernel, FEEDBACK_APP)
         app = FEEDBACK_APP.read_bytes()
         require(app[:5] == b'\x7fELF\x02' and app[18:20] == b'\xf3\0'
                 and all(s in app for s in (b'cam_auto_wb', b'[encoder-summary]', b'braking for fresh encoder samples')),
                 '请用 akars/scripts/build-perception.sh 重编含编码器和曝光修复的 akars')
         print('配套 /root/akars SHA-256', digest(FEEDBACK_APP))
+        require(FEEDBACK_PROBE.is_file() and FEEDBACK_PROBE.with_suffix('.sha256').is_file()
+                and FEEDBACK_PROBE.with_suffix('.sha256').read_text().strip() == digest(FEEDBACK_PROBE) + '  vector-check'
+                and b'XTHEAD_PROBE_PASS' in FEEDBACK_PROBE.read_bytes(),
+                '向量自检程序缺失或摘要不匹配，请重新运行 workstream-c/verify/check_xthead.py')
+        print('配套 /root/vector-check SHA-256', digest(FEEDBACK_PROBE))
+    if rebuild:
+        require(digest(REBUILD_BASE) == REBUILD_SHA, '本地根分区基线不匹配，已停止重建')
+        run('e2fsck', '-fn', REBUILD_BASE)
+        run(sys.executable, '-IB', ROOT / 'akars/scripts/check_p01.py')
+        print('重建基线和 P0 配置校验通过', digest(P0))
     for tool in ('debugfs', 'e2fsck', 'mcopy', 'mdir', 'fsck.fat'):
         require(shutil.which(tool), 'WSL Ubuntu 缺少 ' + tool)
     for name, expected in ASSETS.items():
@@ -128,6 +144,8 @@ def contents(work):
 
 def install(image, work, hybrid=False, feedback=False):
     files = contents(work)
+    if feedback:
+        files['root/vector-check'] = (FEEDBACK_PROBE, '0755')
     before = work / 'previous-init'
     require(extract(image, INIT, before), '缺少启动入口')
     previous = before.read_bytes().replace(b'\r\n', b'\n')
@@ -162,7 +180,9 @@ def install(image, work, hybrid=False, feedback=False):
         if 'File not found' not in stat:
             existing = work / f'existing{index}'
             require(wired and re.search(r'Links:\s+1\b', stat) and extract(image, name, existing), '拒绝覆盖 ' + name)
-            if name not in ('etc/dropbear/seed', 'etc/init.d/aka00-wired'):
+            if name == 'root/vector-check':
+                require(b'XTHEAD_PROBE_PASS' in existing.read_bytes(), '卡上已有未知的文件 ' + name)
+            elif name not in ('etc/dropbear/seed', 'etc/init.d/aka00-wired'):
                 require(digest(existing) == digest(source), '卡上已有不同的文件 ' + name)
             commands.append(f'rm /{name}')
         copy(source, work / f'asset{index}')
@@ -183,15 +203,31 @@ def app_hashes(image, work):
     return {name: digest(work / 'item') for name in sorted(names) if extract(image, name, work / 'item')}
 
 
-def prepare(job, r3=False, hybrid=False, feedback=False):
-    kernel = check(r3, hybrid, feedback)
+def prepare(job, r3=False, hybrid=False, feedback=False, rebuild=False):
+    kernel = check(r3, hybrid, feedback, rebuild)
     backup = job / 'before.img'
     require(not (job / 'ready.img').exists(), '候选镜像已经存在')
     with tempfile.TemporaryDirectory(prefix='aka-wired-') as folder:
         work = Path(folder)
         fat, original = split_card(backup, work)
-        current, _ = checked_root(original, work, job)
-        export_logs(current, job / 'logs')
+        if rebuild:
+            # Only use this path after explicit selection. Never repair the backup.
+            root_info(original)
+            current = work / 'local-base.img'
+            copy(REBUILD_BASE, current)
+            require(digest(current) == REBUILD_SHA, '本地根分区已变化')
+            require('File not found' in debug(original, 'stat /root/disable-ssh'),
+                    '无法确认卡上允许有线调试，已停止重建。')
+            replace_files(current, {'root/akars.toml': P0}, work)
+            run('debugfs', '-w', '-f', '/dev/stdin', current, input=(
+                b'rm /root/active.cvimodel\nsymlink /root/active.cvimodel tennis384-raw.cvimodel\n'))
+            require('Fast link dest: "tennis384-raw.cvimodel"' in debug(current, 'stat /root/active.cvimodel')
+                    and extract(current, 'root/tennis384-raw.cvimodel', work / 'model')
+                    and digest(work / 'model') == (ROOT / 'kernel/src/boot/model.sha256').read_text().split()[0],
+                    '重建模型或默认链接错误')
+        else:
+            current, _ = checked_root(original, work, job)
+            export_logs(current, job / 'logs')
         boot = work / 'existing'
         boot_files(fat, boot)
         require(digest(boot / 'fip.bin') == VENDOR_FIP and digest(boot / TREE) == TREE_SHA,
@@ -222,12 +258,15 @@ def main():
     feedback = action.endswith('-feedback')
     hybrid = feedback or action.endswith('-hybrid')
     action = action.removesuffix('-feedback' if feedback else '-r3' if r3 else '-hybrid')
+    rebuild = feedback and action.endswith('-rebuild')
+    if rebuild:
+        action = action.removesuffix('-rebuild')
     require(re.fullmatch(r'\d{8}-\d{6}-\d{3}', stamp) and action in ('check', 'wired'), '参数错误')
     store = backup_store()
     if action == 'check':
-        check(r3, hybrid, feedback)
+        check(r3, hybrid, feedback, rebuild)
     else:
-        prepare(backup_job(store, stamp), r3, hybrid, feedback)
+        prepare(backup_job(store, stamp), r3, hybrid, feedback, rebuild)
 
 
 if __name__ == '__main__':

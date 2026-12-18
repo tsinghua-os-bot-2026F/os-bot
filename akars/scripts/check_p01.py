@@ -66,6 +66,10 @@ def verify(profile, trials, clear, lifted):
 
     cruise = {int(row['pwm']): row for row in rows(SPEED / 'cruise.csv') if row['ok'] == '1'}
     bucket = cfg['bucket']
+    require(bucket['predictive_approach'] and bucket['approach_speed'] == body['chase_speed_far']
+            and pwm(bucket['approach_speed']) in cruise, 'bucket and chase must share a measured far speed')
+    require(bucket['area_brake'] == 0.50 and bucket['area_deposit'] == 0.90
+            and bucket['brake_speed'] == 20, 'calibrated bucket slowdown thresholds')
     require(bucket['instant_stop_release'] and bucket['min_brake_ms'] >= 100
             and bucket['stop_confirm_timeout_ms'] > max(int(row['brake_ms']) for row in cruise.values()),
             'release requires a fresh stop before the calibrated timeout')
@@ -102,6 +106,14 @@ def verify(profile, trials, clear, lifted):
                 and row['fatal_clip'] == '0' and abs(float(row['dx_px']) - grab['grab_offset_px']) <= body['center_margin']]
     require(cfg['bucket'].get('stop_after_deposit', False) == (profile == '06-p0.toml'), 'stop policy')
     require(cfg['world_map']['assist_only'] and arm['grab_verify'] and arm['verify_after_close'], 'control guards')
+    if profile == '08-p2.toml':
+        expected = tomllib.loads((ROOT / 'profiles' / '07-p1.toml').read_text(encoding='utf-8'))
+        expected['world_map'].update(max_buckets=2, dual_red_buckets=True)
+        require(cfg == expected, 'P2 must match P1 except for its dual red bucket settings')
+        require(cfg['bucket']['bucket_color'] == 'red'
+                and cfg['bucket']['vision_mode'] == 'hsv' and cfg['bucket']['chase_bucket']
+                and plan['ball_strategy'] == plan['bucket_strategy'] == 'global',
+                'P2 needs two interchangeable red buckets and P1 global planning')
     held = sum(row['verdict'] == 'held' for row in accepted)
     total_held = sum(row['verdict'] == 'held' for row in trials)
     print(f'{profile} wheel_base={statistics.median(bases):.4f}mm loaded_lift={clear}/{lifted}ms '
@@ -110,5 +122,5 @@ def verify(profile, trials, clear, lifted):
 
 if __name__ == '__main__':
     samples = grips()
-    for name in ('06-p0.toml', '07-p1.toml'):
+    for name in ('06-p0.toml', '07-p1.toml', '08-p2.toml'):
         verify(name, *samples)

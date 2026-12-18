@@ -37,7 +37,7 @@ CHECK = [(550, 150), (550, -150), (1000, 0)]
 PLACES = FIT + CHECK
 N = len(VIEWS)
 TOTAL = N + len(PLACES)
-PROFILES = ("06-p0.toml", "07-p1.toml")
+PROFILES = ("06-p0.toml", "07-p1.toml", "08-p2.toml")
 
 
 def read_json(path):
@@ -63,8 +63,8 @@ def settings(line, bottom):
     profiles = {name: (ROOT / "profiles" / name).read_text(encoding="utf-8-sig") for name in PROFILES}
     current = [tomllib.loads(p)["camera"] for p in profiles.values()]
     ref = read_json(ROOT / "calibration/aka00-20261213.json")["measured"]
-    if current[0] != current[1] or any(current[0][k] != v for k, v in ref["camera"].items()):
-        raise ValueError("两档相机参数或安装尺寸已变化，请先复核相机位置。")
+    if any(cam != current[0] for cam in current[1:]) or any(current[0][k] != v for k, v in ref["camera"].items()):
+        raise ValueError("各档相机参数不一致或安装尺寸已变化，请先复核相机位置。")
     return dict(line_mm=line, square_mm=line / 5., bottom_mm=bottom, camera=current[0],
                 front_mm=ref["front_edge_forward_mm"], profiles=profiles)
 

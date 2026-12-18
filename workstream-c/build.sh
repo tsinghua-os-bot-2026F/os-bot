@@ -73,6 +73,7 @@ for repo in tgoskits sg200x-bsp; do
         tgoskits)
             rm -rf "$src/os/StarryOS/kernel/src" "$src/Cargo.toml" "$src/Cargo.lock"
             rm -f "$src/drivers/ax-driver/src/net/cvitek.rs" "$src/os/StarryOS/configs/board/aka-00-sg2002-wired.toml"
+            rm -f "$src/components/axcpu/src/riscv/xthead.rs"
             ;;
         sg200x-bsp) rm -rf "$src/src" "$src/Cargo.toml" "$src/Cargo.lock" ;;
     esac
@@ -88,6 +89,7 @@ done
 cd "$work/tgoskits"
 git apply --whitespace=error "$base/patches/storage-sd.patch"
 git apply --whitespace=error "$base/patches/storage-dtime.patch"
+git apply --whitespace=error "$base/patches/storage-inode-release.patch"
 if [[ $stage == wired-r3 || $stage == wired-hybrid || $stage == race ]]; then
     bsp="$work/sg200x-bsp"
     camera=os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera
@@ -101,6 +103,9 @@ if [[ $stage == wired-r3 || $stage == wired-hybrid || $stage == race ]]; then
     install -Dm644 "$kernel/src/storage/journal_tests.rs" "$ext4/blockdev/journal_tests.rs"
     git apply --whitespace=error "$base/patches/r3-tgoskits.patch"
     if $feedback; then git apply --whitespace=error "$base/patches/feedback-tgoskits.patch"; fi
+fi
+if [[ $stage != *-qemu || $stage == race-qemu ]]; then
+    git apply --whitespace=error "$base/patches/vector-context-tgoskits.patch"
 fi
 if [[ $stage == wired-hybrid* || $stage == race* ]]; then
     git apply --whitespace=error "$base/patches/encoder-scheduling.patch"
