@@ -374,6 +374,7 @@ def main() -> int:
                     tag = f"d{distance:.2f}m-r{repeat}-{exposure_file_label(exposure)}"
                     remote_command = (
                         f"cd {shlex.quote(stage)} && "
+                        "! sh /etc/init.d/chenlongos-akars status >/dev/null 2>&1 && "
                         "! pidof akars map_frames capture-bench perception_bench >/dev/null 2>&1 && "
                         f"timeout -s KILL {args.seconds + 30} ./perception_bench "
                         f"{shlex.quote(REMOTE_MODEL)} {shlex.quote(profile_name)} sync {args.seconds} {args.discard_frames}"
