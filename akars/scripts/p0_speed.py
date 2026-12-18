@@ -150,6 +150,15 @@ def motion_stats(folder, cfg, summary):
                 return_full_frames=sum(int(r["cmd_left"]) + int(r["cmd_right"]) ==
                                        2 * cfg["bucket"]["approach_speed"] for r in returning))
     if "cruise_end_area" in cfg["bucket"]:
+        # With differential steering, integer deadzone/scale rounding can change
+        # the PWM sum. Compare against the minimum sum at the requested cruise.
+        c, m = cfg["chassis"], cfg["motor"]
+        def pwm(command):
+            dead = m["min_speed"]
+            return (dead + (command - 1) * (100 - dead) // 99) * m["speed_scale"] // 100
+        far = c["chase_speed_far"]
+        floor = min(pwm(far + d) + pwm(far - d) for d in range(c["turn_pulse_speed_diff"] + 1))
+        info["chase_cruise_pwm_frames"] = sum(int(r["left_pwm"]) + int(r["right_pwm"]) >= floor for r in chase)
         # A brake after a missing ball is a tracking interruption, not the final pickup brake.
         interruptions = 0
         following = False
@@ -472,6 +481,8 @@ def recover():
         print("抓前原地纠偏", row.get("align_count"), "次，前挪", row.get("creep_count"),
               "次，抓取确认 x", row.get("grab_x"), "，最大取图等待", row.get("max_capture_ms"), "ms。")
         if row["group"] in FAST:
+            print("追球接近巡航输出", row.get("chase_cruise_pwm_frames", "未知"),
+                  "帧，回桶满档", row.get("return_full_frames", "未知"), "帧。短距离可能达不到巡航速度。")
             print("追球丢帧制动", row.get("tracking_brakes", "未知"), "次，末段追球和回桶刹车行程分别为",
                   row.get("ball_brake_mm", "未知"), "和", row.get("bucket_brake_mm", "未知"), "mm。")
         else:
