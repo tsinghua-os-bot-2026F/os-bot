@@ -106,6 +106,7 @@ impl CameraGeometry {
                 .all(|value| (0.0..=1.).contains(value))
             && self.claw_mask[0] < self.claw_mask[2]
             && self.claw_mask[1] < self.claw_mask[3]
+            && (0.001..=0.25).contains(&self.ground_min_down)
     }
 
     pub fn in_claw(&self, bounds: Box2d, width: i32, height: i32) -> bool {
@@ -153,7 +154,7 @@ impl CameraGeometry {
         }
         let (sin, cos) = self.pitch_deg.to_radians().sin_cos();
         let down = sin + vertical * cos;
-        if down <= 0.015 {
+        if down <= self.ground_min_down {
             return None;
         }
         let depth = self.height_mm / down;

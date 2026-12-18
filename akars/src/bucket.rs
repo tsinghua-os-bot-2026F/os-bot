@@ -1291,6 +1291,8 @@ fn steer(cfg: &config::BucketConfig, spd: i32, off: i32, half_w: i32, polarity: 
         (cfg.k_turn * off as f32 / half_w as f32) as i32
     };
     let bias = bias.clamp(-cfg.max_bias, cfg.max_bias) * polarity;
+    // Reduce the common speed first, so clipping the faster wheel cannot halve the turn.
+    let spd = spd.min(100 - bias.abs().min(100));
     ((spd + bias).clamp(-100, 100), (spd - bias).clamp(-100, 100))
 }
 
@@ -1359,9 +1361,21 @@ pub(crate) fn return_curve(area: f32, cfg: &config::BucketConfig) -> (f32, f32) 
     let end = cfg.cruise_end_area.clamp(0.01, 0.23);
     let entry = if end < 0.23 { far.min(70).max(slow) } else { far };
     if area < 0.23 {
-        let t = ((area - end) / (0.23 - end).max(f32::EPSILON)).clamp(0., 1.);
         let budget = 650. - 330. * (area / 0.23).clamp(0., 1.);
-        return (far as f32 + (entry - far) as f32 * t, budget);
+        // At 13% red the 85 trials still had about 650 mm of travel.
+        // Higher cruises must shed their extra speed before joining that curve.
+        let (start, speed) = if far > 85 && end < 0.13 {
+            let join = 85.max(slow);
+            if area < 0.13 {
+                let t = ((area - end) / (0.13 - end)).clamp(0., 1.);
+                return (far as f32 + (join - far) as f32 * t, budget);
+            }
+            (0.13, join)
+        } else {
+            (end, far)
+        };
+        let t = ((area - start) / (0.23 - start).max(f32::EPSILON)).clamp(0., 1.);
+        return (speed as f32 + (entry - speed) as f32 * t, budget);
     }
     let knots = [
         (0.23, entry as f32, 320.),
@@ -2435,7 +2449,12 @@ mod tests {
     fn fast_return_rejoins_the_measured_curve_without_increasing_brake_budget() {
         let settings: config::Config = toml::from_str(include_str!("../profiles/06-p0.toml")).unwrap();
         let base = settings.bucket;
-        for (speed, end) in [(80, 0.16), (85, 0.13)] {
+        let reference = config::BucketConfig {
+            approach_speed: 85,
+            cruise_end_area: 0.13,
+            ..base
+        };
+        for (speed, _, end, _) in crate::robot::p0::SPEED_TRIALS {
             let cfg = config::BucketConfig {
                 approach_speed: speed,
                 cruise_end_area: end,
@@ -2445,7 +2464,11 @@ mod tests {
             assert_eq!(return_curve(0.23, &cfg), (70., 320.));
             assert_eq!(return_speed(0.1, 0, 320, None, &cfg), Some(46));
             let fast = Some(ApproachFeedback { speed: 605., stop_mm: 310. });
-            assert_eq!(return_speed(0.1, 0, 320, fast, &cfg), Some(speed));
+            assert_eq!(return_speed(0.08, 0, 320, fast, &cfg), Some(speed));
+            let bias = cfg.max_bias;
+            let outer = (speed + bias).min(100);
+            assert_eq!(steer(&cfg, speed, 160, 320, 1), (outer, outer - 2 * bias));
+            assert_eq!(steer(&cfg, speed, -160, 320, 1), (outer - 2 * bias, outer));
             assert_eq!(return_speed(0.30, 0, 320, fast, &cfg), None);
             let mut last = speed as f32;
             for i in 0..=1000 {
@@ -2454,6 +2477,9 @@ mod tests {
                 let original = return_curve(area, &base);
                 assert!(cmd <= last && cmd >= 20.);
                 assert_eq!(budget, original.1);
+                if speed > 85 && area >= 0.13 {
+                    assert_eq!(cmd, return_curve(area, &reference).0);
+                }
                 if area >= 0.23 {
                     assert_eq!(cmd, original.0);
                 }
@@ -2480,13 +2506,14 @@ mod tests {
                 speed: 30.,
                 stop_mm: 4.,
             });
-            assert_eq!(
-                return_speed(0.20, 0, 320, cruising, cfg),
-                Some(settings.chassis.chase_speed_far)
-            );
+            let expected_far = return_curve(0.20, cfg).0.round() as i32;
+            assert_eq!(return_speed(0.20, 0, 320, cruising, cfg), Some(expected_far));
             assert_eq!(return_speed(0.20, 150, 320, cruising, cfg), Some(46));
             assert_eq!(return_speed(0.35, 0, 320, cruising, cfg), None);
-            assert_eq!(return_speed(0.2, 0, 320, None, cfg), Some(46));
+            assert_eq!(
+                return_speed(0.2, 0, 320, None, cfg),
+                Some(settings.chassis.chase_speed_mid)
+            );
             assert_eq!(return_speed(0.5, 0, 320, None, cfg), Some(20));
             assert_eq!(return_speed(0.5, 0, 320, settled, cfg), Some(32));
             assert_eq!(return_speed(0.8, 0, 320, settled, cfg), Some(20));

@@ -21,7 +21,7 @@ index acd9755..7697076 100644
 -sg200x-bsp = { git = "https://github.com/yfblock/sg200x-bsp", branch = "oscomp" }
 +sg200x-bsp = { path = "../sg200x-bsp" }
 diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
-index 3ad35b3..03faac8 100644
+index 3ad35b3..0998ac0 100644
 --- a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
 +++ b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
 @@ -1,6 +1,7 @@
@@ -41,7 +41,7 @@ index 3ad35b3..03faac8 100644
  use tock_registers::interfaces::Writeable;
  
  use crate::pseudofs::DeviceOps;
-@@ -61,6 +62,95 @@ pub const CVI_CAMERA_IOCTL_INIT: u32 = 1;
+@@ -61,6 +62,93 @@ pub const CVI_CAMERA_IOCTL_INIT: u32 = 1;
  pub const CVI_CAMERA_IOCTL_GET_INFO: u32 = 2;
  pub const CVI_CAMERA_IOCTL_GET_FRAME: u32 = 3;
  pub const CVI_CAMERA_IOCTL_GET_YUV_FRAME: u32 = 4;
@@ -74,11 +74,9 @@ index 3ad35b3..03faac8 100644
 +            self.exposure_100us
 +        };
 +        uvc::UvcImageTuning {
-+            brightness: Some(if self.brightness == 0 {
-+                96
-+            } else {
-+                self.brightness
-+            }),
++            // Zero leaves the camera driver's brightness unchanged. Writing
++            // 96 in automatic exposure mode changed the camera's AE target.
++            brightness: (self.brightness != 0).then_some(self.brightness),
 +            gain: (self.gain != 0).then_some(self.gain),
 +            exposure_time_100us: (self.exp_lock != 0).then_some(exposure),
 +            white_balance_temp_k: (self.wb_lock != 0).then_some(self.wb_temp_k),
@@ -137,7 +135,7 @@ index 3ad35b3..03faac8 100644
  
  #[repr(C)]
  #[derive(Clone, Copy, Debug, Default)]
-@@ -74,6 +164,8 @@ pub struct CameraInfo {
+@@ -74,6 +162,8 @@ pub struct CameraInfo {
  
  #[derive(Default)]
  struct UsbCameraState {
@@ -146,7 +144,7 @@ index 3ad35b3..03faac8 100644
      /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
      session: Option<UvcSession>,
      jpu: Option<JpuDecoder>,
-@@ -157,6 +249,25 @@ fn enable_usb_vbus_gpio() {
+@@ -157,6 +247,25 @@ fn enable_usb_vbus_gpio() {
  }
  
  impl UsbCameraState {
@@ -172,7 +170,7 @@ index 3ad35b3..03faac8 100644
      /// 板级平台初始化（幂等，仅首次执行）。
      fn platform_init_once(&mut self) -> VfsResult<()> {
          if self.platform_inited {
-@@ -204,11 +315,7 @@ impl UsbCameraState {
+@@ -204,11 +313,7 @@ impl UsbCameraState {
          uvc::set_preferred_frame_size(0, 0);
          uvc::set_preferred_frame_interval(333_333);
  
@@ -185,7 +183,7 @@ index 3ad35b3..03faac8 100644
              Ok(s) => {
                  let sel = s.selection();
                  info!(
-@@ -220,6 +327,7 @@ impl UsbCameraState {
+@@ -220,6 +325,7 @@ impl UsbCameraState {
                      sel.frame_interval,
                      sel.alt_setting,
                  );
@@ -193,7 +191,7 @@ index 3ad35b3..03faac8 100644
                  self.session = Some(s);
                  Ok(())
              }
-@@ -249,17 +357,21 @@ impl UsbCameraState {
+@@ -249,17 +355,21 @@ impl UsbCameraState {
      fn frame(&mut self) -> VfsResult<&'static [u8]> {
          for attempt in 0..2u32 {
              self.ensure_initialized()?;
@@ -220,7 +218,7 @@ index 3ad35b3..03faac8 100644
                          warn!(
                              "cvi-camera: invalid frame size={n} (attempt {}); retry",
                              attempt + 1
-@@ -275,6 +387,9 @@ impl UsbCameraState {
+@@ -275,6 +385,9 @@ impl UsbCameraState {
                          attempt + 1
                      );
                      if let Some(mut s) = self.session.take() {
@@ -230,7 +228,7 @@ index 3ad35b3..03faac8 100644
                          s.teardown();
                      }
                  }
-@@ -300,8 +415,10 @@ impl UsbCameraState {
+@@ -300,8 +413,10 @@ impl UsbCameraState {
          Ok(self.jpu.as_mut().unwrap())
      }
  
@@ -242,7 +240,7 @@ index 3ad35b3..03faac8 100644
          let jpu = self.ensure_jpu()?;
          let result = match jpu.decode(jpeg) {
              Ok(r) => r,
-@@ -312,23 +429,34 @@ impl UsbCameraState {
+@@ -312,23 +427,34 @@ impl UsbCameraState {
                  // `hardware_init_at -> wait_sw_reset_done`（START_INIT）复位并回收 buffer。
                  warn!("cvi-camera: JPU decode failed: {e}; reset JPU");
                  self.jpu = None;
@@ -280,7 +278,7 @@ index 3ad35b3..03faac8 100644
          }
      }
  }
-@@ -362,14 +490,28 @@ impl DeviceOps for CviCamera {
+@@ -362,14 +488,28 @@ impl DeviceOps for CviCamera {
                  Ok(0)
              }
              CVI_CAMERA_IOCTL_GET_FRAME => {

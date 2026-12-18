@@ -92,6 +92,17 @@ pub(crate) struct Trial {
     bucket: Option<Request>,
     high_water: f32,
 }
+
+// (cruise, ball area, red area, lookahead ms). Retain the 85 trial's
+// near-field timing and increase the distance available to slow down.
+pub(crate) const SPEED_TRIALS: [(i32, f32, f32, u64); 5] = [
+    (80, 0.018, 0.16, 80),
+    (85, 0.015, 0.13, 100),
+    (90, 0.013, 0.115, 100),
+    (95, 0.0118, 0.10, 100),
+    (100, 0.0108, 0.085, 100),
+];
+
 impl Trial {
     pub(super) fn open(cfg: &Config, limit: Option<u8>) -> io::Result<Option<Box<Self>>> {
         let Some(tag) = std::env::var_os("AKARS_P0_TRIAL") else {
@@ -132,17 +143,17 @@ impl Trial {
                 || c.chase_speed_far != b.approach_speed
                 || !c.smooth_approach
                 || !b.predictive_approach
-                || !matches!(c.chase_speed_far, 80 | 85)
+                || cfg.motor.speed_scale != 80
+                || cfg.motor.min_speed != 18
                 || c.brake_decel_mm_s2 > 799.
                 || std::env::var("AKARS_P0_REVIEW").as_deref() != Ok("1")
             {
                 return Err(invalid());
             }
-            let (ball, bucket, lead) = if c.chase_speed_far == 80 {
-                (0.018, 0.16, 80)
-            } else {
-                (0.015, 0.13, 100)
-            };
+            let (_, ball, bucket, lead) = SPEED_TRIALS
+                .into_iter()
+                .find(|t| t.0 == c.chase_speed_far)
+                .ok_or_else(invalid)?;
             if c.chase_far_area != ball || b.cruise_end_area != bucket || c.brake_lookahead_ms != lead {
                 return Err(invalid());
             }
@@ -403,7 +414,10 @@ mod tests {
             super::super::approach_speed_with_cfg(area, c)
                 .min(super::super::field::approach_limit(area, c))
         };
-        for (speed, end) in [(80, 0.018), (85, 0.015)] {
+        let mut reference = base;
+        reference.chassis.chase_speed_far = 85;
+        reference.chassis.chase_far_area = 0.015;
+        for (speed, end, _, _) in SPEED_TRIALS {
             let mut trial = base;
             trial.chassis.chase_speed_far = speed;
             trial.chassis.chase_far_area = end;
@@ -414,6 +428,9 @@ mod tests {
                 let area = i as f32 / 1000.;
                 let requested = command(area, &trial);
                 assert!(requested <= previous);
+                if speed >= 90 && area >= 0.03 {
+                    assert!(requested <= command(area, &reference));
+                }
                 if area >= 0.12 {
                     assert!(requested <= command(area, &base));
                 }

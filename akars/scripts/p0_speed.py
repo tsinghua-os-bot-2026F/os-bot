@@ -1,4 +1,4 @@
-"""One manual P0 run per launch. Match 80/85 cruise trials by starting distance."""
+"""One manual P0 run per launch. Match cruise trials by starting distance."""
 import argparse
 import csv
 import datetime as dt
@@ -12,12 +12,15 @@ from p0_measure import difference, read_csv, write_csv
 
 GROUPS = {"1": ("基线", 70, 70, 11), "2": ("只提速追球", 74, 70, 11),
           "3": ("只提速回桶", 70, 74, 11), "6": ("行进中提前纠偏（旧试验）", 70, 70, 5),
-          "7": ("过滤小红块，前挪等速", 70, 70, 11), "8": ("过滤小红块，前挪双轮补偿", 70, 70, 11),
-          "80": ("384 远球复查", 80, 80, 11), "85": ("384 远球复查", 85, 85, 11)}
+          "7": ("过滤小红块，前挪等速", 70, 70, 11), "8": ("过滤小红块，前挪双轮补偿", 70, 70, 11)}
 # Ball area, bucket area and visual lookahead (ms). Preserve the measured deceleration.
-FAST = {"80": (0.018, 0.16, 80), "85": (0.015, 0.13, 100)}
-DISTANCES = ("60", "120", "180", "240")
-PLAN = [(group, cm) for group in FAST for cm in DISTANCES]
+FAST = {"80": (0.018, 0.16, 80), "85": (0.015, 0.13, 100),
+        "90": (0.013, 0.115, 100), "95": (0.0118, 0.10, 100), "100": (0.0108, 0.085, 100)}
+GROUPS.update({g: ("384 远球复查", int(g), int(g), 11) for g in FAST})
+ACTIVE = ("90", "95", "100")
+DISTANCES = ("60", "240", "160")
+PLAN = [(group, cm) for group in ACTIVE for cm in DISTANCES]
+PREVIOUS = [(group, cm) for group in ("80", "85") for cm in ("60", "120", "180", "240")]
 PROFILE = "06-p0.toml"
 EVENTS = dict(zip("01234567?", ["无异常", "挤球", "重抓", "碰桶", "掉球", "冲过头", "打滑", "其他", "看不清"]))
 DATA_ERRORS = (OSError, ValueError, KeyError, TypeError, csv.Error)
@@ -157,8 +160,17 @@ def motion_stats(folder, cfg, summary):
             dead = m["min_speed"]
             return (dead + (command - 1) * (100 - dead) // 99) * m["speed_scale"] // 100
         far = c["chase_speed_far"]
-        floor = min(pwm(far + d) + pwm(far - d) for d in range(c["turn_pulse_speed_diff"] + 1))
+        floor = min(pwm(far + d) + pwm(far - d)
+                    for d in range(min(c["turn_pulse_speed_diff"], 100 - far) + 1))
         info["chase_cruise_pwm_frames"] = sum(int(r["left_pwm"]) + int(r["right_pwm"]) >= floor for r in chase)
+        info["straight_pwm"] = pwm(far)
+        # Peaks alone can be one encoder sample. Report sustained motion as well.
+        for label, rows in (("chase", chase), ("return", returning)):
+            key = "sequence" if label == "chase" else "seq"
+            windows = (rows[i:i+5] for i in range(len(rows)-4))
+            speeds = [statistics.mean(float(r["v_mm_s"]) for r in window)
+                      for window in windows if int(window[-1][key]) - int(window[0][key]) == 4]
+            info[label + "_best5_cm_s"] = round(max(speeds)/10, 2) if speeds else None
         # A brake after a missing ball is a tracking interruption, not the final pickup brake.
         interruptions = 0
         following = False
@@ -213,7 +225,7 @@ def load_run(folder, request):
     label = "review" if request.get("review") else request["mode"]
     result = dict(run=folder.name, setup=request["setup"], group=group or "18-" + label,
                   build=request["digest"][:12], result="unknown", valid=False, issues="记录不完整")
-    if group in FAST and request["setup"] in DISTANCES:
+    if (group, request["setup"]) in PLAN + PREVIOUS:
         result["distance_cm"] = int(request["setup"])
     field_file = folder / "field.json"
     if field_file.exists():
@@ -234,7 +246,7 @@ def load_run(folder, request):
     settings = (cfg["chassis"]["chase_speed_far"], cfg["bucket"]["approach_speed"],
                 cfg["chassis"]["lane_break_px"])
     result.update(chase=settings[0], bucket=settings[1], lane_break_px=settings[2],
-                  min_red_px=cfg["bucket"]["min_area_fullres"], trial=request["mode"])
+                  min_red_px=cfg["bucket"]["min_area_fullres"], trial=label)
     manifest = (folder / "BUILD").read_bytes()
     if group and (settings != GROUPS[group][1:] or not cfg["bucket"].get("predictive_approach")
                   or request["mode"] != trial_mode(group) or (folder / "mode").read_text().strip() != request["mode"]
@@ -296,6 +308,8 @@ def load_run(folder, request):
 
 def report(*, quiet=False):
     root = field.ROOT
+    exclusions = field.APP / "calibration" / "speed-exclusions.json"
+    excluded = json.loads(exclusions.read_text(encoding="utf-8")) if exclusions.exists() else {}
     runs = []
     for file in sorted(root.glob("run-*/request.json")):
         request = {}
@@ -316,6 +330,9 @@ def report(*, quiet=False):
                              result="unknown", valid=False, issues="未取回，断电或启动状态未知"))
     groups = {}
     for row in runs:
+        if row["run"] in excluded:
+            row.update(valid=False, excluded=True, issues=excluded[row["run"]])
+            continue
         groups.setdefault((row["setup"], row["group"], row["build"]), []).append(row)
     table = []
     for (setup, group, build), samples in sorted(groups.items()):
@@ -331,6 +348,8 @@ def report(*, quiet=False):
         row["reference"] = next((x["reference"] for x in samples if x.get("reference")), "")
         for key in ("to_release_ms", "to_lift_ms", "find_ms", "return_ms", "slow_to_stage_ms",
                     "motion_last_100mm_ms", "chase_peak_cm_s", "return_peak_cm_s",
+                    "chase_best5_cm_s", "return_best5_cm_s", "tracking_brakes",
+                    "chase_cruise_pwm_frames", "return_full_frames", "ball_cross_mm", "bucket_cross_mm",
                     "near_brake_to_stage_ms", "stop_abs_offset_px", "align_count", "creep_count",
                     "creep_drift_px", "creep_wheel_gap_mm", "last_adjust_to_stage_ms",
                     "trim_pwm_samples", "bucket_locks", "first_bucket_area_pct", "pickup_reacquires",
@@ -380,14 +399,14 @@ def prepare(group):
 
 
 def show_plan(rows):
-    builds = {group: package(group)[1][:12] for group in FAST}
+    builds = {group: package(group)[1][:12] for group in ACTIVE}
     done = {}
-    for r in rows:
+    for r in sorted(rows, key=lambda row: row["run"]):
         key = r["group"], r["setup"]
-        if key in PLAN and r["build"] == builds[key[0]]:
+        if key in PLAN and not r.get("excluded") and r["build"] == builds[key[0]]:
             done[key] = "通过" if r["valid"] else "待复查"
-    print("384 远球复查开启。每档四轮，起点按摄像头到球心的水平距离计。")
-    for group in FAST:
+    print("384 远球复查开启。每档三轮，起点按摄像头到球心的水平距离计。")
+    for group in ACTIVE:
         print(f"追球/回桶 {group}    " + "    ".join(
             f"{cm}cm {done.get((group, cm), '未跑')}" for cm in DISTANCES))
     if "待复查" in done.values():
@@ -397,7 +416,7 @@ def show_plan(rows):
         if key not in done:
             print("建议下一轮", *key)
             return key
-    print("本版本八轮均已通过。")
+    print("本版本九轮均已通过。")
     return None
 
 
@@ -405,12 +424,12 @@ def choose_trial(value, suggested):
     choice = value.split()
     if not choice:
         return suggested
-    if len(choice) == 2 and tuple(choice) in PLAN:
+    if len(choice) == 2 and tuple(choice) in PLAN + PREVIOUS:
         return tuple(choice)
     if len(choice) == 1 and choice[0] in GROUPS and choice[0] not in FAST:
         return choice[0], None
     if value != "0":
-        print("请输入档位和距离，例如 80 60。未启动。")
+        print("请输入档位和距离，例如 90 60。未启动。")
     return None
 
 
@@ -481,6 +500,8 @@ def recover():
         print("抓前原地纠偏", row.get("align_count"), "次，前挪", row.get("creep_count"),
               "次，抓取确认 x", row.get("grab_x"), "，最大取图等待", row.get("max_capture_ms"), "ms。")
         if row["group"] in FAST:
+            print("最快连续 5 帧平均速度，追球", row.get("chase_best5_cm_s") or "未知",
+                  "cm/s，回桶", row.get("return_best5_cm_s") or "未知", "cm/s。")
             print("追球接近巡航输出", row.get("chase_cruise_pwm_frames", "未知"),
                   "帧，回桶满档", row.get("return_full_frames", "未知"), "帧。短距离可能达不到巡航速度。")
             print("追球丢帧制动", row.get("tracking_brakes", "未知"), "次，末段追球和回桶刹车行程分别为",
@@ -511,14 +532,15 @@ def main():
         recover()
         return
     if action in ("prepare", "prepare-fast"):
-        for group in FAST if action == "prepare-fast" else GROUPS:
+        for group in ACTIVE if action == "prepare-fast" else GROUPS:
             prepare(group)
         print("测试包已准备好，未启动运动。")
         return
     print("AKARS 单球提速对照  ·  每次启动一轮，手动确认后才倒计时")
     rows = report(quiet=True)
     suggested = show_plan(rows)
-    print("输入 80 60 或 85 240 等组合。4 查看统计，0 退出。")
+    print("输入 90 60、95 240 或 100 160 等组合。4 查看统计，0 退出。")
+    print("80、85 档可按上轮距离手动复测，不计入本轮进度。")
     print("旧组仍可选 1 基线、2 追球、3 回桶、6 纠偏、7/8 前挪。5 为架空双轮测试。")
     prompt = "回车选建议轮，或输入档位和距离" if suggested else "输入档位和距离，回车退出"
     value = input(prompt + " > ").strip()
@@ -534,9 +556,12 @@ def main():
     group, setup = selected
     if group in FAST:
         ball, bucket, lead = FAST[group]
-        print(f"第 {PLAN.index(selected)+1}/8 轮。摄像头正前方 {setup} cm 放球，红桶放在起点后侧。")
+        round_name = f"第 {PLAN.index(selected)+1}/{len(PLAN)} 轮" if selected in PLAN else "上轮复测"
+        print(f"{round_name}。摄像头正前方 {setup} cm 放球，红桶放在起点后侧。")
         print("固定轮位、朝向和桶位，只移动球。两档使用相同标记。")
-        print(f"球框占比 {ball:.1%}、红桶占比 {bucket:.0%} 开始减速，追球前瞻 {lead} ms。")
+        print(f"球框占比 {ball:.2%}、红桶占比 {bucket:.1%} 开始减速，追球前瞻 {lead} ms。")
+        if setup == "60":
+            print("短距主要观察能否平稳停下，允许起步就限速。")
     else:
         print("标记轮位、朝向、球心和桶边。沿用相同摆位即可，无需米尺。")
         setup = input("摆位编号，回车用新摆位 S5，沿用旧摆位请填写原编号 > ").strip() or "S5"

@@ -483,6 +483,8 @@ impl PickupControl {
         let min = cfg.grab.grab_area;
         let max = cfg.grab.grab_area_max;
         let latest = view.area.max(view.filtered);
+        let width = cfg.grab.settled_width_px;
+        let calibrated = width > 0 && cfg.camera.image_width == 640.;
         let remaining = camera_distance(latest) - camera_distance(min + 0.024);
         let delay = view.age_ms + cfg.chassis.brake_lookahead_ms / 2;
         let braking = odom.braking_distance_mm(cfg.chassis.brake_decel_mm_s2, delay);
@@ -546,6 +548,20 @@ impl PickupControl {
                     (entry.offset - view.offset).abs() <= 16
                         && (entry.width - view.width).abs() <= 25
                 });
+            // Arm shadow changes the measured height. Anchor to the last
+            // unobstructed frame and still reject displacement and clipping.
+            let ready = if calibrated {
+                !view.clipped
+                    && (0.33..0.49).contains(&view.area)
+                    && (0.33..0.49).contains(&view.filtered)
+                    && (-12..=32).contains(&view.offset)
+                    && self.staged_view.is_some_and(|entry| {
+                        (entry.offset - view.offset).abs() <= 16
+                            && (entry.width - view.width).abs() <= 22
+                    })
+            } else {
+                ready
+            };
             if !ready {
                 self.stable = None;
                 let since = *self.invalid_since.get_or_insert(now);
@@ -572,7 +588,13 @@ impl PickupControl {
             return Pickup::Drive;
         }
         let within = (min..max).contains(&view.area) && (min..max).contains(&view.filtered);
-        let centered = view.offset.abs() <= cfg.chassis.center_margin;
+        let width_ok = (width - 6..=width + 8).contains(&view.width);
+        let within = within && (!calibrated || width_ok);
+        let centered = if calibrated {
+            (-4..=24).contains(&view.offset)
+        } else {
+            view.offset.abs() <= cfg.chassis.center_margin
+        };
         let ready = !view.clipped && within && centered;
         let started = *self.near_since.get_or_insert(now);
         if now.saturating_duration_since(started) > Duration::from_secs(6) {
@@ -586,7 +608,7 @@ impl PickupControl {
             self.staged_view = Some(view);
             return Pickup::Stage;
         }
-        let too_close = view.clipped || view.area >= max;
+        let too_close = view.clipped || view.area >= max || (calibrated && view.width > width + 8);
         let target = camera_distance(view.area) - camera_distance(min + (max - min) * 0.34);
         if !centered && (!too_close || view.offset.abs() > 120) {
             if !self.alignment.record(view.offset.abs() as f32, 3.) {
@@ -604,6 +626,17 @@ impl PickupControl {
                 goal: (bearing * 0.82).clamp(0.025, 0.19),
             };
         }
+        if calibrated && !view.clipped && !width_ok && (min..max).contains(&view.area) {
+            let error = width - view.width;
+            if !self.range.record(error.abs() as f32, 2.) {
+                return Pickup::Reacquire;
+            }
+            return Pickup::Adjust {
+                speed: error.signum() * cfg.chassis.chase_speed_near,
+                turn: false,
+                goal: (error.abs() as f32 * 0.16).clamp(2., 5.),
+            };
+        }
         if !too_close && view.area >= min {
             return Pickup::Brake;
         }
@@ -615,13 +648,21 @@ impl PickupControl {
             Pickup::Adjust {
                 speed: -speed,
                 turn: false,
-                goal: (-target).clamp(6., 20.),
+                goal: if calibrated && !view.clipped {
+                    (-target * 0.55).clamp(2., 12.)
+                } else {
+                    (-target).clamp(6., 20.)
+                },
             }
         } else {
             Pickup::Adjust {
                 speed,
                 turn: false,
-                goal: target.clamp(3., 22.),
+                goal: if calibrated && latest > 0.30 {
+                    (target * 0.55).clamp(2., 9.)
+                } else {
+                    target.clamp(3., 22.)
+                },
             }
         }
     }
@@ -1085,6 +1126,43 @@ impl Scan {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+
+    #[test]
+    fn p1_ogieph_pickup_replay() {
+        let cfg: Config = toml::from_str(include_str!("../../profiles/07-p1.toml")).unwrap();
+        let begin = Instant::now();
+        let decide = |ctl: &mut PickupControl, view: View, staged: Option<Instant>, ms| {
+            let now = begin + Duration::from_millis(ms);
+            let mut odom = RobotState::default().spatial.local.odom;
+            for dt in [100, 50, 0] {
+                odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, now - Duration::from_millis(dt));
+            }
+            ctl.decide(view, staged, &odom, true, now, &cfg)
+        };
+        for (width, offset, area) in [(305, 10, 0.403), (302, 7, 0.396), (312, 3, 0.423), (313, 5, 0.424)] {
+            let mut ctl = PickupControl::default();
+            ctl.brake(begin);
+            let v = View { area, filtered: area, offset, width, clipped: false, age_ms: 110 };
+            for ms in [300, 360] {
+                assert!(matches!(decide(&mut ctl, v, None, ms), Pickup::Brake));
+            }
+            let action = decide(&mut ctl, v, None, 420);
+            if width < 310 {
+                assert!(matches!(action, Pickup::Adjust { turn: false, speed: 20, goal } if goal <= 3.));
+                continue;
+            }
+            assert!(matches!(action, Pickup::Stage));
+            let stage = Some(begin + Duration::from_millis(420));
+            let shadow = View { width: 321, offset: 7, area: 0.466, filtered: 0.461, ..v };
+            for ms in [850, 910] {
+                assert!(matches!(decide(&mut ctl, shadow, stage, ms), Pickup::Brake));
+            }
+            assert!(matches!(decide(&mut ctl, shadow, stage, 1050), Pickup::Grab));
+            let moved = View { offset: -32, ..v };
+            assert!(matches!(decide(&mut ctl, moved, stage, 1100), Pickup::Brake));
+            assert!(matches!(decide(&mut ctl, moved, stage, 1360), Pickup::Cancel));
+        }
+    }
 
     #[test]
     fn short_turn_anticipation_only_changes_final_sample_of_a_moving_turn() {

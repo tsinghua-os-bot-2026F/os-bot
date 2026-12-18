@@ -3819,6 +3819,8 @@ fn pd_wheel_speeds(
     };
     let turn = if chassis.turn_reverse { -turn } else { turn };
     if forward > 0 {
+        // Preserve the requested differential when the outside wheel reaches 100.
+        let forward = forward.min(100 - turn.abs());
         (
             (forward + turn).clamp(1, 100),
             (forward - turn).clamp(1, 100),
@@ -5704,7 +5706,7 @@ mod tests {
                     error_mm: 24.,
                     confidence: 0.95,
                 },
-                width: 300.,
+                width: 316.,
                 source: 0,
             };
             for _ in 0..3 {
@@ -5719,7 +5721,7 @@ mod tests {
                 let at = now - Duration::from_millis((25 - index) * 60);
                 robot.spatial.encoder((0, 0), at, false, &cfg);
                 // At width 205 the scaled aim is +54 px. Final pickup uses +64 px.
-                let (cx, size) = if index < 2 { (374., 205.) } else { (384., 300.) };
+                let (cx, size) = if index < 2 { (374., 205.) } else { (384., 316.) };
                 let offset = super::handle_at(
                     &[ball(cx, 180., size)],
                     (640, 360),
@@ -7468,6 +7470,23 @@ mod tests {
             super::predicted_area_ratio(0.36, Some((t0, 0.30)), t0 + Duration::from_millis(50), 0),
             0.36
         );
+    }
+
+    #[test]
+    fn full_speed_chase_keeps_steering_authority_in_both_directions() {
+        let c = config::ChassisConfig {
+            pd_kp: 36.,
+            pd_kd: 0.,
+            lane_break_px: 11,
+            turn_pulse_speed_diff: 11,
+            ..Default::default()
+        };
+        for speed in [90, 95, 100] {
+            let drive = |px| super::pd_wheel_speeds(px, None, 640, speed, None, &c);
+            assert_eq!(drive(0), (speed, speed));
+            assert_eq!(drive(140), (100, 78));
+            assert_eq!(drive(-140), (78, 100));
+        }
     }
 
     #[test]

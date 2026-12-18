@@ -128,7 +128,10 @@ fn run_benchmark(
         let ready = Instant::now();
         if discarded < discard_frames {
             discarded += 1;
-            sequence = stamp.sequence;
+            // Warmup frames are intentionally excluded from the CSV. Reset the
+            // logical sequence so the first retained row remains a valid
+            // sequence start for the host-side parser.
+            sequence = 0;
             previous = Some(ready);
             continue;
         }

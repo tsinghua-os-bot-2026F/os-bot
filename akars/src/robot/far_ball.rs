@@ -1,5 +1,6 @@
-//! Second look at distant balls for the wired P0 trial. Keep the 640x360
-//! coordinate system and the same score threshold as full-frame tracking.
+//! Second look at distant balls for the wired field profiles. Keep the
+//! 640x360 coordinate system and the same score threshold as full-frame
+//! tracking.
 use super::{GrabPhase, InferTiming, InferenceConfig, Instant, Motor, RobotState, YoloModel};
 use crate::{
     camera::CameraFrame,
@@ -107,11 +108,12 @@ fn remap(mut d: Detection, left: usize, conf: f32) -> Option<Detection> {
 
 impl Review {
     pub(super) fn new(cfg: &Config, model: &YoloModel) -> Option<Self> {
-        let enabled = cfg.p0_visual()
+        let enabled = cfg.assist()
             && cfg.navigation.scan_speed > 0
             && model.input_dimensions() == (W as i32, H as i32)
             && model.model_classes() == Some(1)
-            && std::env::var("AKARS_P0_REVIEW").as_deref() == Ok("1");
+            && (cfg.chassis.far_ball_review
+                || std::env::var("AKARS_P0_REVIEW").as_deref() == Ok("1"));
         if enabled {
             eprintln!("[far-ball] native=384x224 top={TOP} confirm=2 short_turn=true");
         }

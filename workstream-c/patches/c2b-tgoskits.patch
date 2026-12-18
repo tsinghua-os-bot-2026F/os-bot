@@ -21,7 +21,7 @@ index acd9755..7697076 100644
 -sg200x-bsp = { git = "https://github.com/yfblock/sg200x-bsp", branch = "oscomp" }
 +sg200x-bsp = { path = "../sg200x-bsp" }
 diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
-index 3ad35b3..4e8713f 100644
+index 3ad35b3..9e8d676 100644
 --- a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
 +++ b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
 @@ -1,7 +1,9 @@
@@ -48,7 +48,7 @@ index 3ad35b3..4e8713f 100644
  
  const IOBLK_G1_USB_VBUS_DET_OFF: usize = 0x020;
  
-@@ -61,6 +63,115 @@ pub const CVI_CAMERA_IOCTL_INIT: u32 = 1;
+@@ -61,6 +63,113 @@ pub const CVI_CAMERA_IOCTL_INIT: u32 = 1;
  pub const CVI_CAMERA_IOCTL_GET_INFO: u32 = 2;
  pub const CVI_CAMERA_IOCTL_GET_FRAME: u32 = 3;
  pub const CVI_CAMERA_IOCTL_GET_YUV_FRAME: u32 = 4;
@@ -101,11 +101,9 @@ index 3ad35b3..4e8713f 100644
 +            self.exposure_100us
 +        };
 +        uvc::UvcImageTuning {
-+            brightness: Some(if self.brightness == 0 {
-+                96
-+            } else {
-+                self.brightness
-+            }),
++            // Zero leaves the camera driver's brightness unchanged. Writing
++            // 96 in automatic exposure mode changed the camera's AE target.
++            brightness: (self.brightness != 0).then_some(self.brightness),
 +            gain: (self.gain != 0).then_some(self.gain),
 +            exposure_time_100us: (self.exp_lock != 0).then_some(exposure),
 +            white_balance_temp_k: (self.wb_lock != 0).then_some(self.wb_temp_k),
@@ -164,7 +162,7 @@ index 3ad35b3..4e8713f 100644
  
  #[repr(C)]
  #[derive(Clone, Copy, Debug, Default)]
-@@ -74,6 +185,9 @@ pub struct CameraInfo {
+@@ -74,6 +183,9 @@ pub struct CameraInfo {
  
  #[derive(Default)]
  struct UsbCameraState {
@@ -174,7 +172,7 @@ index 3ad35b3..4e8713f 100644
      /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
      session: Option<UvcSession>,
      jpu: Option<JpuDecoder>,
-@@ -157,6 +271,25 @@ fn enable_usb_vbus_gpio() {
+@@ -157,6 +269,25 @@ fn enable_usb_vbus_gpio() {
  }
  
  impl UsbCameraState {
@@ -200,7 +198,7 @@ index 3ad35b3..4e8713f 100644
      /// 板级平台初始化（幂等，仅首次执行）。
      fn platform_init_once(&mut self) -> VfsResult<()> {
          if self.platform_inited {
-@@ -204,11 +337,7 @@ impl UsbCameraState {
+@@ -204,11 +335,7 @@ impl UsbCameraState {
          uvc::set_preferred_frame_size(0, 0);
          uvc::set_preferred_frame_interval(333_333);
  
@@ -213,7 +211,7 @@ index 3ad35b3..4e8713f 100644
              Ok(s) => {
                  let sel = s.selection();
                  info!(
-@@ -220,6 +349,7 @@ impl UsbCameraState {
+@@ -220,6 +347,7 @@ impl UsbCameraState {
                      sel.frame_interval,
                      sel.alt_setting,
                  );
@@ -221,7 +219,7 @@ index 3ad35b3..4e8713f 100644
                  self.session = Some(s);
                  Ok(())
              }
-@@ -249,17 +379,21 @@ impl UsbCameraState {
+@@ -249,17 +377,21 @@ impl UsbCameraState {
      fn frame(&mut self) -> VfsResult<&'static [u8]> {
          for attempt in 0..2u32 {
              self.ensure_initialized()?;
@@ -248,7 +246,7 @@ index 3ad35b3..4e8713f 100644
                          warn!(
                              "cvi-camera: invalid frame size={n} (attempt {}); retry",
                              attempt + 1
-@@ -275,6 +409,9 @@ impl UsbCameraState {
+@@ -275,6 +407,9 @@ impl UsbCameraState {
                          attempt + 1
                      );
                      if let Some(mut s) = self.session.take() {
@@ -258,7 +256,7 @@ index 3ad35b3..4e8713f 100644
                          s.teardown();
                      }
                  }
-@@ -289,46 +426,88 @@ impl UsbCameraState {
+@@ -289,46 +424,88 @@ impl UsbCameraState {
              let jpu_v = iomap_usize(JPU_REG_BASE, REG_MMIO_SIZE);
              let top_v = iomap_usize(TOP_BASE, TOP_MMIO_SIZE);
              let vc_v = iomap_usize(VC_REG_BASE, REG_MMIO_SIZE);
@@ -358,7 +356,7 @@ index 3ad35b3..4e8713f 100644
          }
      }
  }
-@@ -350,6 +529,33 @@ impl DeviceOps for CviCamera {
+@@ -350,6 +527,33 @@ impl DeviceOps for CviCamera {
          NodeFlags::NON_CACHEABLE | NodeFlags::STREAM
      }
  
@@ -392,7 +390,7 @@ index 3ad35b3..4e8713f 100644
      fn ioctl(&self, cmd: u32, arg: usize) -> VfsResult<usize> {
          match cmd {
              CVI_CAMERA_IOCTL_INIT => {
-@@ -362,14 +568,29 @@ impl DeviceOps for CviCamera {
+@@ -362,14 +566,29 @@ impl DeviceOps for CviCamera {
                  Ok(0)
              }
              CVI_CAMERA_IOCTL_GET_FRAME => {

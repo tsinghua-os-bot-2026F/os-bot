@@ -1,6 +1,8 @@
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
+index ff71ca8..91896c4 100644
 --- a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
 +++ b/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs
-@@ -22,7 +22,7 @@
+@@ -22,7 +22,7 @@ use sg200x_bsp::{
          host::dwc2,
      },
  };
@@ -9,14 +11,14 @@
  use tock_registers::interfaces::Writeable;
  
  use crate::pseudofs::DeviceOps;
-@@ -65,7 +65,53 @@
+@@ -65,8 +65,52 @@ pub const CVI_CAMERA_IOCTL_INIT: u32 = 1;
  pub const CVI_CAMERA_IOCTL_GET_INFO: u32 = 2;
  pub const CVI_CAMERA_IOCTL_GET_FRAME: u32 = 3;
  pub const CVI_CAMERA_IOCTL_GET_YUV_FRAME: u32 = 4;
 +pub const CVI_CAMERA_IOCTL_SET_EXP_FIX: u32 = 5;
 +pub const CVI_CAMERA_IOCTL_SET_UVC_CTRL: u32 = 6;
  pub const CVI_CAMERA_IOCTL_GET_DIAG: u32 = 7;
-+
+ 
 +#[repr(C)]
 +#[derive(Clone, Copy, Default, bytemuck::AnyBitPattern)]
 +struct CameraUvcCtrl {
@@ -42,11 +44,9 @@
 +            self.exposure_100us
 +        };
 +        uvc::UvcImageTuning {
-+            brightness: Some(if self.brightness == 0 {
-+                96
-+            } else {
-+                self.brightness
-+            }),
++            // Zero leaves the camera driver's brightness unchanged. Writing
++            // 96 in automatic exposure mode changed the camera's AE target.
++            brightness: (self.brightness != 0).then_some(self.brightness),
 +            gain: (self.gain != 0).then_some(self.gain),
 +            exposure_time_100us: (self.exp_lock != 0).then_some(exposure),
 +            white_balance_temp_k: (self.wb_lock != 0).then_some(self.wb_temp_k),
@@ -60,10 +60,11 @@
 +        }
 +    }
 +}
- 
++
  #[repr(C)]
  #[derive(Clone, Copy, Debug, Default)]
-@@ -117,6 +163,7 @@
+ struct CameraDiag {
+@@ -117,6 +161,7 @@ pub struct CameraInfo {
  
  #[derive(Default)]
  struct UsbCameraState {
@@ -71,7 +72,7 @@
      diag: CameraDiag,
      yuv_requests: u64,
      /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
-@@ -203,6 +250,25 @@
+@@ -203,6 +248,25 @@ fn enable_usb_vbus_gpio() {
  }
  
  impl UsbCameraState {
@@ -97,7 +98,7 @@
      /// 板级平台初始化（幂等，仅首次执行）。
      fn platform_init_once(&mut self) -> VfsResult<()> {
          if self.platform_inited {
-@@ -250,11 +316,7 @@
+@@ -250,11 +314,7 @@ impl UsbCameraState {
          uvc::set_preferred_frame_size(0, 0);
          uvc::set_preferred_frame_interval(333_333);
  
@@ -110,7 +111,7 @@
              Ok(s) => {
                  let sel = s.selection();
                  info!(
-@@ -266,6 +328,7 @@
+@@ -266,6 +326,7 @@ impl UsbCameraState {
                      sel.frame_interval,
                      sel.alt_setting,
                  );
@@ -118,7 +119,7 @@
                  self.session = Some(s);
                  Ok(())
              }
-@@ -297,10 +360,12 @@
+@@ -297,10 +358,12 @@ impl UsbCameraState {
              self.ensure_initialized()?;
              let session = self.session.as_mut().ok_or(AxError::BadState)?;
              let res = session.capture_recovering();
@@ -135,7 +136,7 @@
              match res {
                  Ok(jpeg) => {
                      let n = jpeg.len();
-@@ -368,8 +433,11 @@
+@@ -368,8 +431,11 @@ impl UsbCameraState {
  impl CviCamera {
      pub fn new() -> Self {
          Self {
@@ -148,7 +149,7 @@
          }
      }
  }
-@@ -421,6 +489,18 @@
+@@ -421,6 +487,18 @@ impl DeviceOps for CviCamera {
                  }
                  result
              }

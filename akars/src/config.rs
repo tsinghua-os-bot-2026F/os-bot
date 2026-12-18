@@ -78,6 +78,8 @@ pub struct ChassisConfig {
     /// `lock_exposure = true` 且未指定全手动曝光/白平衡时，锁定前丢弃的自动收敛预热帧数。
     pub cam_warmup_frames: u8,
     pub camera_mmap: bool,
+    /// 是否启用 384x224 远球第二视窗复检。
+    pub far_ball_review: bool,
     /// 编码器真实速度运动学制动减速度 (mm/s²), 0 = 关闭 (退回面积前瞻)。
     pub brake_decel_mm_s2: f32,
     /// 编码器判定车身已物理停稳的速度门限 (mm/s)。
@@ -163,6 +165,7 @@ impl Default for ChassisConfig {
             cam_auto_wb: false,
             cam_warmup_frames: 3,
             camera_mmap: false,
+            far_ball_review: false,
             brake_decel_mm_s2: 0.0,
             stop_v_mm_s: 35.0,
             arena_map: false,
@@ -213,6 +216,8 @@ pub struct GrabConfig {
     /// “太近了、先后退”的面积阈值,须大于 grab_area;相等时每次抓取起手都会
     /// 先退再复判(退到带内才盲转),实际抓取距离由复判而不是盲退时长决定。
     pub grab_area_max: f32,
+    /// Target width at 640 pixels. Zero keeps area-only pickup.
+    pub settled_width_px: i32,
     /// 抓取前盲转微调的次数(补偿爪子偏心); 0 = 跳过盲转(配合 grab_offset_px 闭环对准)。
     pub grab_offset_px: i32,
     pub grab_turn_count: i32,
@@ -259,6 +264,7 @@ impl Default for GrabConfig {
             settled_pickup: false,
             grab_area: GRAB_AREA,
             grab_area_max: GRAB_AREA_MAX,
+            settled_width_px: 0,
             grab_offset_px: 0,
             grab_turn_count: GRAB_TURN_COUNT,
             clip_width_ranging: false,
@@ -654,6 +660,8 @@ pub struct CameraGeometry {
     pub bucket_height_mm: f32,
     pub deposit_rim_mm: f32,
     pub claw_mask: [f32; 4],
+    /// 地面投影允许的最小向下余弦。
+    pub ground_min_down: f32,
 }
 
 impl Default for CameraGeometry {
@@ -678,6 +686,7 @@ impl Default for CameraGeometry {
             bucket_height_mm: 250.,
             deposit_rim_mm: 160.,
             claw_mask: [0.28, 0.0, 0.72, 1.0],
+            ground_min_down: 0.015,
         }
     }
 }
@@ -895,6 +904,7 @@ impl Config {
                     && self.grab.grab_turn_count == 0
                     && (0.15..=0.65).contains(&self.grab.grab_area)
                     && (self.grab.grab_area + 0.04..=0.85).contains(&self.grab.grab_area_max)
+                    && matches!(self.grab.settled_width_px, 0 | 300..=320)
                     && (1..=20).contains(&self.grab.settle_stable_px)
                     && (50..=500).contains(&self.grab.grab_confirm_ms)
                     && (40..=200).contains(&self.grab.grab_backoff_ms)
@@ -1260,6 +1270,45 @@ mod tests {
                 values["bucket"]["transport_verify_ms"].as_integer(),
                 Some([0, 450, 450][index])
             );
+        }
+    }
+
+    #[test]
+    fn final_p0_p1_p2_profiles_match_field_iteration() {
+        let profiles = [
+            include_str!("../profiles/06-p0.toml"),
+            include_str!("../profiles/07-p1.toml"),
+            include_str!("../profiles/08-p2.toml"),
+        ];
+        for (index, text) in profiles.into_iter().enumerate() {
+            let cfg: Config = toml::from_str(text).unwrap();
+            assert!(cfg.mapping_valid(), "profile {index} failed mapping validation");
+            assert!(!cfg.chassis.lock_exposure);
+            assert_eq!(cfg.chassis.cam_exposure_100us, 0);
+            assert_eq!(cfg.grab.settled_width_px, 316);
+            assert!(cfg.chassis.far_ball_review);
+            assert_eq!(cfg.chassis.chase_speed_far, 85);
+            assert_eq!(cfg.bucket.approach_speed, 85);
+            assert_eq!(cfg.chassis.brake_lookahead_ms, 100);
+            assert_eq!(cfg.camera.ground_min_down, 0.010);
+            match index {
+                0 => {
+                    assert!(!cfg.chassis.multi_ball);
+                    assert_eq!(cfg.planner.ball_strategy, super::Strategy::Nearest);
+                }
+                1 => {
+                    assert!(cfg.chassis.multi_ball);
+                    assert_eq!(cfg.planner.ball_strategy, super::Strategy::Global);
+                    assert_eq!(cfg.planner.bucket_strategy, super::Strategy::Global);
+                    assert!(!cfg.dual_bucket());
+                }
+                2 => {
+                    assert!(cfg.chassis.multi_ball);
+                    assert!(cfg.dual_bucket());
+                    assert_eq!(cfg.world_map.max_buckets, 2);
+                }
+                _ => unreachable!(),
+            }
         }
     }
     use super::{get, BucketColor, BucketConfig, Config, GrabTurnDirection};
