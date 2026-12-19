@@ -22,6 +22,7 @@ AUTOTEST_BUILDS = {
     "jpu-v3": ("chenlongos-camera-autotest-v3.img", "starryos-sd-export-jpu-v3.uimg"),
     "jpu-v3-r2": ("chenlongos-camera-autotest-v3-r2.img", "starryos-sd-export-jpu-v3-r2.uimg"),
     "jpu-v3-r3": ("chenlongos-camera-autotest-v3-r3.img", "starryos-sd-export-jpu-v3-r3.uimg"),
+    "jpu-v3-r4": ("chenlongos-camera-autotest-v3-r4.img", "starryos-sd-export-jpu-v3-r4.uimg"),
 }
 EXPECTED_SHA = "fa6af9e723714eda1065e06be6feff5455d02f45f9b90f082987564723098640"
 KERNELS = {

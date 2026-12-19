@@ -1,0 +1,122 @@
+2026-12-13  main fe27bd7 + local working tree
+Application host tests before and after
+test result: ok. 186 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.72s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test race_trace::tests::trace_flushes_and_preserves_previous_run ... ok
+test robot::tests::field_offsets_turn_in_place_and_never_bypass_grab_confirmation ... ok
+test robot::tests::near_pivot_brakes_for_one_measurement_on_convergence_or_overshoot ... ok
+test robot::tests::synchronous_and_background_frames_include_capture_time_in_the_deadline ... ok
+test result: ok. 189 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.73s
+test tests::soak_tail_counts_slow_errors_and_preserves_chronological_windows ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Clippy --locked --offline --all-targets --no-deps -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.80s
+Kernel host, MMIO, storage, r4
+host
+Ran 15 tests in 0.103s
+OK
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+mmio
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+storage
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 82 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.00s
+e2fsck replayed the two rsext4 blocks, including the escaped payload.
+r4
+r4 ABI: CameraDiag fields match, ioctl 7 and TCFLSH implemented
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Archived physical runs
+[profile-baseline] baseline-v2-RUN0001
+  warmup_errors=0 warmup_timeouts=0
+  first_pass_success=1022/1024 (99.8047%) success=1022/1024 (99.8047%) failed=2 longest_failure_burst=1
+  jpu_timeouts=2 retries=0 recovered=0 jpu_gt_1s=2
+  success_p50_ms=60.328640 success_p95_ms=60.436680 success_p99_ms=60.467000 success_max_ms=60.648400 all_mean_ms=64.228997 all_max_ms=2055.433200 over_100ms=2 over_250ms=2
+  baseline-v2-RUN0001 attempt=657 latency_ms=2055.433200 errno=5
+  baseline-v2-RUN0001 attempt=736 latency_ms=2055.228080 errno=5
+[jpu-v3-r2] jpu-v3-r2-RUN0001, jpu-v3-r2-RUN0002
+  warmup_errors=0 warmup_timeouts=0
+  first_pass_success=2048/2048 (100.0000%) success=2048/2048 (100.0000%) failed=0 longest_failure_burst=0
+  jpu_timeouts=0 retries=0 recovered=0 jpu_gt_1s=0
+  success_p50_ms=60.328200 success_p95_ms=60.445360 success_p99_ms=60.483280 success_max_ms=60.806960 all_mean_ms=60.336707 all_max_ms=60.806960 over_100ms=0 over_250ms=0
+  timeouts_per_jpeg aligned_256=0/11 (0.0000%) unaligned=0/2037 (0.0000%)
+  mean_jpeg_bytes=22222.6 same_fid_starts=0 uvc_error_packets=0
+[jpu-v3-r3] jpu-v3-r3-RUN0001
+  warmup_errors=0 warmup_timeouts=0
+  first_pass_success=1024/1024 (100.0000%) success=1024/1024 (100.0000%) failed=0 longest_failure_burst=0
+  jpu_timeouts=0 retries=0 recovered=0 jpu_gt_1s=0
+  success_p50_ms=60.330400 success_p95_ms=60.431160 success_p99_ms=60.464080 success_max_ms=60.663160 all_mean_ms=60.338264 all_max_ms=60.663160 over_100ms=0 over_250ms=0
+  timeouts_per_jpeg aligned_256=0/1 (0.0000%) unaligned=0/1023 (0.0000%)
+  mean_jpeg_bytes=33737.9 same_fid_starts=0 uvc_error_packets=0
+One-vCPU synthetic frame delivery and sleep
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=45260 lag95_us=49917 request95_us=110284
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=390 lag95_us=755 request95_us=61143
+HANDOFF busy=false yield=false n=48 skipped=0 lag50_us=358 lag95_us=511 request95_us=61250
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=388 lag95_us=573 request95_us=60960
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=44787 lag95_us=49963 request95_us=110343
+TIMER busy=true yield=false n=48 sleep50_us=41002 sleep95_us=49485
+TIMER busy=true yield=true n=48 sleep50_us=41450 sleep95_us=48571
+TIMER busy=false yield=false n=48 sleep50_us=8273 sleep95_us=8452
+Board image verification
+verified 09d9f39d909f649e056b90f07c335f85f307171e5fb5b5804b5403c1c7808d91 100755 2325320 /root/akars
+verified bf0bcd243d452cc28d63a7c7386604274e70f8e57e900f5ced2073c9d55682d3 100644 3779 /root/akars.toml
+verified 72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d 100644 3540016 /root/yolov8n_tennis_v4.cvimodel
+verified 968cd7c6058189ea2977b45fe1715cc40f0f10bbb75a535000a82215f5df225d 100755 5527768 /root/AKA-00/aka-capp
+verified 21860157769938aa98b8d3752d1c33429378825f14df8e9eed2ce4101821b243 100755 922 /etc/init.d/starry-akars
+verified d692367aa2a603bd9c001c4c54e2a45768c01a5da61478db1ae1717c2379f7db 100755 5226 /usr/bin/starry-run-case-tests
+verified 24330b78a6a1af178b4250a8d25effdd341a3708de80ee38891fae9cb5c005d7 100755 42976 /root/camera-export
+verified 2f4dd82a38f7113b8c9877991d5571292dd4310614120fc0965fa747a5544807 100755 1308 /root/save-run.sh
+verified ab5d1caa920a6bc8e94a322b63b5fee4e8ad798097c9feefa7de4efcfbde91b3 100755 58 /root/run.sh
+verified d6a887226a4989e3d1efdf000f6e589f8319d4acc99ee727dbe65a1447f112fd 100755 2538 /etc/init.d/chenlongos-akars
+verified 9d4d49dcaf2a47f6b91cbd4c3af8ecf996f24751b18938c336c45460f61c7e0c 100644 260 /root/payload.sha256
+PASS field 7a4cd22dff445b05114e4bdfedeb0acdefea74318a9aad54cd03bc174af6f69d chenlongos-jpu-v3-r4-akars-field.img
+QEMU real executable, temporary generic musl, no devices
+rootfs: 376/25600 files (0.5% non-contiguous), 14918/25600 blocks
+[selfcheck] RESULT: 4 FAILURE(S)
+mode=standard
+result=FAILED
+hash_exit=0
+check_exit=1
+soak_exit=SKIPPED
+vision_exit=SKIPPED
+snapshot_exit=0
+[selfcheck] RESULT: 4 FAILURE(S)
+mode=standard
+result=FAILED
+hash_exit=0
+check_exit=1
+soak_exit=SKIPPED
+vision_exit=SKIPPED
+snapshot_exit=0
+rootfs: 378/25600 files (0.5% non-contiguous), 14920/25600 blocks
+PASS: QEMU generic musl only. Two no-device failures reported and archived.
+QEMU test fixture, synthetic command outputs and no actual soak
+mode=standard
+result=PASSED
+fixture_seconds=60
+mode=long
+result=PASSED
+fixture_seconds=600
+mode=static
+result=CAPTURED
+SIGNAL-OK 1
+SIGNAL-OK 2
+SIGNAL-OK 3
+fsck.fat 4.2 (2021-01-31)
+/tmp/tmp.wh2YcVwXpu/boot.fat: 81 files, 27297/120958 clusters
+PASS: field fixture only. No real sensor, driving or timing measurements.

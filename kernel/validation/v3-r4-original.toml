@@ -1,0 +1,160 @@
+# Round 4 Tier 1 — Safe Baseline (默认写入板端 /root/akars.toml)
+#
+# 用途: 首次刷卡、架空轮子干跑、以及首次落地回归验证。
+# 保留原车全部物理标定(电机 speed_scale=50、红桶、舵机角度、传统机械臂时序与盲转),
+# 仅开启零风险底层加速与安全加固(latest_frame / async_tpu / SWAR+LUT 桶检测 / 高光空洞补偿 / 近桶紧死区 / 归位倒退并行)。
+# 硬件自检 (`akars selfcheck /root/active.cvimodel`) 通过后，执行 `/root/switch-mode.sh prelim384`
+# 或 `/root/switch-mode.sh finals384` 一键切入竞速档与高速模型。
+
+[chassis]
+vel_pi_kp = 0.0
+vel_pi_ki = 0.0
+target_v_far_mm_s = 0.0
+target_v_near_mm_s = 0.0
+reverse_brake_ms = 0
+reverse_brake_speed = 0
+reverse_brake_min_v_mm_s = 280.0
+latest_frame = true
+async_tpu = true
+lock_exposure = false
+smooth_approach = false
+multi_ball = false
+arena_map = false
+pd_kp = 0.0
+pd_kd = 0.0
+brake_lookahead_ms = 0
+brake_decel_mm_s2 = 0.0
+stop_v_mm_s = 35.0
+use_encoder_odom = false
+wheel_diameter_mm = 62.0
+wheel_base_mm = 160.0
+encoder_left_sign = 1
+encoder_right_sign = 1
+stall_timeout_ms = 0
+explore_sweep_ms = 0
+explore_drive_ms = 550
+reference_frame_width = 640.0
+center_margin = 35
+margin_proximity_gain = 0.0
+lane_break_px = 18
+turn_pulse_speed = 30
+turn_pulse_speed_diff = 10
+turn_pulse_gain_ms = 400.0
+turn_pulse_min_ms = 55
+turn_pulse_max_ms = 500
+correct_settle_ms = 100
+brake_travel_margin = 2.0
+proximity_damp_min = 0.35
+turn_inplace_area = 0.20
+chase_far_area = 0.030
+chase_mid_area = 0.12
+chase_speed_far = 35
+chase_speed_mid = 27
+chase_speed_near = 22
+idle_speed = 30
+backward_speed = 35
+turn_reverse = false
+
+[grab]
+grab_area = 0.39
+grab_area_max = 0.46
+grab_offset_px = 0
+grab_turn_count = 2
+grab_turn_speed = 35
+grab_turn_direction = "left"
+clip_width_ranging = false
+settle_stable_px = 0
+cooldown_sec = 15
+backoff_dist_mm = 0.0
+miss_backoff_ms = 0
+area_filter_alpha = 0.4
+grab_hysteresis_frac = 0.1
+grab_confirm_ms = 200
+lost_grace_frames = 8
+grab_backoff_ms = 200
+grab_turn_ms = 250
+grab_turn_gap_ms = 100
+grab_close_ms = 200
+grab_release_ms = 100
+grab_home_ms = 100
+
+[bucket]
+vision_mode = "hsv"
+yolo_conf = 0.45
+yolo_handoff_area = 0.55
+yolo_color_verify = false
+yolo_min_color_ratio = 0.12
+instant_stop_release = false
+min_brake_ms = 60
+prior_turn_deg = 0.0
+prior_turn_speed = 0
+prior_decel_deg = 30.0
+transport_verify_ms = 0
+bucket_color = "red"
+chase_bucket = true
+initial_search_dir = "right"
+hint_interval_frames = 4
+bucket_cx_offset_px = 0
+min_fill_ratio = 0.25
+min_cy_frac = 0.20
+adaptive_dead_zone = true
+parallel_deposit_home = true
+deposit_backoff_dist_mm = 0.0
+specular_hole_fill = true
+fast_confirm_area = 0.0
+instant_brake_confirm = false
+min_area_fullres = 1000
+confirm_frames = 3
+lost_frames = 10
+search_speed = 30
+approach_speed = 35
+brake_speed = 25
+area_brake = 0.50
+area_deposit = 0.90
+k_turn = 20.0
+max_bias = 8
+center_dead_zone = 15
+brake_ms = 350
+deposit_ms = 500
+home_ms = 100
+deposit_backoff_ms = 1200
+
+[arm]
+brake_lower_finish_area = 0.0
+clamp_early_poll_ms = 0
+clamp_early_interval_ms = 25
+clamp_stall_delta_pulse = 12
+grab_verify = true
+grab_close_tolerance_deg = 15.0
+id2_angle_open = 140.0
+id2_angle_close = 40.0
+angle_max = 270.0
+pulse_min = 500
+pulse_max = 2500
+servo0_ready = 150.0
+servo1_ready = 20.0
+servo0_grab = 230.0
+servo1_grab = 85.0
+servo0_lift = 150.0
+servo1_lift = 95.0
+servo0_pre_lower = -1.0
+servo1_pre_lower = -1.0
+pre_lower_area = 0.0
+pre_lower_finish_ms = 160
+pre_lower_settle_ms = 200
+verify_after_close = false
+lift_turn_delay_ms = 0
+grab_move_time_ms = 1000
+lower_time_ms = 0
+close_time_ms = 0
+lift_time_ms = 0
+release_time_ms = 0
+grab_settle_pre_close_ms = 1500
+grab_settle_close_ms = 1000
+grab_settle_lift_ms = 1200
+
+[motor]
+speed_scale = 50
+min_speed = 22
+ppr = 4680
+pwm_freq = 20000

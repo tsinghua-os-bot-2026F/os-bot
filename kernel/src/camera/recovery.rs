@@ -20,11 +20,27 @@ impl UsbCameraState {
             let decoded = jpu.decode_timed(jpeg, monotonic_time);
             sample.finish(Stage::JpuDecode);
             let error = match decoded {
-                Ok(frame) => return Ok(frame.yuv_data),
+                Ok(frame) => {
+                    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+                    if self.reported_size.is_some_and(|size| size != (frame.width, frame.height))
+                        || frame.yuv_data.len() != (frame.width * frame.height * 2) as usize
+                    {
+                        self.diag.invalid_frames = self.diag.invalid_frames.saturating_add(1);
+                        return Err(AxError::Io);
+                    }
+                    return Ok(frame.yuv_data);
+                }
                 Err(e) => e,
             };
 
             let reset_pending = jpu.reset_pending();
+            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+            {
+                self.diag.invalid_frames = self.diag.invalid_frames.saturating_add(1);
+                if matches!(error, DecodeError::Timeout { .. } | DecodeError::Hardware(_)) {
+                    self.diag.jpu_resets = self.diag.jpu_resets.saturating_add(1);
+                }
+            }
             if let DecodeError::Timeout {
                 status,
                 polls,

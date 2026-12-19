@@ -56,7 +56,7 @@ class CameraBoardTests(unittest.TestCase):
 
     def test_scale_and_detection(self):
         self.assertAlmostEqual(fit.settings(99, 55)["square_mm"], 19.8)
-        for a, b in [(92, 55), (100, 35), (100, float("nan"))]:
+        for a, b in [(84, 55), (100, 35), (100, float("nan"))]:
             with self.assertRaises(ValueError):
                 fit.settings(a, b)
         self.assertIsNone(fit.detect(self.image))

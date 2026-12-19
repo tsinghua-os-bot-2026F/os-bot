@@ -48,6 +48,10 @@ enum AxError {
 }
 type VfsResult<T> = Result<T, AxError>;
 struct Frame {
+    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+    width: u32,
+    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+    height: u32,
     yuv_data: &'static [u8],
 }
 struct JpuDecoder {
@@ -63,13 +67,23 @@ impl JpuDecoder {
         self.outcomes
             .pop_front()
             .expect("unexpected extra decode")?;
-        Ok(Frame { yuv_data: jpeg })
+        Ok(Frame {
+            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+            width: 64,
+            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+            height: 32,
+            yuv_data: &jpeg[..4096],
+        })
     }
     fn reset_pending(&self) -> bool {
         self.pending
     }
 }
 struct UsbCameraState {
+    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+    diag: profile::CameraDiag,
+    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+    reported_size: Option<(u32, u32)>,
     jpu: Option<JpuDecoder>,
     yuv_requests: u64,
     captures: usize,
@@ -82,6 +96,10 @@ impl UsbCameraState {
                 outcomes: outcomes.into(),
                 pending: false,
             }),
+            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+            diag: profile::CameraDiag::default(),
+            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+            reported_size: Some((64, 32)),
             yuv_requests: 0,
             captures: 0,
             disconnect: false,
@@ -114,11 +132,22 @@ fn returns_only_the_fresh_frame_and_counts_one_request() {
     let mut sample = FrameSample::new();
     sample.finish(Stage::Lock);
     let frame = camera.yuv_frame(&mut sample).unwrap();
-    assert_eq!(frame, &[2; 4123]);
+    assert_eq!(frame, &[2; 4096]);
     assert!(sample.retried);
     assert_eq!((camera.captures, camera.yuv_requests), (2, 1));
     sample.finish(Stage::CopyOut);
     sample.finish(Stage::Total);
+    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+    {
+        camera.diag.delivered(&sample, 27);
+        assert_eq!(camera.diag.jpu_resets, 1);
+        assert_eq!(camera.diag.invalid_frames, 1);
+        assert_eq!(camera.diag.last_uvc_us, 2000);
+        assert_eq!(camera.diag.last_jpu_us, 4000);
+        assert_eq!(camera.diag.last_copy_us, 1000);
+        assert_eq!(camera.diag.last_wait_uframes, 27);
+        assert_eq!(camera.diag.frames_ok, 1);
+    }
     let mut profile = FrameProfile::default();
     assert!(profile.record(sample, true).is_none());
     for _ in 1..256 {
@@ -127,6 +156,16 @@ fn returns_only_the_fresh_frame_and_counts_one_request() {
         }
     }
 }
+#[test]
+#[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+fn changed_dimensions_with_same_size_do_not_reach_copyout() {
+    let mut camera = UsbCameraState::new([Ok(())]);
+    camera.reported_size = Some((32, 64));
+    assert_eq!(camera.yuv_frame(&mut FrameSample::new()), Err(AxError::Io));
+    assert_eq!(camera.diag.invalid_frames, 1);
+    assert_eq!(camera.diag.frames_ok, 0);
+}
+
 #[test]
 fn second_starvation_returns_io() {
     let mut camera = UsbCameraState::new([timeout(true), timeout(true)]);

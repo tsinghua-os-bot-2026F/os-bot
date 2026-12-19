@@ -478,6 +478,13 @@ impl BucketVision {
                         return false;
                     }
                 }
+                if cfg.min_aspect_ratio > 0.0 {
+                    let w_full = (item.w * layout.sx).max(1) as f32;
+                    let h_full = (item.h * eff_sy).max(1) as f32;
+                    if w_full / h_full < cfg.min_aspect_ratio {
+                        return false;
+                    }
+                }
                 if let Some((anchor_cx, max_dx)) = anchor_gate {
                     let cx = (item.x + item.w / 2) * layout.sx;
                     if (cx - anchor_cx).abs() > max_dx {
@@ -1580,6 +1587,13 @@ impl BucketTrack {
         self.previous.map(|r| r.area_ratio)
     }
 
+    /// Force transition from Braking into DepositRelease during multi-ball StopUnconfirmed recovery.
+    pub(crate) fn force_deposit_release(&mut self, now: Instant, cfg: &config::BucketConfig) {
+        self.phase = BucketPhase::DepositRelease {
+            until: now + Duration::from_millis(cfg.deposit_ms),
+        };
+    }
+
     #[cfg(test)]
     pub(crate) fn force_approaching(&mut self, area_ratio: f32) {
         self.phase = BucketPhase::Approaching;
@@ -2003,15 +2017,34 @@ impl BucketTrack {
                         cfg,
                     )
                 });
+                let hyst = cfg.braking_hysteresis;
+                let near_area = if hyst { 0.82 } else { 0.85 };
                 let near = current.is_some_and(|r| {
                     let dead = near_align_dead_zone(cfg, r.w);
-                    r.area_ratio >= cfg.area_deposit * 0.85
-                        && (r.cx - center).abs() <= dead.saturating_mul(2)
+                    let mul = if hyst { 3 } else { 2 };
+                    r.area_ratio >= cfg.area_deposit * near_area
+                        && (r.cx - center).abs() <= dead.saturating_mul(mul)
                 });
                 let ready = current.is_some_and(|r| {
                     let dead = near_align_dead_zone(cfg, r.w);
                     r.area_ratio >= cfg.area_deposit && (r.cx - center).abs() <= dead
                 });
+                if hyst
+                    && near
+                    && !ready
+                    && now >= until
+                    && elapsed < Duration::from_millis(1200)
+                {
+                    if let Some(r) = current {
+                        let align_off = r.cx - center;
+                        let turn_spd = near_align_turn_speed(cfg, align_off.abs(), width);
+                        let turn = align_off.signum() * turn_polarity() * turn_spd;
+                        motor.drive(turn, -turn);
+                        self.previous = Some(r);
+                        self.lost = 0;
+                        return BucketOutcome::Busy;
+                    }
+                }
                 if !near || (now >= until && !ready) {
                     self.lost = self.lost.saturating_add(1);
                     motor.brake();
@@ -2194,12 +2227,23 @@ impl BucketTrack {
                         } else {
                             self.confirm = 0;
                             self.aligning_since = None;
-                            let (l, rr) = bucket_approach_command(
-                                r.area_ratio,
-                                r.cx - offset,
-                                width / 2,
-                                turn_polarity(),
-                            );
+                            let align_off = r.cx - offset;
+                            let dead = near_align_dead_zone(cfg, r.w);
+                            let (l, rr) = if config::get().grab.settled_pickup
+                                && r.area_ratio >= cfg.area_deposit * 0.85
+                                && align_off.abs() > dead
+                            {
+                                let turn_spd = near_align_turn_speed(cfg, align_off.abs(), width);
+                                let turn = align_off.signum() * turn_polarity() * turn_spd;
+                                (turn, -turn)
+                            } else {
+                                bucket_approach_command(
+                                    r.area_ratio,
+                                    align_off,
+                                    width / 2,
+                                    turn_polarity(),
+                                )
+                            };
                             motor.drive(l, rr);
                             if bucket_log() {
                                 eprintln!(
@@ -2667,6 +2711,126 @@ mod tests {
         assert_eq!(track.find_speed(&cfg, Some(0.)), 75);
         cfg.search_speed = 0;
         assert_eq!(track.find_speed(&cfg, None), 0);
+    }
+    #[test]
+    fn braking_hysteresis_pivots_in_place_instead_of_dropping_to_approaching() {
+        use crate::commands::{take, Event};
+        let now = Instant::now();
+        let mut cfg = config::BucketConfig {
+            area_deposit: 0.80,
+            center_dead_zone: 40,
+            brake_ms: 100,
+            instant_stop_release: true,
+            min_brake_ms: 60,
+            braking_hysteresis: true,
+            ..hybrid_cfg()
+        };
+        cfg.k_turn = 2.0;
+        let full = bucket_frame(); // area_ratio ~ 1.0, centered at cx=320
+        let mut rig = Rig::new();
+        rig.track.phase = BucketPhase::Braking {
+            started: now,
+            until: now + Duration::from_millis(100),
+        };
+        // Wait until brake finishes at 120ms, still stopped, with area jittered to 0.70 (< 0.80, >= 0.82 * 0.80 = 0.656).
+        let jitter_box = BucketResult {
+            x: 215,
+            y: 120,
+            w: 210,
+            h: 340,
+            cx: 320,
+            cy: 290,
+            area_ratio: 0.70,
+        };
+        rig.track.bind_frame(Some(jitter_box));
+        take();
+        step_feedback(&mut rig, &full, &cfg, now + Duration::from_millis(120), true, None);
+        // Must stay in Braking (not drop back to Approaching, and not release yet).
+        assert!(matches!(rig.track.phase(), BucketPhase::Braking { .. }));
+        // Next frame: still >= 0.656 but shifted off-center by 60px (> 40px deadzone) -> must pivot in place (left == -right).
+        let off_box = BucketResult {
+            cx: 380,
+            ..jitter_box
+        };
+        rig.track.bind_frame(Some(off_box));
+        take();
+        step_feedback(&mut rig, &full, &cfg, now + Duration::from_millis(160), false, None);
+        assert!(matches!(rig.track.phase(), BucketPhase::Braking { .. }));
+        let cmds = take();
+        let mut speeds: Vec<i16> = cmds
+            .iter()
+            .filter_map(|e| match e {
+                Event::Motor(_, p) if p.len() == 3 => Some(i16::from_be_bytes([p[1], p[2]])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(speeds.len(), 2, "expected paired wheel speeds, got {cmds:?}");
+        let r = speeds.pop().unwrap();
+        let l = speeds.pop().unwrap();
+        assert!(l != 0 && l == -r, "expected pure pivot, got ({l}, {r})");
+        // Once area recovers to >= 0.80 and centered + stopped -> release!
+        let good_box = BucketResult {
+            area_ratio: 0.84,
+            cx: 320,
+            ..jitter_box
+        };
+        rig.track.bind_frame(Some(good_box));
+        step_feedback(&mut rig, &full, &cfg, now + Duration::from_millis(200), true, None);
+        assert!(matches!(rig.track.phase(), BucketPhase::DepositRelease { .. }));
+        // Also verify Approaching pivots in place when settled_pickup && area >= 0.85 * area_deposit && off-center.
+        let mut full_cfg = config::Config::default();
+        full_cfg.grab.settled_pickup = true;
+        full_cfg.bucket = cfg;
+        config::with_test_config(full_cfg, || {
+            let mut rig2 = Rig::new();
+            rig2.track.phase = BucketPhase::Approaching;
+            rig2.track.bind_frame(Some(BucketResult {
+                x: 240,
+                y: 100,
+                w: 220,
+                h: 340,
+                cx: 420,
+                cy: 270,
+                area_ratio: 0.72, // >= 0.85 * 0.80 = 0.68
+            }));
+            take();
+            step_feedback(&mut rig2, &full, &full_cfg.bucket, now, true, None);
+            assert_eq!(rig2.track.phase(), BucketPhase::Approaching);
+            let cmds2 = take();
+            let mut speeds2: Vec<i16> = cmds2
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Motor(_, p) if p.len() == 3 => Some(i16::from_be_bytes([p[1], p[2]])),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(speeds2.len(), 2, "expected paired wheel speeds, got {cmds2:?}");
+            let r2 = speeds2.pop().unwrap();
+            let l2 = speeds2.pop().unwrap();
+            assert!(l2 != 0 && l2 == -r2, "expected pure pivot near rim, got ({l2}, {r2})");
+        });
+    }
+    #[test]
+    fn min_aspect_ratio_rejects_tall_narrow_vertical_strip() {
+        // Tall narrow vertical strip (40x300 -> w/h = 0.133) should be rejected when min_aspect_ratio = 0.55,
+        // while a roughly square bucket (200x200 -> w/h = 1.0) passes.
+        let strip = synthetic(640, 480, PlanarFormat::I420, &[(120, 80, 40, 300)]);
+        let square = synthetic(640, 480, PlanarFormat::I420, &[(200, 140, 200, 200)]);
+        let mut cfg = config::BucketConfig {
+            bucket_color: config::BucketColor::Blue,
+            min_area_fullres: 100,
+            min_aspect_ratio: 0.0,
+            ..Default::default()
+        };
+        let mut vision = BucketVision::default();
+        let mut found = Vec::new();
+        vision.detect_all(view(&strip), &cfg, &mut found);
+        assert_eq!(found.len(), 1);
+        cfg.min_aspect_ratio = 0.55;
+        vision.detect_all(view(&strip), &cfg, &mut found);
+        assert!(found.is_empty());
+        vision.detect_all(view(&square), &cfg, &mut found);
+        assert_eq!(found.len(), 1);
     }
     use super::*;
     use crate::arm::Arm;

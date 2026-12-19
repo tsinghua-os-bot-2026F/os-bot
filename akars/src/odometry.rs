@@ -242,6 +242,21 @@ impl Odometry {
             heading: self.theta_rad,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_state(
+        &mut self,
+        theta_rad: f32,
+        v_mm_s: f32,
+        omega_rad_s: f32,
+        now: Instant,
+    ) {
+        self.theta_rad = theta_rad;
+        self.v_mm_s = v_mm_s;
+        self.omega_rad_s = omega_rad_s;
+        self.vel_time = Some(now);
+        self.last_enc.get_or_insert((0, 0));
+    }
     /// Integrate raw encoder counts `(left_ticks, right_ticks)` at `Instant::now()`.
     pub fn update(
         &mut self,

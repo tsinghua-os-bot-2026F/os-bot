@@ -2,7 +2,27 @@
 
 2026-12-13 · AKA-00 / SG2002 · StarryOS · `jpu-v3`、`jpu-v3-r2`、`jpu-v3-r3`
 
-[r3 内核和测试卡](../validation/v3-r3.md) 已完成离线验证。r3 沿用 r2 的采集和解码策略，改动集中在 DMA 和文件系统。上板记录请按 `variant=jpu-v3-r3` 单独归档。
+r4 已有独立的 [akars 自检与自动运行镜像](../validation/v3-r4.md)。自检日志保存到 BOOT 的 `AKRxxxx` 目录。相机专项测试仍使用 `RUNxxxx` 目录，打包参数为 `--autotest jpu-v3-r4`。请单独归档实车结果。
+
+## v3-r3 首轮实车结果 · 2026-12-13 归档
+
+**r3 首轮正式取帧 1024 次全部首次成功，吞吐与 r2 持平。** [启动标记](results/jpu-v3-r3-RUN0001/START.TXT) 和五个内核统计窗口均为 `jpu-v3-r3`，卡上的 `starryos.uimg` 与 [r3 测试内核哈希](../validation/v3-r3.sha256) 一致。[测试结果](results/jpu-v3-r3-RUN0001/TEST.TXT) 显示预热 256 次无错误。[导出状态](results/jpu-v3-r3-RUN0001/READY.TXT) 为 `COMPLETE`，五项退出码均为 0，卡上七个文件均已按 SHA-256 核对。
+
+| 正式取帧指标 | r2 两轮合并 | [r3 首轮](results/jpu-v3-r3-RUN0001/FRAMES.CSV) |
+|---|---:|---:|
+| 首次成功 | 2048/2048 | 1024/1024 |
+| JPU 超时 / 重取 / 超过 100 ms | 0 / 0 / 0 | 0 / 0 / 0 |
+| 平均耗时（ms） | 60.336707 | 60.338264 |
+| P50 / P95 / P99（ms） | 60.328 / 60.445 / 60.483 | 60.330 / 60.431 / 60.464 |
+| 最大耗时（ms） | 60.807 | 60.663 |
+| 按正式窗口计算的吞吐（帧/秒） | 16.56 | 16.56 |
+| 平均 JPEG 字节数 | 22222.6 | 33737.9 |
+
+r3 正式窗口为 61.834605 秒，每次返回 460800 字节。最慢为第 719 次。均值比 r2 高 1.56 微秒，P95 低 14.2 微秒。两组样本量和拍摄条件不同，单轮结果支持本次未见明显性能退化，无法据此判定提速。
+
+[内核分段统计](results/jpu-v3-r3-RUN0001/KERNEL.LOG) 显示，正式窗口的 UVC 采集全部在 (50, 66] ms，JPU 解码全部在 (1, 2] ms，输出拷贝全部在 1 ms 内。平均 JPEG 大小增加约 51.8%，采集仍占用绝大部分时间。没有同 FID 重新拼帧、UVC ERR 包或复位未确认。正式窗口中只有 1 份 JPEG 长度为 256 字节的整数倍，未触发超时恢复。
+
+[相机日志](results/jpu-v3-r3-RUN0001/CAMERA.LOG) 记录了与 r2 相同的 640×360 MJPEG、alt=6、944 字节协商负载，以及亮度设置和对比度读取失败。此次未采集图像内容，无法判断曝光、重帧或抓取表现。存储相关证据与检查限制见 [r3 验证记录](../validation/v3-r3.md)。
 
 ## v3-r2 两轮实车结果 · 2026-12-13 归档
 
@@ -106,7 +126,7 @@ v3 的 `timeouts_per_jpeg` 分别计算长度对齐和未对齐 256 字节的超
 
 ## 数据与验证
 
-[统计脚本](compare-runs.py) 在 [汇总表](results/comparison.csv) 中保留每轮数据，同时生成 [失败明细](results/failures.csv) 和 [JPU 超时事件](results/jpu-timeouts.csv)。[原始数据校验表](../validation/board.sha256) 覆盖 v1、三轮 v2 和两轮 v3-r2 共 42 个源文件。新增实车结果请保留独立的 RUN 目录。
+[统计脚本](compare-runs.py) 在 [汇总表](results/comparison.csv) 中保留每轮数据，同时生成 [失败明细](results/failures.csv) 和 [JPU 超时事件](results/jpu-timeouts.csv)。[原始数据校验表](../validation/board.sha256) 覆盖 v1、三轮 v2、两轮 v3-r2 和一轮 v3-r3 共 49 个源文件。新增实车结果请保留独立的 RUN 目录。
 
 `first_pass_success` 等于最终成功数减去重取后成功数，表示未触发 v3 JPU 重取的成功请求。原有 UVC 内部恢复仍然开启。`jpu_timeouts` 按 `KERNEL.LOG` 中实际超时事件计数，排除预热和上层错误提示，`CAMERA.LOG` 仅用于交叉检查。v3 同一请求可能有两次超时，也可能超时一次后成功。正式 CSV 序号等于日志中的 `request - 256`，`pass` 为 1 或 2。v2 无请求编号，事件表的 `inferred_by_window_order` 仅表示在同一窗口、数量一致时按顺序推配。
 

@@ -391,6 +391,17 @@ mod imp {
             self.input_format
         }
 
+        /// Run one zero-filled forward pass to pay cold TPU runtime startup cost
+        /// while the camera is still opening.
+        pub fn warmup(&mut self) -> Result<i64, TpuError> {
+            let (input_ptr, input_len) = self.input_buffer()?;
+            let input = unsafe { slice::from_raw_parts_mut(input_ptr, input_len) };
+            input.fill(0);
+            let (_, forward_us, _) =
+                self.forward_and_detections(InferenceConfig::default(), self.input_w, self.input_h)?;
+            Ok(forward_us)
+        }
+
         pub fn infer_timed(
             &mut self,
             frame: &CameraFrame,
@@ -942,6 +953,12 @@ mod imp {
 
         pub fn input_format(&self) -> ModelInputFormat {
             ModelInputFormat::RgbPlanar
+        }
+
+        pub fn warmup(&mut self) -> Result<i64, TpuError> {
+            Err(TpuError::new(
+                "akars was built without SG2002 TPU runtime support",
+            ))
         }
 
         pub fn model_classes(&self) -> Option<i32> {

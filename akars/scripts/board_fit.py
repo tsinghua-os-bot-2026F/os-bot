@@ -58,7 +58,7 @@ def save_png(path, image):
 
 
 def settings(line, bottom):
-    if not 97 <= line <= 103 or not 48 <= bottom <= 62:
+    if not 88 <= line <= 106 or not 48 <= bottom <= 62:
         raise ValueError("请复核标尺与纸底到下排内角点的距离，单位为毫米。建议按实际大小重新打印。")
     profiles = {name: (ROOT / "profiles" / name).read_text(encoding="utf-8-sig") for name in PROFILES}
     current = [tomllib.loads(p)["camera"] for p in profiles.values()]
@@ -137,8 +137,9 @@ def fit_lens(views, setup):
     if np.any(np.ptp(all_pts, axis=0) < [405, 210]):
         raise ValueError("棋盘覆盖不足，请重拍四个角落，尽量贴近画面边缘。")
     obj = grid(setup["square_mm"])
-    # With 640x360 images, constrain k3 to avoid an unstable high order edge fit.
-    rms, k, d, rv, tv = cv2.calibrateCamera([obj] * N, views, SIZE, None, None, flags=cv2.CALIB_FIX_K3)
+    # With 640x360 wide-angle images, constrain k2/k3 to avoid collinear high-order edge divergence.
+    rms, k, d, rv, tv = cv2.calibrateCamera([obj] * N, views, SIZE, None, None,
+                                            flags=cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_K2)
     errors = []
     for pts, r, t in zip(views, rv, tv):
         predicted = cv2.projectPoints(obj, r, t, k, d)[0].reshape(-1, 2)
@@ -216,15 +217,25 @@ def fit_floor(views, setup, lens):
     obj = np.vstack([grid3 + [-side, -setup["bottom_mm"], d + setup["front_mm"]] for d, side in FIT])
     pts = np.vstack(views).astype(np.float64)
     k, dist = matrix(camera), np.array(camera["distortion"])
-    ok, r, t = cv2.solvePnP(obj, pts, k, dist)
-    if not ok:
+    ret = cv2.solvePnPGeneric(obj, pts, k, dist, flags=cv2.SOLVEPNP_SQPNP)
+    if not ret[1]:
         raise ValueError("无法拟合相机安装角，请核对纸底与地面摆位。")
+    best = None
+    for rv, tv in zip(ret[1], ret[2]):
+        ok, r, t = cv2.solvePnP(obj, pts, k, dist, rv.copy(), tv.copy(), True, flags=cv2.SOLVEPNP_ITERATIVE)
+        if not ok:
+            r, t = rv, tv
+        predicted = cv2.projectPoints(obj, r, t, k, dist)[0].reshape(-1, 2)
+        errors = np.linalg.norm(predicted - pts, axis=1).reshape(len(FIT), -1).mean(axis=1)
+        if np.isfinite(errors).all() and (best is None or float(errors.max()) < best[0]):
+            best = (float(errors.max()), r, t, errors)
+    if best is None:
+        raise ValueError("无法拟合相机安装角，请核对纸底与地面摆位。")
+    _, r, t, errors = best
     rot = cv2.Rodrigues(r)[0]
     mount = (-rot.T @ t).ravel()
     camera.update(yaw_deg=math.degrees(math.atan2(-rot[2, 0], rot[2, 2])),
                   pitch_deg=math.degrees(math.asin(rot[2, 1])), calibrated=False)
-    predicted = cv2.projectPoints(obj, r, t, k, dist)[0].reshape(-1, 2)
-    errors = np.linalg.norm(predicted - pts, axis=1).reshape(len(FIT), -1).mean(axis=1)
     measured = [-camera["left_mm"], -camera["height_mm"], camera["forward_mm"]]
     if (not np.isfinite(errors).all() or max(errors) > 13 or
             np.any(abs(mount - measured) > [30., 18., 45.]) or

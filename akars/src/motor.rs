@@ -22,7 +22,10 @@ const RSP_NACK: u8 = 0x81;
 /// Resend identical drive speeds at least this often as a keepalive safeguard.
 const DRIVE_KEEPALIVE: Duration = Duration::from_millis(80);
 /// Tight reply timeout for live encoder polls (16B prior drive + 5B query + ACKs + 13B reply ~4ms at 115200 baud).
-const LIVE_ENCODER_TIMEOUT: Duration = Duration::from_millis(15);
+/// 25 ms absorbs occasional 100 Hz / 50 ms scheduler slice jitter without false braking,
+/// while `TIMELY_ENCODER_SAMPLE` keeps conservative midpoint timestamping for replies <= 15 ms.
+const LIVE_ENCODER_TIMEOUT: Duration = Duration::from_millis(25);
+const TIMELY_ENCODER_SAMPLE: Duration = Duration::from_millis(15);
 /// Two 50 ms slices were observed on older single-core images. Only wait this long at rest.
 const IDLE_ENCODER_TIMEOUT: Duration = Duration::from_millis(120);
 /// CMD_GET_ENCODER has no request id. Let a late frame arrive before draining RX and re-querying.
@@ -373,7 +376,7 @@ impl Motor {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "late encoder frame"));
         }
         let elapsed = done.duration_since(started);
-        let sampled = if elapsed >= LIVE_ENCODER_TIMEOUT {
+        let sampled = if elapsed >= TIMELY_ENCODER_SAMPLE {
             started
         } else {
             started + elapsed / 2

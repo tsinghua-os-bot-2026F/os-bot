@@ -1,8 +1,10 @@
 # SG2002 相机内核实验
 
-这里维护 AKA-00 的 StarryOS 相机驱动改动和板端测试。`akars`、比赛模型、根目录的 `starryos.uimg` 和引导文件继续使用仓库原版。内核实验版本与应用的 Round 1–4 分开编号。
+这里维护 AKA-00 的 StarryOS 驱动、内核测试和整卡打包。r4 使用本仓库的新版 `akars`、01 基线和原车 v4 模型。根目录的启动文件和历史镜像保持不变。内核版本与应用的 Round 1–4 分开编号。
 
-**当前版本**　[v3-r3](validation/v3-r3.md) 修复 DMA 页属性切换、页面回收和 ext4 日志读写。两张镜像已生成，待实车验证。无参数运行 `bash scripts/build.sh` 会构建两份 r3 内核。测试卡请显式指定 `--autotest jpu-v3-r3`，完整命令见 [r3 复核步骤](validation/v3-r3.md#离线复核)。
+**当前候选版**　首次上板请使用 [chenlongos-jpu-v3-r4-akars-field.img](chenlongos-jpu-v3-r4-akars-field.img)，默认上电不行驶。[实地测试卡说明](validation/v3-r4-field.md)包含镜像校验、测试模式、照片和日志位置、手动停车及验证结果。[原 r4 联调记录](validation/v3-r4.md)对应较早的应用和配置。带 `hunt` 的历史整卡会开机自主运行。r4 实车取帧、推理和抓取仍待验证。
+
+**已上板的版本**　[v3-r3](validation/v3-r3.md) [自动测试卡首轮](camera-board-test/README.md) 正式取帧 1024 次均首次成功，文件导出完整。原厂程序卡待验证。
 
 **已归档的实车结果**　[r2 两轮](validation/v3-r2.md) 共 2048 次正式取帧均首次成功。v2 基线、DMA 复用版、UVC 帧边界版各有 1024 次实车取帧。正常帧的中位数均约 60.33 ms。8 次失败都伴随 JPU 超时，每次约 2.055 秒。详见 [实验记录和验收条件](camera-board-test/README.md)、[实车对照表](camera-board-test/results/comparison.csv) 和 [逐次超时记录](camera-board-test/results/jpu-timeouts.csv)。
 
@@ -14,7 +16,8 @@
 | 查看重取、分段耗时、内核日志与 FAT 写回 | [重取](src/camera/recovery.rs) · [分段统计](src/camera/profile.rs) · [日志环形缓冲区](src/kernel_log.rs) · [内核补丁](patches/tgoskits.patch) · [FAT 补丁](patches/starry-fatfs.patch) |
 | 复现开发环境和构建内核 | [准备源码](scripts/prepare.py) · [编译](scripts/build.sh) · [检查 FIT](scripts/verify-camera-image.sh) |
 | 复现板端采集流程 | [打包](camera-board-test/make-test-image.py) · [启动脚本](camera-board-test/camera-autotest.sh) · [取帧基准](camera-board-test/capture-bench.c) · [日志导出](camera-board-test/camera-export.c) |
-| 生成比赛卡（原版 / v3 内核） | [打包](scripts/make-akars-image.py) · [校验](scripts/verify-akars-image.py) |
+| 生成新版 akars 自检卡或自动运行卡 | [r4 打包](scripts/make-r4-image.py) · [自检入口](scripts/akars-selfcheck.sh) · [产物哈希](validation/v3-r4.sha256) |
+| 生成原厂应用对照卡 | [打包](scripts/make-akars-image.py) · [校验](scripts/verify-akars-image.py) |
 | 定位回归或核对实车数据 | [自动化测试](tests/run.sh) · [原始数据](camera-board-test/results/) · [分析工具](camera-board-test/compare-runs.py) · [验证记录](validation/) |
 
 ## 复算已有数据
@@ -27,7 +30,7 @@ python3 -B kernel/tests/test-compare-runs.py -v
 (cd kernel && sha256sum -c validation/board.sha256)
 ```
 
-`validation/board.sha256` 对应六个原始目录共 42 个文件。v1 的 `RUN0001/FRAMES.CSV` 只有表头，单独保留，不计入 v2 比较。内核分段的首个 256 次窗口属于预热。`compare-runs.py` 校验 CSV、返回长度、内核窗口计数和导出状态，重建三张汇总表。`summarize-camera-profile.py` 适合单独查看完整日志，包括预热窗口。
+`validation/board.sha256` 对应七个原始目录共 49 个文件。v1 的 `RUN0001/FRAMES.CSV` 只有表头，单独保留，不计入 v2 比较。内核分段的首个 256 次窗口属于预热。`compare-runs.py` 校验 CSV、返回长度、内核窗口计数和导出状态，重建三张汇总表。`summarize-camera-profile.py` 适合单独查看完整日志，包括预热窗口。
 
 ## 从固定源码构建
 
@@ -39,7 +42,7 @@ rustup toolchain install nightly-2026-05-28 --component rust-src,clippy,rustfmt,
 python3 scripts/prepare.py
 bash tests/run.sh host
 bash tests/run.sh storage
-bash scripts/build.sh sd-export-jpu-v3-r3 jpu-v3-r3
+bash scripts/build.sh sd-export-jpu-v3-r4 jpu-v3-r4
 bash scripts/lint.sh
 cd ..
 ```
@@ -56,12 +59,13 @@ cd ..
 | `sd-export-jpu-v3` | v3 自动测试，带 BOOT 导出 | `jpu-v3` |
 | `jpu-v3` | v3 独立内核，保留分段统计，关闭 BOOT 导出 | 无需打包 |
 | `sd-export-jpu-v3-r2` / `jpu-v3-r2` | r2 采集与解码，分别开启或关闭 BOOT 导出 | `jpu-v3-r2` |
-| `sd-export-jpu-v3-r3` / `jpu-v3-r3` | 当前默认构建，分别开启或关闭 BOOT 导出 | `jpu-v3-r3` |
+| `sd-export-jpu-v3-r3` / `jpu-v3-r3` | 历史对照构建，分别开启或关闭 BOOT 导出 | `jpu-v3-r3` |
+| `sd-export-jpu-v3-r4` / `jpu-v3-r4` | 当前默认构建，分别用于自检与自动运行 | `jpu-v3-r4` |
 | `sd-export-qemu` | virtio 测试内核，仅给 QEMU 使用 | 无需打包 |
 
 板端内核输出到 `kernel/sg2002-camera-builds/starryos-<构建参数>.uimg`。脚本检查 RISC-V 架构、加载地址和入口地址 `0x80200000`。通用内核修复也会影响重新构建的旧变体。复用历史基线时请核对[历史哈希](validation/artifacts.sha256)和 [r2 哈希](validation/v3-r2.sha256)。需要保留已有结果时，设置 `CAMERA_OUTPUT_DIR` 为新的绝对目录，构建和打包使用同一变量。
 
-## 生成比赛用整卡镜像
+## 生成原厂应用对照卡
 
 比赛卡均以官方 0.1.0 发布镜像为底，保留原厂 `/root/akars`、配置、模型和启动脚本。首次上电先架空车轮并留出机械臂运动空间。打包前先按下方测试卡说明准备 `.build-tools/chenlongos-0.1.0.img`。
 
@@ -70,15 +74,15 @@ cd ..
 | `chenlongos-original-0.1.0.img` | 原厂 `starryos.uimg`（`efcd2d0b…`） | 内核与程序全部为比赛原版；与官方发布镜像逐字节相同，纯基线/回退卡 |
 | `chenlongos-baseline-akars.img` | v2 基线内核 `starryos-sd-export.uimg`（`504327aa…`） | 原厂程序 + 最早可用的相机内核，未开 DMA 复用 / UVC 帧边界 / JPU v3 实验开关 |
 | `chenlongos-jpu-v3-akars.img` | v3 独立内核 `starryos-jpu-v3.uimg`（`e133c1d2…`） | 原厂程序跑在 v3 恢复内核上，只替换 BOOT 的 `starryos.uimg`，根分区逐字节不变 |
-| `chenlongos-jpu-v3-r3-akars.img` | r3 独立内核 `starryos-jpu-v3-r3.uimg`（`fb965b11…`） | 当前版本，根分区与原厂逐字节一致，待上板 |
+| `chenlongos-jpu-v3-r3-akars.img` | r3 独立内核 `starryos-jpu-v3-r3.uimg`（`fb965b11…`） | 历史对照，根分区与原厂逐字节一致，待上板 |
 
 > 2026-12-12 的实车记录显示，原厂整卡开机后车未行驶，原厂程序配初版 v3 内核时能行驶，但捡球表现异常。现有数据不足以确定原因。详见[验证记录](validation/README.md)。
 
 ```bash
 cd kernel
 python3 scripts/make-akars-image.py --kernel sg2002-camera-builds/starryos-jpu-v3-r3.uimg \
-  --output chenlongos-jpu-v3-r3-akars.img
-python3 scripts/verify-akars-image.py chenlongos-jpu-v3-r3-akars.img \
+  --output chenlongos-jpu-v3-r3-akars-demo.img
+python3 scripts/verify-akars-image.py chenlongos-jpu-v3-r3-akars-demo.img \
   --kernel sg2002-camera-builds/starryos-jpu-v3-r3.uimg \
   --base .build-tools/chenlongos-0.1.0.img
 cd ..
@@ -112,15 +116,15 @@ cd ..
 ```bash
 cd kernel
 curl -fL https://github.com/chenlongos/chenlong/releases/download/0.1.0/chenlongos.img -o .build-tools/chenlongos-0.1.0.img
-python3 camera-board-test/make-test-image.py --autotest jpu-v3-r3
+python3 camera-board-test/make-test-image.py --autotest jpu-v3-r4
 cd ..
 ```
 
-上述命令生成 `kernel/camera-board-test/chenlongos-camera-autotest-v3-r3.img`。脚本检查底图 SHA-256、分区边界、启动文件与 FAT 内核回读结果，并检查 ext4。底图和整卡镜像体积较大，保留在 Git 之外。[r3 产物校验值](validation/v3-r3.sha256) 对应这次实验留存的文件，重建时 FIT 时间戳和文件系统元数据可能变化。
+上述命令生成 `kernel/camera-board-test/chenlongos-camera-autotest-v3-r4.img`。脚本检查底图 SHA-256、分区边界、启动文件与 FAT 内核回读结果，并检查 ext4。底图和整卡镜像体积较大，保留在 Git 之外。[r4 产物校验值](validation/v3-r4.sha256) 对应这次实验留存的文件，重建时 FIT 时间戳和文件系统元数据可能变化。
 
 1. 备份需要保留的数据。用整卡写入工具把 `.img` 烧录到**备用 TF 卡**。写入会覆盖目标卡原有分区。
 2. 断电插卡，连接摄像头并上电。测试会自行预热 256 次、正式取帧 1024 次、写盘并尝试关机，无需 SSH 或串口。若无法确认是否关机，通电满 5 分钟后再断电取卡。
-3. 查看 BOOT 中最新的 `RUNxxxx`。确认版本为 `jpu-v3-r3`、`csv_rows=1024` 并查看 `READY.TXT`。在 Windows 上可从仓库根目录执行 `python -X utf8 kernel/camera-board-test/compare-runs.py --add E:\RUN0001`，按实际盘符和编号调整。原始卡只读，重复导入会去重。
+3. 查看 BOOT 中最新的 `RUNxxxx`。确认版本为 `jpu-v3-r4`、`csv_rows=1024` 并查看 `READY.TXT`。在 Windows 上可从仓库根目录执行 `python -X utf8 kernel/camera-board-test/compare-runs.py --add E:\RUN0001`，按实际盘符和编号调整。原始卡只读，重复导入会去重。
 4. 每次重刷前先归档。若出现持续复位失败或花屏，保留日志后换回基线。需要恢复比赛行为时，断电换回比赛卡。自动测试脚本会接管开机流程。
 
 ## 验证范围
@@ -128,7 +132,7 @@ cd ..
 ```bash
 cd kernel
 bash scripts/build.sh sd-export-qemu
-bash tests/run.sh qemu camera-board-test/chenlongos-camera-autotest-v3-r3.img jpu-v3-r3
+bash tests/run.sh qemu camera-board-test/chenlongos-camera-autotest-v3-r4.img jpu-v3-r4
 ```
 
 QEMU 使用 virtio 内核，验证启动、模拟摄像头 CSV、两次无摄像头开机的日志和 FAT 一致性。主机测试覆盖解码等待、复位未确认、再取失败、耗时累加和数据导入。两者都不能验证 SG2002 解码器的实车表现。[验证记录](validation/) 保留本轮命令输出或节选，已移除本机绝对路径。v3 的成功率、尾部延迟和画面质量以接下来同条件实车复测为准。

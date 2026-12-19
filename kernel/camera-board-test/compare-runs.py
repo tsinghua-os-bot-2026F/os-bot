@@ -11,13 +11,13 @@ from typing import NamedTuple
 
 RESULTS = Path(__file__).resolve().parent / "results"
 FILES = ("START.TXT", "READY.TXT", "TEST.TXT", "FRAMES.CSV", "KBOOT.LOG", "KERNEL.LOG", "CAMERA.LOG")
-EXTENDED_PROFILE = {"jpu-v3-r2", "jpu-v3-r3"}
+EXTENDED_PROFILE = {"jpu-v3-r2", "jpu-v3-r3", "jpu-v3-r4"}
 V3_VARIANTS = {"jpu-v3"} | EXTENDED_PROFILE
 PREFIX = {"profile-baseline": "baseline-v2", "dma-reuse": "dma-reuse-v2",
           "uvc-eoi": "uvc-eoi-v2", **{v: v for v in V3_VARIANTS}}
 PROFILE = re.compile(r"cvi-camera profile: requests=(\d+) failed=(\d+) upper_us=(\[.*?\]) "
                      r"stages=\[(.*?)\] counts=(\[\[.*\]\])")
-RECOVERY = re.compile(r"cvi-camera (jpu-v3(?:-r[23])?): jpeg=(\d+) aligned_256=(\d+) retries=(\d+) "
+RECOVERY = re.compile(r"cvi-camera (jpu-v3(?:-r[234])?): jpeg=(\d+) aligned_256=(\d+) retries=(\d+) "
                       r"recovered=(\d+)(?: jpeg_bytes=(\d+) same_fid=(\d+) uvc_err=(\d+))?$")
 TIMEOUT = re.compile(r"\[JPU\] Timeout! status=(0x[0-9a-fA-F]+), polls=(\d+)(.*)$")
 EVENT_KEYS = ("run", "phase", "window", "attempt", "match", "pass", "status", "polls",

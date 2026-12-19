@@ -44,7 +44,7 @@ fn two_inode_updates_in_one_table_block_survive_checkpoint() {
         dev.write_blocks(&buf, block(5), 1, true).unwrap();
     }
     assert_eq!(dev.system.as_ref().unwrap().commit_queue.len(), 1);
-    dev.umount_commit();
+    dev.umount_commit().unwrap();
     dev.read_blocks(&mut buf, block(5), 1).unwrap();
     assert_eq!(buf[..256], [0xab; 256]);
     assert_eq!(buf[256..512], [0xcd; 256]);

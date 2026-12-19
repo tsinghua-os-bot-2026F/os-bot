@@ -12,7 +12,7 @@ if [ -s "$pidfile" ]; then
 fi
 if [ -s "$log" ]; then mv -f "$log" /root/wired.prev.log; fi
 exec >"$log" 2>&1
-echo '[wired12] eth0 192.168.50.1/24 TCP 22, DHCP peer 192.168.50.2, manual standby'
+echo '[wired12] eth0 192.168.50.1/24 TCP 22, DHCP peer 192.168.50.2'
 stage=boot
 trap 'result=$?; echo "[wired12] stage=$stage exit=$result"; sync' EXIT
 report() {

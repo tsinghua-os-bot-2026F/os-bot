@@ -1,0 +1,8 @@
+be34fe258ee60239ecdec71b642e7ff971accf3854000cbf244fe1c1c61beedd  sg2002-camera-builds/starryos-jpu-v3-r4.uimg
+eede0bd20c9a7dc9ea00caaebca0b963b48cc22c256c098e8a6a7065bb264167  sg2002-camera-builds/starryos-sd-export-jpu-v3-r4.uimg
+0efa9700db47a8ea3a18f4e62adb7c18d32c3c47f3b5603fbbbc8e81bcfc2f10  camera-board-test/chenlongos-camera-autotest-v3-r4.img
+f44bd48492214cb0d92e6ccfc735a60739f46234e2d187fa2855195965a9af72  chenlongos-jpu-v3-r4-akars-selfcheck.img
+a493423dbb921596cf9863b773a0cd86b99c3a0d905934118f9a4727b0bb4274  chenlongos-jpu-v3-r4-akars-hunt.img
+06a8f441f2e505530571267a1a602c25f9498fb16576ce1a659f3d0dc6b3e9f7  ../akars/target/r4/akars
+fafc7de1128574dc4712bb6543b46e89a23aa814b460c17f3e97cf85de465fe8  validation/v3-r4-original.toml
+72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d  ../akars/yolov8n_tennis_v4.cvimodel

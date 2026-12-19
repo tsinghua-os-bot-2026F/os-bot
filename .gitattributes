@@ -1,4 +1,7 @@
 *.sh text eol=lf
+straight-image/starry-akars text eol=lf
+straight-image/*.c text eol=lf
+race/*.its text eol=lf
 *.init text eol=lf
 *.py text eol=lf
 *.rs text eol=lf

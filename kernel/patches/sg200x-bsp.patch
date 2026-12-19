@@ -1,7 +1,7 @@
 diff --git a/Cargo.toml b/Cargo.toml
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -25,6 +25,11 @@
+@@ -25,6 +25,12 @@
  # 关闭后 `utils::cache` 全部退化为标准 RISC-V fence —— 仅保证内存序，不做 line 级 clean/invalidate；
  # 非 T-Head C906 RISC-V 核（或其它 ISA）务必关掉本 feature，否则会执行未定义的自定义编码。
  c906 = []
@@ -10,6 +10,7 @@ diff --git a/Cargo.toml b/Cargo.toml
 +jpu-stream-guard = ["jpu-bounded-wait", "jpu-frame-buffer-reuse"]
 +uvc-eoi-on-boundary = []
 +uvc-soi-resync = ["uvc-eoi-on-boundary"]
++uvc-packet-guard = ["uvc-soi-resync"]
  # 启用 SG2002 板载 cvitek-eth (DWMAC + 内部 EPHY) **纯硬件**驱动。
  # BSP 只暴露中性的 transmit/receive 接口，**不**直接 impl `axdriver_*` trait；
  # 与 ArceOS 的 `axdriver_net::NetDriverOps` 适配请放到上层 crate
@@ -66,7 +67,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
  
          self.stream_buf = jpu_alloc(STREAM_BUF_SIZE).ok_or("Failed to allocate stream buffer")?;
          self.initialized = true;
-@@ -104,23 +116,113 @@
+@@ -104,23 +116,120 @@
      }
  
      pub fn decode(&mut self, jpeg_data: &[u8]) -> Result<DecodeResult, &'static str> {
@@ -164,6 +165,13 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
 +        {
 +            return Err("Unsupported JPEG dimensions".into());
 +        }
++        // The R4 ioctl 4 client expects tightly packed planar I422.
++        #[cfg(feature = "uvc-packet-guard")]
++        if header_info.format != FORMAT_422 || header_info.width % 16 != 0
++            || header_info.height % 8 != 0
++        {
++            return Err("Camera requires unpadded I422".into());
++        }
          let (frame_size, layout) = frame_layout(&header_info)?;
 -
 -        if !self.frame_buf.is_empty() {
@@ -190,7 +198,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          dcache_invalidate_range(self.frame_buf.addr, frame_size);
  
          configure_stream_regs(
-@@ -136,12 +238,20 @@
+@@ -136,12 +245,20 @@
          upload_quant_tables(self.mmio.jpu_base, &header_info)?;
  
          let stream_dma = (self.dma_to_phys)(self.stream_buf.addr);
@@ -213,7 +221,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
  
          dcache_invalidate_range(self.frame_buf.addr, frame_size);
  
-@@ -156,6 +266,11 @@
+@@ -156,6 +273,11 @@
  
  impl Drop for JpuDecoder {
      fn drop(&mut self) {
@@ -225,7 +233,7 @@ diff --git a/src/jpu/decoder.rs b/src/jpu/decoder.rs
          if !self.stream_buf.is_empty() {
              jpu_free(self.stream_buf);
          }
-@@ -378,6 +493,11 @@
+@@ -378,6 +500,11 @@
          r.bbc_int_addr.write(VALUE32::VAL.val(((cur_page & 1) as u32) << 6));
          r.bbc_data_cnt.write(VALUE32::VAL.val(256 / 4));
          r.bbc_command.write(VALUE32::VAL.val(0));
@@ -435,8 +443,30 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
  }
  
  /// UVC 抓帧过程中单包解析上下文（`Capturing` 状态）。
-@@ -1215,18 +1267,28 @@
+@@ -1195,6 +1247,15 @@
+     info: u8,
+     jpeg_len: &'a mut usize,
+     jpeg_cap: usize,
++}
++
++#[cfg(feature = "uvc-packet-guard")]
++fn discard_partial_frame(state: &mut FrameState, jpeg_len: &mut usize) {
++    if let FrameState::Capturing { frame_fid, .. } = *state {
++        continuity::damaged();
++        *jpeg_len = 0;
++        *state = FrameState::WaitFirstSwitch { last_fid: Some(frame_fid) };
++    }
+ }
+ 
+ fn process_packet(
+@@ -1213,20 +1274,34 @@
+         *debug_remaining -= 1;
+     }
      let Some(cur_fid) = fid_opt else {
++        #[cfg(feature = "uvc-packet-guard")]
++        if !pkt.is_empty() {
++            discard_partial_frame(state, jpeg_len);
++        }
          return Ok(false);
      };
 +    #[cfg(feature = "uvc-soi-resync")]
@@ -473,7 +503,7 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
              Ok(false)
          }
          FrameState::Capturing { .. } => {
-@@ -1278,6 +1340,11 @@
+@@ -1278,6 +1353,11 @@
          *p.jpeg_len += payload.len();
          *saw_data = true;
      }
@@ -485,7 +515,7 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
      // EOF 时同样校验 EOI(`ff d9`)：0c45:64ab 的 metadata 帧带合法 EOF 标记但 jpeg 仅
      // 有 SOI，没有 EOI（典型 1008 字节）。仅看 EOF flag 会让这种残帧被上抛。
      let has_eoi_now = *p.jpeg_len >= 2
-@@ -1295,6 +1362,8 @@
+@@ -1295,6 +1375,8 @@
          *p.jpeg_len = 0;
          *saw_data = false;
          *state = FrameState::WaitFirstSwitch { last_fid: Some(p.cur_fid) };
@@ -494,7 +524,35 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
          return Ok(false);
      }
      Ok(frame_done)
-@@ -1399,6 +1468,10 @@
+@@ -1348,6 +1430,14 @@
+ /// 设置 [`PREFERRED_FRAME_INTERVAL`]。必须在 [`parse_uvc_video_stream`] 之前调用。
+ pub fn set_preferred_frame_interval(iv: u32) {
+     PREFERRED_FRAME_INTERVAL.store(iv, core::sync::atomic::Ordering::Relaxed);
++}
++
++#[cfg(feature = "uvc-packet-guard")]
++static LAST_WAIT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
++
++#[cfg(feature = "uvc-packet-guard")]
++pub fn last_wait_uframes() -> u16 {
++    LAST_WAIT.load(core::sync::atomic::Ordering::Relaxed) as u16
+ }
+ 
+ /// 抓一帧（视频负载组装至 [`UVC_ASSEMBLED_JPEG_DMA_OFF`]）。
+@@ -1372,8 +1462,10 @@
+     };
+     let mut debug_remaining: u32 = 0;
+     let frame_dbg = FRAME_DEBUG.load(core::sync::atomic::Ordering::Relaxed);
+-    // 只有 FRAME_DEBUG=true 时才采集 uframe 时间戳，避免每帧多余的 mmio 读。
+-    let uf_start = if frame_dbg { dwc2_ep0::current_uframe() } else { 0 };
++    let measure = frame_dbg || cfg!(feature = "uvc-packet-guard");
++    let uf_start = if measure { dwc2_ep0::current_uframe() } else { 0 };
++    #[cfg(feature = "uvc-packet-guard")]
++    LAST_WAIT.store(0, core::sync::atomic::Ordering::Relaxed);
+     let mut uf_first_switch: u32 = uf_start;
+     let mut uframes_at_switch: u32 = 0;
+ 
+@@ -1399,6 +1491,10 @@
                  let slice = dwc2_ep0::dma_rx_slice(work_off, actual).ok_or(UsbError::Hardware("dma view"))?;
                  let eof = process_packet(slice, &mut state, &mut jpeg_len, jpeg_cap, &mut debug_remaining)?;
                  if eof {
@@ -505,7 +563,35 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
                      if frame_dbg {
                          log::info!("UVC: frame {} bytes ({} bulk transfers)", jpeg_len, transfers);
                      }
-@@ -1444,6 +1517,9 @@
+@@ -1414,7 +1510,14 @@
+             const MAX_UFRAMES: u32 = 80_000;
+             for _ in 0..MAX_UFRAMES {
+                 transfers = transfers.wrapping_add(1);
+-                let actual = dwc2_ep0::isoch_in_uframe(dev, ep, sel.mps_raw, work_off)?;
++                let actual = match dwc2_ep0::isoch_in_uframe(dev, ep, sel.mps_raw, work_off) {
++                    #[cfg(feature = "uvc-packet-guard")]
++                    Err(UsbError::Protocol(_)) => {
++                        discard_partial_frame(&mut state, &mut jpeg_len);
++                        continue;
++                    }
++                    result => result?,
++                };
+                 if actual == 0 {
+                     continue;
+                 }
+@@ -1438,12 +1541,20 @@
+                     }
+                     hit_eof
+                 };
+-                if frame_dbg && was_waiting && matches!(state, FrameState::Capturing { .. }) {
++                if measure && was_waiting && matches!(state, FrameState::Capturing { .. }) {
+                     uf_first_switch = dwc2_ep0::current_uframe();
+                     uframes_at_switch = transfers;
++                    #[cfg(feature = "uvc-packet-guard")]
++                    LAST_WAIT.store(
++                        uf_first_switch.wrapping_sub(uf_start) & 0x3fff,
++                        core::sync::atomic::Ordering::Relaxed,
++                    );
                  }
                  if eof {
                      if let FrameState::Capturing { frame_fid, .. } = state {
@@ -515,3 +601,61 @@ diff --git a/src/usb/class/uvc.rs b/src/usb/class/uvc.rs
                          LAST_EOF_FID.store(frame_fid, core::sync::atomic::Ordering::Relaxed);
                      }
                      if frame_dbg {
+diff --git a/src/usb/host/dwc2/ep0.rs b/src/usb/host/dwc2/ep0.rs
+--- a/src/usb/host/dwc2/ep0.rs
++++ b/src/usb/host/dwc2/ep0.rs
+@@ -817,12 +817,13 @@
+             || st.is_set(HCINT::XACTERR)
+             || st.is_set(HCINT::BBLERR)
+             || st.is_set(HCINT::DATATGLERR)
+-            || st.is_set(HCINT::NYET)
+-            || st.is_set(HCINT::NAK)
+         {
++            #[cfg(feature = "uvc-packet-guard")]
++            return Err(UsbError::Protocol("damaged isoch packet"));
++            #[cfg(not(feature = "uvc-packet-guard"))]
+             return Ok(0);
+         }
+-        if !st.is_set(HCINT::XFERCOMPL) {
++        if st.is_set(HCINT::NYET) || st.is_set(HCINT::NAK) || !st.is_set(HCINT::XFERCOMPL) {
+             return Ok(0);
+         }
+         let rem = c.hctsiz.read(HCTSIZ::XFERSIZE);
+diff --git a/src/usb/class/uvc_session.rs b/src/usb/class/uvc_session.rs
+--- a/src/usb/class/uvc_session.rs
++++ b/src/usb/class/uvc_session.rs
+@@ -58,6 +58,8 @@
+     sel: uvc::UvcStreamSelection,
+     state: SessionState,
+     last_connected: bool,
++    #[cfg(feature = "uvc-packet-guard")]
++    rearms: u32,
+ }
+ 
+ impl UvcSession {
+@@ -115,7 +117,14 @@
+             sel,
+             state: SessionState::Streaming,
+             last_connected: true,
++            #[cfg(feature = "uvc-packet-guard")]
++            rearms: 0,
+         })
++    }
++
++    #[cfg(feature = "uvc-packet-guard")]
++    pub fn take_rearms(&mut self) -> u32 {
++        core::mem::take(&mut self.rearms)
+     }
+ 
+     /// 已协商设备地址。
+@@ -172,6 +181,10 @@
+                         return Err(SessionError::NeedsReenum);
+                     }
+                     // Transient：中止通道 + 重协商后重试。
++                    #[cfg(feature = "uvc-packet-guard")]
++                    {
++                        self.rearms = self.rearms.saturating_add(1);
++                    }
+                     dwc2::abort_bulk_channel();
+                     if uvc::uvc_restart_stream(self.dev, self.ep0, &mut self.sel).is_err() {
+                         log::warn!("UVC-session: restart_stream failed -> NeedsReenum");

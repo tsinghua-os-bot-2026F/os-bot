@@ -1,0 +1,8 @@
+7a4cd22dff445b05114e4bdfedeb0acdefea74318a9aad54cd03bc174af6f69d  chenlongos-jpu-v3-r4-akars-field.img
+eede0bd20c9a7dc9ea00caaebca0b963b48cc22c256c098e8a6a7065bb264167  sg2002-camera-builds/starryos-sd-export-jpu-v3-r4.uimg
+09d9f39d909f649e056b90f07c335f85f307171e5fb5b5804b5403c1c7808d91  ../akars/target/field/akars
+bf0bcd243d452cc28d63a7c7386604274e70f8e57e900f5ced2073c9d55682d3  ../akars/profiles/01-safe-baseline.toml
+72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d  ../akars/yolov8n_tennis_v4.cvimodel
+d692367aa2a603bd9c001c4c54e2a45768c01a5da61478db1ae1717c2379f7db  scripts/akars-field.sh
+2f4dd82a38f7113b8c9877991d5571292dd4310614120fc0965fa747a5544807  scripts/save-run.sh
+4b3af6f3f9c6f247d46ce2141c982d42bbd3345ff246258a6298003888c7ecc9  camera-board-test/camera-export.c

@@ -95,12 +95,24 @@ impl Cache {
             .iter()
             .zip(keys)
             .all(|(old, new)| old.0 == new.0 && old.2 == new.2 && old.1.distance(new.1) < 150.);
+        let urgency = if cfg.planner.time_budget_sec > 0.0 {
+            world.match_started.map_or_else(
+                || layout.urgency(world.releases),
+                |started| {
+                    (now.saturating_duration_since(started).as_secs_f32()
+                        / cfg.planner.time_budget_sec)
+                        .clamp(0.0, 1.0)
+                },
+            )
+        } else {
+            0.0
+        };
         if !unchanged {
             self.keys = keys;
             self.solves = self.solves.saturating_add(1);
-            self.future = layout.continuations(pose);
+            self.future = layout.continuations(pose, urgency);
         }
-        layout.rank(pose, kind, &self.future, &mut self.choices);
+        layout.rank(pose, kind, urgency, &self.future, &mut self.choices);
     }
 
     pub fn choice(&self, id: Id) -> Option<Choice> {
@@ -202,6 +214,13 @@ struct Layout<'a> {
 
 impl<'a> Layout<'a> {
     fn new(world: &'a WorldMap, pose: Pose, now: Instant, cfg: &'a Config) -> Self {
+        let urgency = match (cfg.planner.time_budget_sec > 0.0, world.match_started) {
+            (true, Some(started)) => (now.saturating_duration_since(started).as_secs_f32()
+                / cfg.planner.time_budget_sec)
+                .clamp(0.0, 1.0),
+            _ => 0.0,
+        };
+        let cap = cfg.planner.bucket_capacity;
         let select = |kind, limit| {
             let mut items: Vec<_> = world
                 .objects()
@@ -214,9 +233,17 @@ impl<'a> Layout<'a> {
                 .collect();
             if items.len() > limit {
                 items.sort_by(|first, second| {
-                    pose.position
-                        .distance(first.position)
-                        .total_cmp(&pose.position.distance(second.position))
+                    let score = |item: &Object| {
+                        let dist = pose.position.distance(item.position);
+                        if kind == Kind::Bucket && cap > 0 && item.deposits >= cap {
+                            dist + 5000. + f32::from(item.deposits) * 500.
+                        } else {
+                            dist + f32::from(item.failures) * (400. + 300. * urgency)
+                                + f32::from(item.missed_count) * 180.
+                                + (1.0 - item.confidence) * (600. + 900. * urgency)
+                        }
+                    };
+                    score(first).total_cmp(&score(second))
                 });
                 items.truncate(limit);
             }
@@ -229,6 +256,32 @@ impl<'a> Layout<'a> {
             now,
             cfg,
         }
+    }
+
+    fn pickup_overhead_sec(&self) -> f32 {
+        let cfg = self.cfg;
+        if cfg.grab.settled_pickup {
+            let lower = if cfg.arm.pre_lower_area > 0.0 {
+                cfg.arm.pre_lower_settle_ms as f32 * 0.001 + 0.35
+            } else {
+                cfg.arm.grab_settle_pre_close_ms as f32 * 0.001
+            };
+            let close = cfg.arm.grab_settle_close_ms.min(550) as f32 * 0.001;
+            let lift = cfg.arm.grab_settle_lift_ms.min(600) as f32 * 0.001;
+            lower + close + lift
+        } else {
+            (cfg.arm.grab_settle_pre_close_ms
+                + cfg.arm.grab_settle_close_ms
+                + cfg.arm.grab_settle_lift_ms) as f32
+                * 0.001
+        }
+    }
+
+    fn urgency(&self, world_releases: u32) -> f32 {
+        if self.cfg.planner.time_budget_sec <= 0.0 {
+            return 0.0;
+        }
+        (world_releases as f32 / 10.0).clamp(0.0, 1.0)
     }
 
     fn travel(&self, start: Point, target: &Object) -> f32 {
@@ -269,7 +322,7 @@ impl<'a> Layout<'a> {
         }
     }
 
-    fn leg(&self, start: Pose, ball: Option<&Object>, bucket: &Object) -> Leg {
+    fn leg(&self, start: Pose, ball: Option<&Object>, bucket: &Object, urgency: f32) -> Leg {
         let cfg = self.cfg;
         let speed = cfg.planner.travel_mm_s;
         let origin = ball.map_or(start.position, |item| item.position);
@@ -282,7 +335,19 @@ impl<'a> Layout<'a> {
         leg.add_turn(first - start.heading, cfg);
         leg.add_turn(exit.heading - first, cfg);
         leg.distance_mm = self.travel(origin, bucket);
-        leg.risk = bucket.uncertainty(self.now) / speed + (1. - bucket.confidence);
+        let risk_scale = 1.0 + 1.5 * urgency;
+        leg.risk = (bucket.uncertainty(self.now) / speed + (1. - bucket.confidence)) * risk_scale;
+        if cfg.planner.bucket_capacity > 0 {
+            let cap = cfg.planner.bucket_capacity;
+            let has_open = self.buckets.iter().any(|other| other.deposits < cap);
+            if has_open && bucket.deposits >= cap {
+                let overflow = f32::from(bucket.deposits - cap + 1);
+                leg.risk += 8.0 + 3.0 * overflow;
+            } else if bucket.deposits + 1 == cap {
+                // Mild preference to finish almost-full buckets only when ball is close to them.
+                leg.risk += 0.25;
+            }
+        }
         for (index, other) in self.balls.iter().enumerate() {
             if ball.is_some_and(|item| item.id == other.id) {
                 continue;
@@ -301,13 +366,11 @@ impl<'a> Layout<'a> {
         }
         if let Some(item) = ball {
             leg.distance_mm += self.travel(start.position, item);
-            leg.risk += item.failures as f32 * 2.5
+            leg.risk += (item.failures as f32 * 2.5
                 + item.uncertainty(self.now) / speed
-                + (1. - item.confidence);
-            leg.seconds += (cfg.arm.grab_settle_pre_close_ms
-                + cfg.arm.grab_settle_close_ms
-                + cfg.arm.grab_settle_lift_ms) as f32
-                * 0.001;
+                + (1. - item.confidence))
+                * risk_scale;
+            leg.seconds += self.pickup_overhead_sec();
         }
         if [origin, exit.position].iter().any(|point| {
             clearance(*point, cfg.planner.arena_bounds_mm).is_some_and(|margin| margin < 200.)
@@ -320,16 +383,16 @@ impl<'a> Layout<'a> {
         leg
     }
 
-    fn continuations(&self, pose: Pose) -> Continuations {
+    fn continuations(&self, pose: Pose, urgency: f32) -> Continuations {
         let count = self.balls.len();
         let width = self.buckets.len();
         let pairs = count * width;
         let all = (1usize << count) - 1;
-        let discount = self.cfg.planner.discount;
+        let discount = (self.cfg.planner.discount - 0.08 * urgency).max(0.85);
         let mut deliveries = Vec::with_capacity(pairs);
         for ball in &self.balls {
             for bucket in &self.buckets {
-                deliveries.push(self.leg(pose, Some(ball), bucket));
+                deliveries.push(self.leg(pose, Some(ball), bucket, urgency));
             }
         }
         let pickup_distances: Vec<_> = self
@@ -361,15 +424,12 @@ impl<'a> Layout<'a> {
                     leg.right = right;
                     leg.distance_mm += distance - pickup_distances[index];
                     leg.turn_rad = 0.;
-                    leg.seconds = leg.distance_mm / self.cfg.planner.travel_mm_s;
-                    leg.seconds += (self.cfg.arm.grab_settle_pre_close_ms
-                        + self.cfg.arm.grab_settle_close_ms
-                        + self.cfg.arm.grab_settle_lift_ms
-                        + self.cfg.bucket.deposit_ms
-                        + self.cfg.bucket.brake_ms
-                        + self.cfg.bucket.deposit_backoff_ms)
-                        as f32
-                        * 0.001;
+                    leg.seconds = leg.distance_mm / self.cfg.planner.travel_mm_s
+                        + self.pickup_overhead_sec()
+                        + (self.cfg.bucket.deposit_ms
+                            + self.cfg.bucket.brake_ms
+                            + self.cfg.bucket.deposit_backoff_ms) as f32
+                            * 0.001;
                     leg.add_turn(first - start.heading, self.cfg);
                     leg.add_turn(leg.exit.heading - first, self.cfg);
                     transitions.push(leg);
@@ -409,16 +469,17 @@ impl<'a> Layout<'a> {
         future
     }
 
-    fn pickup(&self, pose: Pose, index: usize, future: &Continuations) -> Choice {
+    fn pickup(&self, pose: Pose, index: usize, future: &Continuations, urgency: f32) -> Choice {
         let ball = self.balls[index];
         let after = ((1 << self.balls.len()) - 1) ^ (1 << index);
+        let discount = (self.cfg.planner.discount - 0.08 * urgency).max(0.85);
         let mut best = Choice {
             cost: f32::INFINITY,
             ..Default::default()
         };
         for (slot, bucket) in self.buckets.iter().enumerate() {
-            let first = self.leg(pose, Some(ball), bucket);
-            let price = first.cost(after) + self.cfg.planner.discount * future[index][slot];
+            let first = self.leg(pose, Some(ball), bucket, urgency);
+            let price = first.cost(after) + discount * future[index][slot];
             if price < best.cost {
                 best = Choice {
                     ball: Some(ball.id),
@@ -434,26 +495,28 @@ impl<'a> Layout<'a> {
         &self,
         pose: Pose,
         kind: Kind,
+        urgency: f32,
         future: &Continuations,
         choices: &mut [Choice; BALL_LIMIT],
     ) {
+        let discount = (self.cfg.planner.discount - 0.08 * urgency).max(0.85);
         if kind == Kind::Bucket {
             let all = (1 << self.balls.len()) - 1;
             for (index, bucket) in self.buckets.iter().enumerate() {
-                let first = self.leg(pose, None, bucket);
+                let first = self.leg(pose, None, bucket, urgency);
                 let next = (0..self.balls.len())
-                    .map(|ball| self.pickup(first.exit, ball, future).cost)
+                    .map(|ball| self.pickup(first.exit, ball, future, urgency).cost)
                     .reduce(f32::min)
                     .unwrap_or(0.);
                 choices[index] = Choice {
                     ball: None,
                     bucket: bucket.id,
-                    cost: first.cost(all) + self.cfg.planner.discount * next,
+                    cost: first.cost(all) + discount * next,
                 };
             }
         } else {
             for (index, choice) in choices.iter_mut().enumerate().take(self.balls.len()) {
-                *choice = self.pickup(pose, index, future);
+                *choice = self.pickup(pose, index, future, urgency);
             }
         }
     }
@@ -470,7 +533,7 @@ pub fn evaluate(
     let layout = Layout::new(world, pose, now, cfg);
     let target = layout.balls.iter().find(|item| item.id == ball)?;
     let goal = layout.buckets.iter().find(|item| item.id == bucket)?;
-    Some(layout.leg(pose, Some(target), goal))
+    Some(layout.leg(pose, Some(target), goal, 0.0))
 }
 
 #[cfg(test)]
@@ -489,7 +552,7 @@ mod tests {
             }
             let after = mask ^ (1 << index);
             for bucket in &layout.buckets {
-                let leg = layout.leg(pose, Some(ball), bucket);
+                let leg = layout.leg(pose, Some(ball), bucket, 0.0);
                 best = best.min(
                     leg.cost(after)
                         + layout.cfg.planner.discount * enumerate(layout, leg.exit, after),
@@ -554,6 +617,7 @@ mod tests {
                     pose,
                     Some(layout.balls[index]),
                     world.get(result.bucket).unwrap(),
+                    0.0,
                 );
                 let after = 15 ^ (1 << index);
                 let achieved = first.cost(after) + discount * enumerate(&layout, first.exit, after);
@@ -565,7 +629,7 @@ mod tests {
                     .buckets
                     .iter()
                     .map(|bucket| {
-                        let first = layout.leg(pose, None, bucket);
+                        let first = layout.leg(pose, None, bucket, 0.0);
                         (
                             first.cost(15) + discount * enumerate(&layout, first.exit, 15),
                             bucket.id,

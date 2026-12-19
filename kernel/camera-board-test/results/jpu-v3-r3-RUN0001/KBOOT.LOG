@@ -1,0 +1,143 @@
+[  4.959724 ax_runtime:211] Logging is enabled.
+[  4.966859 ax_runtime:212] Primary CPU 0 started, arg = 0x81200000.
+[  4.974654 ax_runtime:214] Found physcial memory regions:
+[  4.981660 ax_runtime:216]   [PA:0x80000000, PA:0x80080000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  4.992664 ax_runtime:216]   [PA:0x80080000, PA:0x80200000) free memory (READ | WRITE | FREE)
+[  5.002788 ax_runtime:216]   [PA:0x80200000, PA:0x81200000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.013899 ax_runtime:216]   [PA:0x81200000, PA:0x81206000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.025009 ax_runtime:216]   [PA:0x81206000, PA:0x81247000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.036120 ax_runtime:216]   [PA:0x81247000, PA:0x81353000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.047230 ax_runtime:216]   [PA:0x81353000, PA:0x87e81000) free memory (READ | WRITE | FREE)
+[  5.057355 ax_runtime:216]   [PA:0x87e81000, PA:0x880eb000) reserved (READ | WRITE | EXECUTE | RESERVED)
+[  5.068465 ax_runtime:216]   [PA:0x880eb000, PA:0x8fe00000) free memory (READ | WRITE | FREE)
+[  5.078590 ax_runtime:354] Initialize global memory allocator...
+[  5.086116 ax_runtime:355]   use buddy-slab-allocator allocator.
+[  5.093644 ax_alloc::buddy_slab:150] Initialize global memory allocator, start_vaddr: 0xffffffc0880eb000, size: 0x7d15000
+[  5.106474 ax_alloc::buddy_slab:399] global allocator initialized
+[  5.113938 ax_alloc::buddy_slab:160] Add memory region, start_vaddr: 0xffffffc080080000, size: 0x180000
+[  5.124959 buddy_slab_allocator::global:143] GlobalAllocator: skip region 0xffffffc080080000+0x180000, no allocator-visible memory after 2097152 alignment
+[  5.140548 ax_alloc::buddy_slab:160] Add memory region, start_vaddr: 0xffffffc081353000, size: 0x6b2e000
+[  5.151830 ax_runtime:251] kernel aspace: [VA:0xffffffc000000000, VA:0xffffffffffffffff)
+[  5.161357 ax_mm:99] Initialize virtual memory management...
+[  5.194954 ax_runtime:263] Initialize platform devices...
+[  5.210763 somehal::driver:5] Initializing rdrive with FDT at 0xffffffc081200000
+[  5.251554 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04140000
+[  5.261255 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004140000 registered successfully
+[  5.271844 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04150000
+[  5.281580 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004150000 registered successfully
+[  5.292181 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04160000
+[  5.301900 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004160000 registered successfully
+[  5.312520 ax_driver::serial::ns16550:49] Probing NS16550 serial device: serial@04170000
+[  5.322241 ax_driver::serial::ns16550:85] NS16550 serial@0xffffffc004170000 registered successfully
+[  5.335060 ax_task::api:146] Initialize scheduling...
+[  5.341578 ax_task::api:151]   use Round-robin scheduler.
+[  5.348361 ax_runtime:285] Initialize interrupt handlers...
+[  5.355484 ax_runtime::devices:2] Probe platform devices...
+[  5.373318 ax_driver::block::cvsd:82] cvsd probe: node=cv-sd@4310000, src=375000000Hz min=400000Hz max=25000000Hz bus_width=Bit4 no_1v8=true no_mmc=true no_sdio=true cd_gpio=true
+[  5.390966 sdmmc_protocol::sdio::init:487] sdio: submit bus op ResetAll
+[  5.399124 sdmmc_protocol::sdio::init:487] sdio: submit bus op PowerOn
+[  5.417180 sdmmc_protocol::sdio::init:487] sdio: submit bus op SwitchVoltage(V330)
+[  5.426211 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetBusWidth(Bit1)
+[  5.435141 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetClock(Identification)
+[  5.466194 sdmmc_protocol::sdio::init:695] sdio: detected Sd ocr=0xc0ff8000
+[  5.475913 sdmmc_protocol::sdio::init:849] sdio: CSD capacity_blocks=Some(7864320)
+[  5.485233 sdmmc_protocol::sdio::init:863] sdio: switch SD bus width to 4-bit
+[  5.494406 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetBusWidth(Bit4)
+[  5.503242 sdmmc_protocol::sdio::init:449] sdio: submit bus op SetClock(Default)
+[  5.512324 sdmmc_protocol::sdio::init:1442] sdio: SD speed selected HighSpeed
+[  5.520907 sdmmc_protocol::sdio::init:1463] sdio: init done kind=Sd sd_v2=true high_capacity=true rca=0x1 ocr=0xc0ff8000 host_bus_width=Bit4 ext_csd_bus_width=None ext_csd_timing=None
+[  5.539086 ax_driver::block::cvsd:110] cvsd card: kind=Sd high_capacity=true rca=1 ocr=0xc0ff8000 capacity_blocks=Some(7864320) cid=true ext_csd=false
+[  5.554360 ax_driver::block::cvsd:127] cvsd block device registered irq=None
+[  5.570461 ax_runtime::irq:120] registered cvsd/0 irq IrqId { domain: IrqDomainId(7), hwirq: HwIrq(36) }
+[  5.581468 ax_fs_ng::block::runtime::device:1374] rdif filesystem block device cvsd registered with IRQ-driven completion
+[  5.594081 ax_fs_ng::block::runtime::device:1376] registered rdif filesystem block device cvsd
+[  5.606576 ax_fs_ng::root:256]     partition 1 name=None fs=Some(Fat) lba 2048..124928
+[  5.616641 ax_fs_ng::root:256]     partition 2 name=None fs=Some(Ext4) lba 124928..329728
+[  5.626384 ax_fs_ng::root:272]   block device 0 (cvsd) has Mbr partition table with 2 partitions
+[  5.636704 ax_fs_ng::root:382]   matched root by device path on disk0 partition 2 (<unnamed>, fs=ext4, lba 124928..329728)
+[  5.649407 ax_fs_ng:75] Initialize filesystem subsystem...
+[  5.656384 ax_fs_ng:76]   selected root device: disk0 partition 2 (<unnamed>, fs=ext4, lba 124928..329728)
+[  5.679868 rsext4::ext4::mount:340] /lost+found exists (path resolution, repaired hint inode=11)
+[  5.694670 rsext4::ext4::mount:462] Ext4 filesystem mounted
+[  5.701625 rsext4::ext4::mount:463]   - block size: 4096 bytes
+[  5.708965 rsext4::ext4::mount:464]   - total blocks: 25600
+[  5.716043 rsext4::ext4::mount:465]   - free blocks: 9645
+[  5.722934 rsext4::ext4::mount:466]   - total inodes: 25600
+[  5.730111 rsext4::ext4::mount:467]   - free inodes: 25228
+[  5.737013 rsext4::ext4::sync:13] Syncing filesystem...
+[  5.767964 rsext4::ext4::mount:546] Ext4 filesystem mounted
+[  5.774960 ax_fs_ng:88]   filesystem type: "ext4"
+[  5.867495 ax_fs_ng::root:518]   mounting partition disk0 partition 1 (<unnamed>, fs=fat, lba 2048..124928) at /partition
+[  5.936826 ax_net:189] Initialize network subsystem...
+[  5.944048 ax_net:201]   No network device found!
+[  5.950098 ax_net:292] Device: lo
+[  5.954927 ax_runtime:330] Primary CPU 0 init OK.
+[  5.961166 0:2 ktracepoint:282] tracepoint_data_start: 0xffffffff80466d60, tracepoint_data_end: 0xffffffff80466dc0
+[  5.973052 0:2 ktracepoint:297] tracepoint_data_len: 6
+[  5.979775 0:2 ktracepoint:314] tracepoint registered: sched:sched_process_exit
+[  5.988560 0:2 ktracepoint:314] tracepoint registered: sched:sched_process_fork
+[  5.997423 0:2 ktracepoint:314] tracepoint registered: sched:sched_switch
+[  6.005753 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_clone
+[  6.014071 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_enter_openat
+[  6.023040 0:2 ktracepoint:314] tracepoint registered: syscalls:sys_mkdirat
+[  6.036663 0:2 starry_kernel::pseudofs:84] Initialize pseudofs...
+[  6.044674 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS0 registered: path=/serial@04140000, alias=Some(0), paddr=0x4140000, mapped=0xffffffc004140000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(44) }, mode=interrupt
+[  6.067374 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS1 registered: path=/serial@04150000, alias=Some(1), paddr=0x4150000, mapped=0xffffffc004150000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(45) }, mode=interrupt
+[  6.090064 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS2 registered: path=/serial@04160000, alias=Some(2), paddr=0x4160000, mapped=0xffffffc004160000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(46) }, mode=interrupt
+[  6.112750 0:2 starry_kernel::pseudofs::dev::tty::serial:343] ttyS3 registered: path=/serial@04170000, alias=Some(3), paddr=0x4170000, mapped=0xffffffc004170000, irq=IrqId { domain: IrqDomainId(7), hwirq: HwIrq(47) }, mode=interrupt
+[  6.135517 0:2 starry_kernel::pseudofs::dev::tty::serial:264] /dev/console bound to ttyS0
+[  6.146385 0:2 sg2002_tpu::tpu::device:181] TPU device initialized
+[  6.153992 0:2 starry_kernel::pseudofs::dev::tpu::device:235] [TPU] TDMA IRQ IrqId { domain: IrqDomainId(7), hwirq: HwIrq(76) } registered and enabled
+[  6.169207 0:2 starry_kernel::pseudofs::dev::tpu::device:315] [TPU] resource tdma=[0xc100000, +0x1000) tiu=[0xc101000, +0x1000) irq=Some(IrqId { domain: IrqDomainId(7), hwirq: HwIrq(76) }) irq_wait=true source=fdt
+[  6.192506 0:2 starry_kernel::pseudofs:78] Mounted devfs at /dev
+[  6.199991 0:15 starry_kernel::pseudofs::dev::tpu::device:261] [TPU] worker thread started
+[  6.209779 0:2 starry_kernel::pseudofs::usbfs:51] usbfs: initializing manager
+[  6.218471 0:2 starry_kernel::pseudofs::usbfs::manager:1389] usbfs: discovered 0 USB host(s)
+[  6.228489 0:2 starry_kernel::pseudofs::usbfs:54] usbfs: no USB host found, skip mounting usbfs
+[  6.238900 0:2 starry_kernel::pseudofs:78] Mounted tmpfs at /dev/shm
+[  6.249087 0:2 starry_kernel::pseudofs:78] Mounted tmpfs at /tmp
+[  6.256869 0:2 starry_kernel::dyn_debug:61] debug_init: initializing dynamic debug sites
+[  6.267876 0:2 starry_kernel::dyn_debug:64] debug_init: found 217 dynamic debug sites
+[  6.277184 0:2 starry_kernel::pseudofs::proc:73] Read kallsyms, size: 1319KB
+[  6.344536 0:2 starry_kernel::pseudofs:78] Mounted proc at /proc
+[  6.352197 0:2 starry_kernel::pseudofs:78] Mounted sysfs at /sys
+[  6.360157 0:2 starry_kernel::pseudofs:78] Mounted debug at /sys/kernel/debug
+[  6.368866 0:2 starry_kernel::task::timer:329] Initialize alarm...
+[  6.385415 0:18 starry_kernel::task::user:25] Enter user space: ip=0x10138, sp=0x3fffff630
+[  6.494695 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.494910 0:19 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3ffffee90
+[  6.513610 0:19 starry_kernel::task::ops:534] Task(19, "busybox") exit with code: 0
+[  6.514038 0:19 starry_kernel::task::signal:571] Send signal SIGCHLD to process 1
+[  6.515643 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.516376 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.541110 0:18 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.541481 0:20 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3ffffedd0
+[  6.626288 0:21 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff400
+[  6.638737 0:21 starry_kernel::task::ops:534] Task(21, "busybox") exit with code: 0
+[  6.639264 0:21 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.640651 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.640834 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.652208 0:22 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff400
+[  6.656104 0:22 starry_kernel::task::ops:534] Task(22, "busybox") exit with code: 0
+[  6.656294 0:22 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.657892 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.658071 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.751297 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.751636 0:23 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff500
+[  6.965307 0:23 starry_kernel::task::ops:534] Task(23, "busybox") exit with code: 0
+[  6.965725 0:23 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.967003 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.967495 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.971260 0:24 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff560
+[  6.985160 0:24 starry_kernel::task::ops:534] Task(24, "busybox") exit with code: 0
+[  6.985661 0:24 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  6.987016 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.987196 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  6.992668 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  6.992910 0:25 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff390
+[  7.104507 0:25 starry_kernel::task::ops:534] Task(25, "camera-export") exit with code: 0
+[  7.104806 0:25 starry_kernel::task::signal:571] Send signal SIGCHLD to process 20
+[  7.106012 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.106273 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(WNOHANG)
+[  7.110224 0:20 starry_kernel::syscall::task::wait:236] sys_waitpid <= pid: -1, options: WaitPidOptions(0x0)
+[  7.110458 0:26 starry_kernel::task::user:25] Enter user space: ip=0x8f4e8, sp=0x3fffff780

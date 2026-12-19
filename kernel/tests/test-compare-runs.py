@@ -119,6 +119,12 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(fixed.name, "jpu-v3-r3-RUN0001")
         report = compare.pooled_report([new.name, fixed.name])
         self.assertIn("[jpu-v3-r3] ", report)
+        for name in ("START.TXT", "READY.TXT"):
+            self.replace(name, "jpu-v3-r3", "jpu-v3-r4")
+        self.replace_both("jpu-v3-r3:", "jpu-v3-r4:")
+        latest = compare.archive(self.src)
+        self.assertEqual(latest.name, "jpu-v3-r4-RUN0001")
+        self.assertIn("[jpu-v3-r4] ", compare.pooled_report([latest.name]))
         self.assertEqual(report.count("same_fid_starts=12 uvc_error_packets=8"), 2)
 
     def test_v3_rejects_duplicate_timeout_for_one_decode_pass(self):

@@ -943,10 +943,20 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
             (res, t.elapsed().as_secs_f64() * 1000.0)
         });
         let tpu_start = Instant::now();
-        let model_res = (
+        let mut model_res = (
             open_model(&cli.model),
             tpu_start.elapsed().as_secs_f64() * 1000.0,
         );
+        if let Ok(model) = model_res.0.as_mut() {
+            let warm_start = Instant::now();
+            match model.warmup() {
+                Ok(fwd_us) => eprintln!(
+                    "[hunt] tpu warmup fwd_us={fwd_us} total_us={}",
+                    warm_start.elapsed().as_micros()
+                ),
+                Err(err) => eprintln!("[hunt] tpu warmup skipped: {err}"),
+            }
+        }
         let cam_res = cam_handle.join().unwrap_or_else(|_| {
             (
                 Err(std::io::Error::other("camera init thread panicked")),

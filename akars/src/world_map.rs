@@ -86,6 +86,7 @@ pub struct Object {
     pub observations: u32,
     pub missed_count: u16,
     pub failures: u16,
+    pub deposits: u8,
     pub state: State,
     pub cooldown_until: Option<Instant>,
     pub source: Option<usize>,
@@ -99,11 +100,18 @@ pub struct Object {
 
 impl Object {
     pub fn eligible(&self, now: Instant, cfg: &Config) -> bool {
+        let conf_floor = if self.kind == Kind::Ball && cfg.world_map.far_ball_min_confidence > 0.0 {
+            cfg.world_map
+                .min_confidence
+                .min(cfg.world_map.far_ball_min_confidence)
+        } else {
+            cfg.world_map.min_confidence
+        };
         matches!(
             self.state,
             State::Confirmed | State::Selected | State::Approaching
         ) && self.relocation.is_none()
-            && self.confidence >= cfg.world_map.min_confidence
+            && self.confidence >= conf_floor
             && !self.expired(now, cfg)
     }
     pub(crate) fn awaiting_confirmation(&self) -> bool {
@@ -136,7 +144,7 @@ impl Object {
         let (candidate, count) = self
             .relocation
             .filter(|(candidate, _)| {
-                candidate.distance(point) < merge * 0.5
+                candidate.distance(point) < merge * 0.65
                     && now.saturating_duration_since(self.last_seen) <= Duration::from_millis(700)
             })
             .unwrap_or((point, 0));
@@ -254,6 +262,7 @@ pub struct WorldMap {
     next_id: Id,
     pub carried: Option<Id>,
     pub releases: u32,
+    pub match_started: Option<Instant>,
 }
 
 impl WorldMap {
@@ -318,6 +327,24 @@ impl WorldMap {
         }
     }
 
+    /// Soft-degrade map tracks when odometry drift hits the reset ceiling instead of wiping all memory.
+    pub fn degrade_on_drift(&mut self) {
+        for entry in &mut self.slots {
+            let Some(item) = entry else {
+                continue;
+            };
+            if matches!(item.state, State::Carried | State::Deposited | State::PendingGrab) {
+                continue;
+            }
+            item.confidence = (item.confidence * 0.65).max(0.05);
+            item.error_mm = (item.error_mm * 1.5 + 140.0).min(450.0);
+            item.anchor = None;
+            item.contact = None;
+            item.relocation = None;
+            item.source = None;
+        }
+    }
+
     pub fn begin_frame(&mut self, now: Instant, cfg: &Config) {
         for slot in &mut self.slots {
             let Some(item) = slot else {
@@ -353,8 +380,10 @@ impl WorldMap {
                 let priority = match item.state {
                     State::Deposited => 0,
                     State::Lost => 1,
-                    State::Tentative => 2,
-                    State::Confirmed => 3,
+                    State::Cooldown => 2,
+                    State::Tentative => 3,
+                    State::Confirmed if item.missed_count >= 3 => 4,
+                    State::Confirmed => 5,
                     _ => return None,
                 };
                 Some((priority, item.last_seen, index))
@@ -383,6 +412,7 @@ impl WorldMap {
         now: Instant,
         cfg: &Config,
     ) {
+        self.match_started.get_or_insert(now);
         let count = observations
             .len()
             .min(if kind == Kind::Ball { BALLS } else { BUCKETS });
@@ -429,15 +459,21 @@ impl WorldMap {
                 }
                 let distance = item.position.distance(world);
                 let error = obs.measurement.error_mm + item.uncertainty(now);
+                let (expected, angle) = pose.relative(item.position);
+                let far_scale = if kind == Kind::Bucket && cfg.world_map.far_bucket_range_scale > 0.0 {
+                    1.0 + cfg.world_map.far_bucket_range_scale
+                        * (range.min(expected).max(0.) / 1000.0)
+                } else {
+                    1.0
+                };
                 let radius = if item.state == State::Cooldown {
                     (merge * 0.85).max(50.)
                 } else {
-                    (merge * 0.55 + error * 0.65).clamp(
+                    (merge * 0.55 + error * 0.65 * far_scale).clamp(
                         merge * 0.58,
-                        merge * if kind == Kind::Ball { 2. } else { 1.5 },
+                        merge * if kind == Kind::Ball { 2. } else { 1.5 * far_scale },
                     )
                 };
-                let (expected, angle) = pose.relative(item.position);
                 let bearing = Point::default().bearing(local);
                 let lateral = wrap_angle(angle - bearing).abs() * range.min(expected);
                 let scale =
@@ -447,7 +483,47 @@ impl WorldMap {
                 }
             }
         }
-        let matches = assign(&costs, count);
+        let matches = {
+            let mut m = assign(&costs, count);
+            // For buckets with far_bucket_range_scale enabled, prevent drifted unseen copies from
+            // spawning duplicate phantom bucket tracks by allowing re-association to a nearby unseen
+            // bucket track that has already missed frames.
+            if kind == Kind::Bucket && cfg.world_map.far_bucket_range_scale > 0.0 {
+                for index in 0..count {
+                    if m[index].is_some() {
+                        continue;
+                    }
+                    let snapshot = m;
+                    let world = points[index];
+                    let range = Point::default().distance(observations[index].measurement.local);
+                    let far_scale = 1.0 + cfg.world_map.far_bucket_range_scale * (range / 1000.0);
+                    let max_reassoc = (merge * 1.4 * far_scale).min(680.);
+                    let best_stale = self
+                        .slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(slot, entry)| {
+                            let item = entry.as_ref()?;
+                            if item.kind != Kind::Bucket
+                                || item.source.is_some()
+                                || snapshot[..count].contains(&Some(slot))
+                                || !matches!(item.state, State::Confirmed | State::Lost)
+                                || now.saturating_duration_since(item.last_seen)
+                                    < Duration::from_millis(400)
+                            {
+                                return None;
+                            }
+                            let dist = item.position.distance(world);
+                            (dist <= max_reassoc).then_some((dist, slot))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    if let Some((_, slot)) = best_stale {
+                        m[index] = Some(slot);
+                    }
+                }
+            }
+            m
+        };
         for (slot, entry) in self.slots.iter_mut().enumerate() {
             let Some(item) = entry else {
                 continue;
@@ -517,7 +593,12 @@ impl WorldMap {
                 let range = Point::default().distance(measurement.local);
                 if let Some(slot) = matches[index] {
                     let item = self.slots[slot].as_mut().unwrap();
-                    if !item.confirm_position(point, merge, measurement.error_mm, frames, now) {
+                    let reloc_frames = if kind == Kind::Bucket && cfg.world_map.far_bucket_range_scale > 0.0 {
+                        frames.saturating_add(2)
+                    } else {
+                        frames
+                    };
+                    if !item.confirm_position(point, merge, measurement.error_mm, reloc_frames, now) {
                         item.last_seen = now;
                         item.source = Some(obs.source);
                         continue;
@@ -531,9 +612,11 @@ impl WorldMap {
                         anchor.distance(point) > anchor_limit || residual > merge * 0.9
                     }) {
                         item.anchor = None;
-                        item.state = State::Tentative;
                         item.contact = None;
-                        item.streak = 0;
+                        if !(kind == Kind::Bucket && cfg.world_map.far_bucket_range_scale > 0.0) {
+                            item.state = State::Tentative;
+                            item.streak = 0;
+                        }
                     }
                     item.position = item.position.blend(point, gain);
                     item.error_mm = (1. - gain) * item.error_mm
@@ -573,6 +656,7 @@ impl WorldMap {
                         observations: 1,
                         missed_count: 0,
                         failures: 0,
+                        deposits: 0,
                         state: if frames == 1 {
                             State::Confirmed
                         } else {
@@ -634,15 +718,25 @@ impl WorldMap {
         now: Instant,
         cfg: &Config,
     ) -> Option<Point> {
+        let relaxed = cfg.planner.contact_decay_ema;
         let item = self.change(id)?;
         let (range, angle) = pose.relative(item.position);
+        let max_range = if relaxed { 580. } else { 550. };
+        let min_range = if relaxed { 140. } else { 170. };
+        let max_angle = if relaxed { 0.42 } else { 0.30 };
+        let max_seen_ms = if relaxed { 350 } else { 150 };
+        let min_obs = if relaxed {
+            u32::from(cfg.world_map.bucket_confirm_frames.max(2))
+        } else {
+            u32::from(cfg.world_map.bucket_confirm_frames.max(3))
+        };
         if item.kind != Kind::Bucket
             || !item.eligible(now, cfg)
-            || !item.visible()
-            || item.observations < u32::from(cfg.world_map.bucket_confirm_frames.max(3))
-            || now.saturating_duration_since(item.last_seen) > Duration::from_millis(150)
-            || !(170.0..=550.).contains(&range)
-            || angle.abs() > 0.3
+            || (!relaxed && !item.visible())
+            || item.observations < min_obs
+            || now.saturating_duration_since(item.last_seen) > Duration::from_millis(max_seen_ms)
+            || !(min_range..=max_range).contains(&range)
+            || angle.abs() > max_angle
         {
             return None;
         }
@@ -819,7 +913,57 @@ impl WorldMap {
                 Some(now + Duration::from_secs(cfg.planner.failed_ball_cooldown_sec.clamp(1, 600)));
         }
     }
+
+    /// Put the obstructing bucket ahead of `pose` into cooldown so multi-ball transport routes to another bucket.
+    pub fn force_bucket_cooldown(&mut self, pose: Pose, now: Instant, cfg: &Config) -> Option<Id> {
+        let target_id = self
+            .objects()
+            .filter(|item| {
+                item.kind == Kind::Bucket
+                    && item.eligible(now, cfg)
+                    && (cfg.planner.bucket_capacity == 0
+                        || item.deposits < cfg.planner.bucket_capacity)
+            })
+            .filter_map(|item| {
+                let (range, angle) = pose.relative(item.position);
+                let ahead = range < 900. && angle.abs() < 1.1;
+                ahead.then_some((range, item.id))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id)| id)
+            .or_else(|| {
+                self.objects()
+                    .filter(|item| {
+                        item.kind == Kind::Bucket
+                            && item.eligible(now, cfg)
+                            && (cfg.planner.bucket_capacity == 0
+                                || item.deposits < cfg.planner.bucket_capacity)
+                    })
+                    .filter_map(|item| {
+                        let (range, _) = pose.relative(item.position);
+                        (range < 1600.).then_some((range, item.id))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, id)| id)
+            });
+        if let Some(id) = target_id {
+            if let Some(item) = self.change(id) {
+                item.failures = item.failures.saturating_add(1);
+                item.state = State::Cooldown;
+                item.anchor = None;
+                item.contact = None;
+                item.cooldown_until = Some(
+                    now + Duration::from_secs(cfg.planner.failed_ball_cooldown_sec.clamp(8, 600)),
+                );
+            }
+        }
+        target_id
+    }
     pub fn held(&mut self, id: Id) {
+        let picked_pos = self
+            .get(id)
+            .filter(|item| item.kind == Kind::Ball && item.state == State::PendingGrab)
+            .map(|item| item.position);
         if let Some(item) = self
             .change(id)
             .filter(|item| item.kind == Kind::Ball && item.state == State::PendingGrab)
@@ -827,6 +971,23 @@ impl WorldMap {
             item.state = State::Carried;
             item.source = None;
             self.carried = Some(id);
+        }
+        // Clear any drifted unseen duplicate ball tracks sitting directly on top of the just-grabbed ball.
+        if let Some(pos) = picked_pos {
+            for entry in &mut self.slots {
+                let Some(other) = entry else {
+                    continue;
+                };
+                if other.kind == Kind::Ball
+                    && other.id != id
+                    && other.source.is_none()
+                    && matches!(other.state, State::Confirmed | State::Tentative | State::Lost)
+                    && other.position.distance(pos) <= 135.
+                {
+                    other.state = State::Deposited;
+                    other.missed_count = 10;
+                }
+            }
         }
     }
     pub fn dropped(&mut self, pose: Pose, now: Instant) {
@@ -847,11 +1008,13 @@ impl WorldMap {
             .and_then(|id| self.change(id))
             .filter(|item| item.kind == Kind::Bucket)
         {
-            if !cfg.world_map.assist_only
+            if (!cfg.world_map.assist_only || cfg.planner.contact_decay_ema)
                 && item.position.distance(position) <= cfg.world_map.bucket_merge_radius_mm
             {
-                item.position = item.position.blend(position, 0.4);
+                let weight = if cfg.world_map.assist_only { 0.25 } else { 0.4 };
+                item.position = item.position.blend(position, weight);
             }
+            item.deposits = item.deposits.saturating_add(1);
             item.anchor = None;
             if cfg.assist() && cfg.planner.contact_loop {
                 item.streak = 0;

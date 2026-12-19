@@ -62,6 +62,33 @@ include!("../.build-tools/uvc-capture-under-test.rs");
 #[cfg(feature = "uvc-soi-resync")]
 include!("../.build-tools/uvc-r2-under-test.rs");
 
+#[cfg(feature = "uvc-packet-guard")]
+#[test]
+fn damaged_packet_drops_partial_frame_until_fresh_start() {
+    for damage in [0, 1, 2] {
+        reset_frame_continuity();
+        take_uvc_counts();
+        let mut state = FrameState::WaitFirstSwitch { last_fid: None };
+        let mut len = 0;
+        let first = [2, 0, 0xff, 0xd8, 0x11];
+        let tail = [2, 2, 0x44, 0xff, 0xd9];
+        assert!(!process_packet(&first, &mut state, &mut len, 32, &mut 0).unwrap());
+        assert_eq!(len, 3);
+        if damage == 0 {
+            discard_partial_frame(&mut state, &mut len);
+        } else {
+            let middle = if damage == 1 { [7, 0, 0x22] } else { [2, 0x40, 0x22] };
+            assert!(!process_packet(&middle, &mut state, &mut len, 32, &mut 0).unwrap());
+        }
+        assert!(!process_packet(&tail, &mut state, &mut len, 32, &mut 0).unwrap());
+        assert_eq!(len, 0);
+        assert_eq!(take_uvc_counts(), (0, 1));
+        let next = [2, 3, 0xff, 0xd8, 0x55, 0xff, 0xd9];
+        assert!(process_packet(&next, &mut state, &mut len, 32, &mut 0).unwrap());
+        assert_eq!(dwc2_ep0::dma_rx_slice(0, len).unwrap(), &next[2..]);
+    }
+}
+
 #[cfg(feature = "uvc-soi-resync")]
 #[test]
 fn resync_requires_fresh_soi_and_handles_microframe_wrap() {

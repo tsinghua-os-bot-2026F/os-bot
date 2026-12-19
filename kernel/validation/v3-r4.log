@@ -1,0 +1,134 @@
+SG2002 jpu-v3-r4 / 2026-12-13 / selected local test output
+--- Toolchains ---
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+rustc 1.98.0-nightly (57d06900f 2026-05-27)
+riscv64-unknown-linux-musl-gcc (Xuantie-900 linux-6.6.36 musl gcc Toolchain V3.4.0 B-20260323) 14.3.0
+QEMU emulator version 10.0.13 (Debian 1:10.0.13+ds-0+deb13u1)
+--- Preparation and FIT payload SHA-256 ---
+Verified 31 modified files in tgoskits-88d98bd140358a947dc5baab2d6feb69e27b8e72
+Verified 9 modified files in vendor/sg200x-bsp
+Verified 1 modified files in vendor/starry-fatfs
+jpu-v3-r4.fit.log:Verified kernel payload: 483899c6d6dc27a32e0f31f9e647d209e60d823eb3b952a1b191e6bb33f4b39e
+sd-export-jpu-v3-r4.fit.log:Verified kernel payload: d3ec1f65e549475af1faefbe97e9e5939c76b8b22fd8adf66d6c80c73af82600
+--- akars host, locked/offline ---
+test frame_feed::tests::advancing_cutoff_rejects_a_late_frame_after_timeout ... ok
+test serial::rx_flush_propagates_an_ioctl_error ... ok
+test result: ok. 179 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.01s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test camera_kernel_contract ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+--- Camera and recovery fixtures ---
+Ran 15 tests in 0.133s
+test changed_dimensions_with_same_size_do_not_reach_copyout ... ok
+cvi-camera jpu-v3-r4: jpeg=2 aligned_256=1 retries=1 recovered=1 jpeg_bytes=8219 same_fid=3 uvc_err=2
+test damaged_packet_drops_partial_frame_until_fresh_start ... ok
+mmio.log:test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+storage.log:test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+storage.log:test result: ok. 82 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.03s
+storage.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 82 filtered out; finished in 0.00s
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+<build>/kernel/.build-tools/replay-9yp8qotz/empty.ext4: 13/8192 files (7.7% non-contiguous), 1583/8192 blocks
+e2fsck replayed the two rsext4 blocks, including the escaped payload.
+--- Error injection and UART ---
+r4 ABI: CameraDiag fields match, ioctl 7 and TCFLSH implemented
+event=0x1 id=1 poll=false handle_irq_error=false run_one=Ok(()) calls=1 stats=(1, 0)
+event=0x1 id=1 poll=true handle_irq_error=false run_one=Ok(()) calls=1 stats=(0, 1)
+event=0x1 id=0 poll=false handle_irq_error=false run_one=Err(TdmaError(0)) calls=1 stats=(1, 0)
+event=0x2 id=1 poll=false handle_irq_error=true run_one=Err(TdmaError(2)) calls=1 stats=(1, 0)
+event=0x2 id=1 poll=true handle_irq_error=false run_one=Err(TdmaError(2)) calls=1 stats=(0, 1)
+event=0x3 id=1 poll=false handle_irq_error=true run_one=Err(TdmaError(3)) calls=1 stats=(1, 0)
+event=0x8000 id=1 poll=false handle_irq_error=false run_one=Err(TdmaError(32768)) calls=1 stats=(1, 0)
+event=0x0 id=0 poll=false handle_irq_error=false run_one=Err(Timeout) calls=100000 stats=(0, 0)
+sync=false mounts=1 RECOVER=[false, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+sync=false mounts=2 RECOVER=[false, true, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+sync=false mounts=3 RECOVER=[false, true, true, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+sync=true mounts=1 RECOVER=[false, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+sync=true mounts=2 RECOVER=[false, true, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+sync=true mounts=3 RECOVER=[false, true, true, true] valid_commit=true replayed=true next_s_start=0 next_recover=true
+inconsistent s_start=1024 / s_maxlen=1024 rw_mount_ok=false
+journal superblock EIO propagated
+retry after first superblock write failure succeeded
+test serial_core::tests::input_flush_discards_pending_uart_and_ring_data_without_touching_tx ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+--- Clippy ---
+warning: `sg200x-bsp` (lib) generated 4 warnings (run `cargo clippy --fix --lib -p sg200x-bsp -- --no-deps` to apply 2 suggestions)
+warning: `ax-driver` (lib) generated 2 warnings (run `cargo clippy --fix --lib -p ax-driver -- --no-deps` to apply 2 suggestions)
+warning: `ax-fs-ng` (lib) generated 1 warning (run `cargo clippy --fix --lib -p ax-fs-ng -- --no-deps` to apply 1 suggestion)
+warning: `starry-kernel` (lib) generated 1 warning
+--- Factory baseline, independent readback ---
+  /root/yolov8n_tennis_v4.cvimodel: 3540016 bytes mode 100644 sha256 72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d
+RESULT: PASS
+--- Card payloads, after ext4 updates ---
+verified 06a8f441f2e505530571267a1a602c25f9498fb16576ce1a659f3d0dc6b3e9f7 100755 2316032 /root/akars
+verified fafc7de1128574dc4712bb6543b46e89a23aa814b460c17f3e97cf85de465fe8 100644 3798 /root/akars.toml
+verified 72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d 100644 3540016 /root/yolov8n_tennis_v4.cvimodel
+verified 968cd7c6058189ea2977b45fe1715cc40f0f10bbb75a535000a82215f5df225d 100755 5527768 /root/AKA-00/aka-capp
+verified 21860157769938aa98b8d3752d1c33429378825f14df8e9eed2ce4101821b243 100755 922 /etc/init.d/starry-akars
+verified f58d3293d3c211ccf5dfdf0d02636e7d25b6150002338c5bc5e0145f38f9eee7 100755 1974 /usr/bin/starry-run-case-tests
+verified 42357cdb0072f8971dce50ff3a82c78348d54e5100414765b2d3547ca4ca4823 100755 42976 /root/camera-export
+PASS selfcheck f44bd48492214cb0d92e6ccfc735a60739f46234e2d187fa2855195965a9af72 <build>/rc1/chenlongos-jpu-v3-r4-akars-selfcheck.img
+verified 06a8f441f2e505530571267a1a602c25f9498fb16576ce1a659f3d0dc6b3e9f7 100755 2316032 /root/akars
+verified fafc7de1128574dc4712bb6543b46e89a23aa814b460c17f3e97cf85de465fe8 100644 3798 /root/akars.toml
+verified 72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d 100644 3540016 /root/yolov8n_tennis_v4.cvimodel
+verified 968cd7c6058189ea2977b45fe1715cc40f0f10bbb75a535000a82215f5df225d 100755 5527768 /root/AKA-00/aka-capp
+verified 21860157769938aa98b8d3752d1c33429378825f14df8e9eed2ce4101821b243 100755 922 /etc/init.d/starry-akars
+verified ccb1be91eeb1790b2496f487c2bba5ee41248c7edd5d8f7413d90c01e55f83ad 100755 423 /usr/bin/starry-run-case-tests
+PASS hunt a493423dbb921596cf9863b773a0cd86b99c3a0d905934118f9a4727b0bb4274 <build>/rc1/chenlongos-jpu-v3-r4-akars-hunt.img
+--- Generic QEMU CPU, factory musl (initial compatibility probe) ---
+[  1.440955 0:20 starry_kernel::task::user:234] user exception: ip=0x6011c748, fault_addr=0x2672d7, kind=IllegalInstruction, esr=0x0, ec=0x2, iss=0x0, info=ExceptionInfo { e: IllegalInstruction, stval: 2519767 }
+[  1.441232 0:20 starry_kernel::task::signal:653] Synchronous-exception fatal signal SIGILL on tid=20
+--- QEMU test, generic musl only, missing devices expected ---
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+rootfs: 371/25600 files (0.5% non-contiguous), 14911/25600 blocks
+[config] loaded /root/akars.toml
+[selfcheck] config=/root/akars.toml model=/root/yolov8n_tennis_v4.cvimodel
+[selfcheck] bucket LUT (red) warmed in 4.39ms
+[selfcheck] [FAIL] camera /dev/cvi-usb-camera0: No such file or directory (os error 2)
+[selfcheck] [FAIL] model /root/yolov8n_tennis_v4.cvimodel: TPU device /dev/cvi-tpu0 is missing
+[selfcheck] [FAIL] motor /dev/ttyS1: No such file or directory (os error 2)
+[selfcheck] [FAIL] arm /dev/ttyS2: No such file or directory (os error 2)
+[selfcheck] RESULT: 4 FAILURE(S)
+result=FAILED
+akars_exit=1
+pinmux_exit=2
+snapshot_exit=0
+[config] loaded /root/akars.toml
+[selfcheck] config=/root/akars.toml model=/root/yolov8n_tennis_v4.cvimodel
+[selfcheck] bucket LUT (red) warmed in 4.01ms
+[selfcheck] [FAIL] camera /dev/cvi-usb-camera0: No such file or directory (os error 2)
+[selfcheck] [FAIL] model /root/yolov8n_tennis_v4.cvimodel: TPU device /dev/cvi-tpu0 is missing
+[selfcheck] [FAIL] motor /dev/ttyS1: No such file or directory (os error 2)
+[selfcheck] [FAIL] arm /dev/ttyS2: No such file or directory (os error 2)
+[selfcheck] RESULT: 4 FAILURE(S)
+result=FAILED
+akars_exit=1
+pinmux_exit=2
+snapshot_exit=0
+fsck.fat 4.2 (2021-01-31)
+rootfs: recovering journal
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+rootfs: 373/25600 files (0.5% non-contiguous), 14913/25600 blocks
+PASS: QEMU generic musl only. Two no-device failures reported and archived.
+--- Camera QEMU ---
+success=409/1024 warmup_errors=153/256
+variant=jpu-v3-r4
+result=COMPLETE_WITH_ERRORS
+csv_rows=1024
+variant=jpu-v3-r4
+variant=jpu-v3-r4
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+result=CAPTURE_FAILED
+Verified FAT output survives shutdown and two boots keep separate run directories.

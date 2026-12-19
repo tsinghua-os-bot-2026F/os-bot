@@ -2,6 +2,8 @@
 
 2026「AI原点杯」全国高校机器人网球抓取大赛（SG2002 + StarryOS / ChenLongOS + Rust `akars`）代码、内核补丁与全轮次优化文档仓库。
 
+**首次上板**　使用 [r4 实地测试卡与操作说明](kernel/validation/v3-r4-field.md)。整卡默认上电自检、连续取帧、拍照并把结果写到 BOOT。首次测试架空车轮。旧版 `hunt` 卡上电会自主行驶并操作机械臂。
+
 ## 仓库目录结构
 
 - `akars/` — SG2002 RISC-V 网球抓取主控 Rust 程序（工作流 A 运动/抓取控制、工作流 B 视觉/混合追桶、工作流 C 相机控制与零拷贝消费、TPU 异步推理、6 头原生 INT8 DFL 解码、selfcheck 自检）
@@ -38,13 +40,13 @@
 
 ## 相机内核实验
 
-三轮 v2 实车测试共完成 3072 次正式取帧，8 次失败各耗时约 2.055 秒。v3 针对 JPU 持续缺输入加入限时等待、复位确认和一次重取，尚待实车验证。请用备用卡运行 [无人值守测试](kernel/README.md#生成无人值守测试卡)。
+三轮 v2 实车测试共完成 3072 次正式取帧，8 次失败各耗时约 2.055 秒。v3 针对 JPU 持续缺输入加入限时等待、复位确认和一次重取。[r3 首轮实车测试](kernel/validation/v3-r3.md) 正式取帧 1024 次均首次成功。可用备用卡运行 [无人值守测试](kernel/README.md#生成无人值守测试卡)。
 
-`kernel/` 的 v3 整卡镜像运行独立取帧基准。[Workstream C](workstream-c/README.md) 使用另一组内核和 `akars selfcheck`，从 Phase 0 开始验收。两套补丁各自基于固定上游版本，分别构建、测试和归档。根目录的 `starryos.uimg` 保留原厂版本。
+`kernel/` 的 r4 提供实地测试卡、相机专项卡、akars 自检卡和自动运行卡。[Workstream C](workstream-c/README.md) 使用另一组内核和 `akars selfcheck`，从 Phase 0 开始验收。两套补丁各自基于固定上游版本，分别构建、测试和归档。根目录的 `starryos.uimg` 保留原厂版本。
 
 **有线联调** 使用[有线调试说明](有线调试说明.md)。`wired-r3` 将线上 `1dc0c71` 的相机恢复、C906 DMA 映射和 JBD2 校验合入有线内核，保留 `akars` 的诊断接口和 SD 单块轮询。`14` 安装基于 R3 的 `wired-hybrid`，启用 ELF 加载优化和内置 384 模型，保留 SSH 和手动抓球，不自动预热。`12` 仍选原 `wired12`，`13` 连接小车。合并版实车性能待测。另见[刷卡与备份](刷卡说明.md)和[实机测试清单](实机测试说明.md)。
 
-从仓库根目录运行以下命令即可复算三轮数据，无需板卡或交叉工具链。
+从仓库根目录运行以下命令即可复算已有实车数据，无需板卡或交叉工具链。
 
 ```bash
 python3 kernel/camera-board-test/compare-runs.py

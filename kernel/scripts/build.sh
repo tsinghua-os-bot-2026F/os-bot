@@ -29,7 +29,7 @@ bindgen_args="--target=riscv64-linux-musl --sysroot=$sysroot -march=rv64gc -mabi
 xtask=(env "BINDGEN_EXTRA_CLANG_ARGS_riscv64gc-unknown-linux-musl=$bindgen_args" cargo xtask)
 board_config=os/StarryOS/configs/board/aka-00-sg2002.toml
 if [[ "$0" == "${BASH_SOURCE[0]}" && "$#" -eq 0 ]]; then
-    set -- sd-export-jpu-v3-r3 jpu-v3-r3
+    set -- sd-export-jpu-v3-r4 jpu-v3-r4
 fi
 for variant in "$@"; do
     if [[ "$variant" == sd-export-qemu ]]; then
@@ -50,6 +50,7 @@ EOF
         jpu-v3|sd-export-jpu-v3) feature=sg2002-camera-jpu-v3 ;;
         jpu-v3-r2|sd-export-jpu-v3-r2) feature=sg2002-camera-jpu-v3-r2 ;;
         jpu-v3-r3|sd-export-jpu-v3-r3) feature=sg2002-camera-jpu-v3-r3 ;;
+        jpu-v3-r4|sd-export-jpu-v3-r4) feature=sg2002-camera-jpu-v3-r4 ;;
         sd-export) feature=sg2002-camera-sd-export ;;
         *) printf 'Unknown variant: %s\n' "$variant" >&2; exit 2 ;;
     esac

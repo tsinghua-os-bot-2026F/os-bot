@@ -16,6 +16,11 @@ rustc="$HOME/.cargo/bin/rustc"
     tests/test-camera-optimizations.rs -o .build-tools/test-uvc-r2
 .build-tools/test-uvc-r2 --test-threads=1
 "$rustc" +nightly-2026-05-28 --edition 2024 --test -D warnings \
+    --cfg 'feature="jpu-frame-buffer-reuse"' --cfg 'feature="uvc-eoi-on-boundary"' \
+    --cfg 'feature="uvc-soi-resync"' --cfg 'feature="uvc-packet-guard"' \
+    tests/test-camera-optimizations.rs -o .build-tools/test-uvc-r4
+.build-tools/test-uvc-r4 --test-threads=1
+"$rustc" +nightly-2026-05-28 --edition 2024 --test -D warnings \
     --cfg 'feature="jpu-stream-guard"' tests/test-jpu-stream.rs -o .build-tools/test-jpu-stream
 .build-tools/test-jpu-stream
 

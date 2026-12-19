@@ -2,6 +2,54 @@ use core::time::Duration;
 
 use ax_runtime::hal::time::monotonic_time;
 
+// ioctl 7 is shared with akars/src/camera.rs. This lifetime counter is
+// independent of the 256-request logging window. Zero flags denote auto mode.
+#[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct CameraDiag {
+    pub(super) frames_ok: u64,
+    pub(super) sum_uvc_us: u64,
+    pub(super) sum_jpu_us: u64,
+    pub(super) sum_copy_us: u64,
+    pub(super) last_uvc_us: u32,
+    pub(super) last_jpu_us: u32,
+    pub(super) last_copy_us: u32,
+    pub(super) invalid_frames: u32,
+    pub(super) uvc_recoveries: u32,
+    pub(super) jpu_resets: u32,
+    pub(super) last_wait_uframes: u16,
+    pub(super) ctrl_flags: u16,
+    pub(super) cur_exposure_100us: u32,
+}
+
+#[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+const _: () = {
+    assert!(size_of::<CameraDiag>() == 64);
+    assert!(core::mem::offset_of!(CameraDiag, last_wait_uframes) == 56);
+    assert!(core::mem::offset_of!(CameraDiag, cur_exposure_100us) == 60);
+};
+
+#[cfg(feature = "sg2002-camera-jpu-v3-r4")]
+impl CameraDiag {
+    pub(super) fn delivered(&mut self, sample: &FrameSample, wait: u16) {
+        let us = |stage: Stage| {
+            sample.elapsed[stage as usize]
+                .unwrap_or_default()
+                .as_micros()
+                .min(u32::MAX as u128) as u32
+        };
+        self.frames_ok = self.frames_ok.saturating_add(1);
+        self.last_wait_uframes = wait;
+        self.last_uvc_us = us(Stage::Uvc);
+        self.last_jpu_us = us(Stage::JpuInit).saturating_add(us(Stage::JpuDecode));
+        self.last_copy_us = us(Stage::CopyOut);
+        self.sum_uvc_us = self.sum_uvc_us.saturating_add(u64::from(self.last_uvc_us));
+        self.sum_jpu_us = self.sum_jpu_us.saturating_add(u64::from(self.last_jpu_us));
+        self.sum_copy_us = self.sum_copy_us.saturating_add(u64::from(self.last_copy_us));
+    }
+}
+
 const REPORT_INTERVAL: u16 = 256;
 const UPPER_US: [u64; 15] = [
     100, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 33_000, 50_000, 66_000, 100_000, 250_000,
@@ -125,7 +173,9 @@ impl FrameProfile {
         #[cfg(feature = "sg2002-camera-jpu-v3-r2")]
         {
             let (same_fid, uvc_err) = sg200x_bsp::usb::class::uvc::take_uvc_counts();
-            let revision = if cfg!(feature = "sg2002-camera-jpu-v3-r3") {
+            let revision = if cfg!(feature = "sg2002-camera-jpu-v3-r4") {
+                "r4"
+            } else if cfg!(feature = "sg2002-camera-jpu-v3-r3") {
                 "r3"
             } else {
                 "r2"

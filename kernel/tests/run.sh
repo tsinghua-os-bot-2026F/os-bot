@@ -18,10 +18,13 @@ case "${1:-host}" in
     storage)
         bash tests/check-storage.sh
         ;;
+    r4)
+        bash tests/check-r4.sh
+        ;;
     qemu)
         image="${2:-camera-board-test/chenlongos-camera-autotest-v3.img}"
         bash tests/check-camera-csv-qemu.sh "$image" "${3:-jpu-v3}"
         bash tests/check-autotest-qemu.sh "$image"
         ;;
-    *) echo 'Usage: bash tests/run.sh [host|mmio|storage|qemu [image [variant]]]' >&2; exit 2 ;;
+    *) echo 'Usage: bash tests/run.sh [host|mmio|storage|r4|qemu [image [variant]]]' >&2; exit 2 ;;
 esac

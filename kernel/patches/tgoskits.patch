@@ -47,7 +47,7 @@ diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
      "ax-runtime/irq",
      "ax-driver/usb",
      "dep:ax-dma",
-@@ -40,6 +41,14 @@
+@@ -40,6 +41,15 @@
      "dep:sg200x-bsp",
      "dep:tock-registers",
  ]
@@ -59,6 +59,7 @@ diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
 +sg2002-camera-jpu-v3 = ["sg2002-camera-profile", "sg200x-bsp/jpu-bounded-wait"]
 +sg2002-camera-jpu-v3-r2 = ["sg2002-camera-jpu-v3", "sg200x-bsp/jpu-stream-guard", "sg200x-bsp/uvc-soi-resync"]
 +sg2002-camera-jpu-v3-r3 = ["sg2002-camera-jpu-v3-r2"]
++sg2002-camera-jpu-v3-r4 = ["sg2002-camera-jpu-v3-r3", "sg200x-bsp/uvc-packet-guard"]
  stack-guard-page = ["ax-runtime/stack-guard-page"]
  stack-protector = ["ax-runtime/stack-protector"]
  axtest = []
@@ -79,16 +80,29 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
  const IOBLK_G1_USB_VBUS_DET_OFF: usize = 0x020;
  
  const VBUS_GPIO_PIN: u8 = 6;
-@@ -77,6 +84,8 @@
+@@ -61,6 +68,8 @@
+ pub const CVI_CAMERA_IOCTL_GET_INFO: u32 = 2;
+ pub const CVI_CAMERA_IOCTL_GET_FRAME: u32 = 3;
+ pub const CVI_CAMERA_IOCTL_GET_YUV_FRAME: u32 = 4;
++#[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++pub const CVI_CAMERA_IOCTL_GET_DIAG: u32 = 7;
+ 
+ #[repr(C)]
+ #[derive(Clone, Copy, Debug, Default)]
+@@ -77,6 +86,12 @@
      /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
      session: Option<UvcSession>,
      jpu: Option<JpuDecoder>,
 +    #[cfg(feature = "sg2002-camera-jpu-v3")]
 +    yuv_requests: u64,
++    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++    diag: profile::CameraDiag,
++    #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++    reported_size: Option<(u32, u32)>,
      /// 板级平台初始化（时钟/PHY/VBUS/MMIO 基址/DWC2 probe）只做一次；热拔插重 open
      /// 时不重复——控制器由 `UvcSession::open` 内部 `dwc2_host_init` 重新 bring-up。
      platform_inited: bool,
-@@ -88,6 +97,8 @@
+@@ -88,6 +103,8 @@
  
  pub struct CviCamera {
      state: Mutex<UsbCameraState>,
@@ -97,7 +111,53 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
  }
  
  fn ep0_dma_virt_to_phys(p: *const u8) -> u32 {
-@@ -300,10 +311,22 @@
+@@ -168,7 +185,7 @@ impl UsbCameraState {
+         }
+         pinmux_usb_vbus_det_gpio_output_prep();
+         enable_usb_vbus_gpio();
+-        ax_task::sleep(Duration::from_micros(2_000_000));
++        // UvcSession::open waits for root-port connection after DWC2 host init.
+ 
+         usb::set_dwc2_base_virt(iomap_usize(DWC2_BASE, REG_MMIO_SIZE));
+         usb::set_cv182x_phy_base_virt(iomap_usize(CV182X_USB2_PHY_BASE, REG_MMIO_SIZE));
+@@ -233,6 +250,11 @@
+     fn info(&mut self) -> VfsResult<CameraInfo> {
+         self.ensure_initialized()?;
+         let session = self.session.as_ref().ok_or(AxError::BadState)?;
++        #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++        {
++            let sel = session.selection();
++            self.reported_size = Some((u32::from(sel.frame_w), u32::from(sel.frame_h)));
++        }
+         Ok(CameraInfo {
+             width: session.selection().frame_w,
+             height: session.selection().frame_h,
+@@ -254,12 +276,24 @@
+                 .as_mut()
+                 .expect("session set by ensure_initialized")
+                 .capture_recovering();
++            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++            {
++                let rearmed = self.session.as_mut().unwrap().take_rearms();
++                self.diag.uvc_recoveries = self.diag.uvc_recoveries.saturating_add(rearmed);
++                if res.is_err() {
++                    self.diag.uvc_recoveries = self.diag.uvc_recoveries.saturating_add(1);
++                }
++            }
+             match res {
+                 Ok(jpeg) => {
+                     let n = jpeg.len();
+                     let bad_header = n < 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8;
+                     let bad_footer = n < 2 || jpeg[n - 2] != 0xff || jpeg[n - 1] != 0xd9;
+                     if n < MIN_VALID_JPEG_BYTES || bad_header || bad_footer {
++                        #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++                        {
++                            self.diag.invalid_frames = self.diag.invalid_frames.saturating_add(1);
++                        }
+                         warn!(
+                             "cvi-camera: invalid frame size={n} (attempt {}); retry",
+                             attempt + 1
+@@ -300,10 +334,22 @@
          Ok(self.jpu.as_mut().unwrap())
      }
  
@@ -124,7 +184,7 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
              Ok(r) => r,
              Err(e) => {
                  // 解卡：sg200x-bsp 的 `start_decode` 在 `START_PIC` 前不做 `START_INIT` 软
-@@ -315,7 +338,7 @@
+@@ -315,7 +361,7 @@
                  return Err(AxError::Io);
              }
          };
@@ -133,7 +193,7 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
              "cvi-camera: JPU decode OK {}x{} yuv={} bytes",
              result.width,
              result.height,
-@@ -329,6 +352,8 @@
+@@ -329,6 +375,8 @@
      pub fn new() -> Self {
          Self {
              state: Mutex::new(UsbCameraState::default()),
@@ -142,9 +202,16 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
          }
      }
  }
-@@ -362,14 +387,40 @@
+@@ -361,15 +409,51 @@
+                 (arg as *mut CameraInfo).vm_write(info)?;
                  Ok(0)
              }
++            #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++            CVI_CAMERA_IOCTL_GET_DIAG => {
++                let snapshot = self.state.lock().diag;
++                (arg as *mut profile::CameraDiag).vm_write(snapshot)?;
++                Ok(0)
++            }
              CVI_CAMERA_IOCTL_GET_FRAME => {
 -                let frame = self.state.lock().frame()?;
 +                let mut state = self.state.lock();
@@ -174,6 +241,10 @@ diff --git a/os/StarryOS/kernel/src/pseudofs/dev/cvi_usb_camera.rs b/os/StarryOS
 +                    written?;
 +                    Ok(yuv.len())
 +                });
++                #[cfg(feature = "sg2002-camera-jpu-v3-r4")]
++                if result.is_ok() {
++                    state.diag.delivered(&sample, uvc::last_wait_uframes());
++                }
 +                drop(state);
 +                #[cfg(feature = "sg2002-camera-profile")]
 +                {
@@ -629,15 +700,48 @@ diff --git a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/b
              committed = true;
          }
  
-@@ -225,6 +233,7 @@
+@@ -225,6 +233,10 @@
          super_block: JournalSuperBllockS,
          journal_blocks: Vec<AbsoluteBN>,
      ) -> Ext4Result<()> {
 +        super_block.check_disk_format()?;
++        if super_block.s_maxlen as usize > journal_blocks.len() {
++            return Err(Ext4Error::corrupted());
++        }
          let Some(&journal_start_block) = journal_blocks.first() else {
              self.journal_blocks.clear();
              self.system = None;
-@@ -306,7 +315,8 @@
+@@ -266,24 +278,22 @@
+     }
+ 
+     /// Commits all buffered journal transactions during unmount.
+-    pub fn umount_commit(&mut self) {
++    pub fn umount_commit(&mut self) -> Ext4Result<()> {
+         if !self.journal_use {
+             trace!("Journal disabled, skip commit");
+-            return;
++            return Ok(());
+         }
+ 
+         if let Some(system) = self.system.as_mut() {
+             let committed = system
+-                .commit_transaction_with_mapping(self.inner.device_mut(), &self.journal_blocks)
+-                .expect("journal transaction commit failed");
++                .commit_transaction_with_mapping(self.inner.device_mut(), &self.journal_blocks)?;
+             if committed {
+-                self.inner
+-                    .invalidate_cache()
+-                    .expect("invalidate_cache failed during umount commit");
++                self.inner.invalidate_cache()?;
+             }
+         } else {
+             trace!("Journal enabled but system uninitialized, skip commit");
+         }
++        Ok(())
+     }
+ 
+     /// Writes the current internal block buffer.
+@@ -306,7 +316,8 @@
          };
          let raw_dev = self.inner.device_mut();
  
@@ -647,7 +751,7 @@ diff --git a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/b
          if committed {
              let _ = self.inner.invalidate_cache();
          }
-@@ -340,14 +350,48 @@
+@@ -340,14 +351,48 @@
          self.inner.buffer_mut()
      }
  
@@ -698,7 +802,7 @@ diff --git a/components/rsext4/src/blockdev/journal.rs b/components/rsext4/src/b
      }
  
      /// Writes multiple blocks, optionally journaling metadata buffers.
-@@ -382,7 +426,8 @@
+@@ -382,7 +427,8 @@
              boxbuf[..].copy_from_slice(&buf[off..off + BLOCK_SIZE]);
              let updates = Jbd2Update(block_id.checked_add(i)?, boxbuf);
  
@@ -814,7 +918,43 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
              debug!("[JBD2 replay] revoke block has invalid count: tid={tid} count={count}");
              return None;
          }
-@@ -413,73 +426,33 @@
+@@ -307,19 +320,13 @@
+         &mut self,
+         block_dev: &mut B,
+         journal_blocks: &[AbsoluteBN],
+-    ) {
+-        let sb_block = self
+-            .journal_phys_block(journal_blocks, 0)
+-            .expect("journal superblock block is invalid");
++    ) -> Ext4Result<()> {
++        let sb_block = self.journal_phys_block(journal_blocks, 0)?;
+         let mut sb_data = [0u8; BLOCK_SIZE];
+-        block_dev
+-            .read(&mut sb_data, sb_block, 1)
+-            .expect("Read journal superblock failed");
++        block_dev.read(&mut sb_data, sb_block, 1)?;
+         jbd2_update_superblock_checksum(&mut self.jbd2_super_block);
+         self.jbd2_super_block.to_disk_bytes(&mut sb_data[0..1024]);
+-        block_dev
+-            .write(&sb_data, sb_block, 1)
+-            .expect("Write journal superblock failed");
++        block_dev.write(&sb_data, sb_block, 1)
+     }
+ 
+     /// Returns the next writable journal block, handling wrap-around.
+@@ -343,7 +350,10 @@
+         // The first commit initializes `s_start` in the journal superblock.
+         if self.jbd2_super_block.s_start == 0 {
+             self.jbd2_super_block.s_start = self.jbd2_super_block.s_first;
+-            self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
++            if let Err(err) = self.write_journal_superblock_with_mapping(block_dev, journal_blocks) {
++                self.jbd2_super_block.s_start = 0;
++                return Err(err);
++            }
+             self.head += 1;
+             let mut rel = self
+                 .jbd2_super_block
+@@ -413,73 +423,33 @@
          };
          new_jbd_header.to_disk_bytes(&mut desc_buffer[0..JournalHeaderS::disk_size()]);
  
@@ -909,7 +1049,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
          }
  
          block_dev.flush()?;
-@@ -504,11 +477,14 @@
+@@ -504,11 +474,14 @@
          };
  
          commit_block.to_disk_bytes(&mut commit_buffer);
@@ -925,7 +1065,16 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
  
          // Checkpoint: write metadata back to home blocks now that the commit
          // record is safely on disk. If the system crashes here the journal
-@@ -542,6 +518,7 @@
+@@ -525,7 +498,7 @@
+         self.jbd2_super_block.s_sequence = self.sequence;
+         self.jbd2_super_block.s_start = 0;
+         self.head = 0;
+-        self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
++        self.write_journal_superblock_with_mapping(block_dev, journal_blocks)?;
+         block_dev.flush()?;
+         debug!(
+             "[JBD2 commit] end: tid={} new_sequence={}",
+@@ -542,6 +515,7 @@
          start_rel: u32,
          expect_seq: u32,
      ) -> ReplayScan {
@@ -933,7 +1082,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
          let mut record_rel = start_rel;
          let mut payloads: Vec<ReplayPayload> = Vec::new();
          let mut revoked_blocks = BTreeSet::new();
-@@ -580,6 +557,21 @@
+@@ -580,6 +554,21 @@
  
              if hdr.h_magic != JBD2_MAGIC || hdr.h_sequence != expect_seq {
                  return ReplayScan::CleanEnd { records };
@@ -955,7 +1104,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
              }
  
              match hdr.h_blocktype {
-@@ -636,7 +628,10 @@
+@@ -636,7 +625,10 @@
                      let mut applied_payloads = 0usize;
                      let mut journal_read_ops = 0usize;
                      let mut home_write_ops = 0usize;
@@ -966,7 +1115,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
                      while pos < committed.len() {
                          let run_start = pos;
                          let mut run_end = pos + 1;
-@@ -663,6 +658,30 @@
+@@ -663,6 +655,30 @@
                          }
                          journal_read_ops = journal_read_ops.saturating_add(1);
  
@@ -997,7 +1146,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
                          let mut write_start = 0usize;
                          while write_start < run_len {
                              let first = run_start + write_start;
-@@ -715,8 +734,6 @@
+@@ -715,8 +731,6 @@
                              applied_payloads = applied_payloads.saturating_add(write_count);
                              write_start = write_end;
                          }
@@ -1006,7 +1155,7 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
                      }
  
                      let mut next_rel = record_rel;
-@@ -763,6 +780,9 @@
+@@ -763,23 +777,16 @@
          block_dev: &mut B,
          journal_blocks: &[AbsoluteBN],
      ) -> ReplayStatus {
@@ -1016,6 +1165,39 @@ diff --git a/components/rsext4/src/jbd2/jbd2.rs b/components/rsext4/src/jbd2/jbd
          let mut journal_rel = self.jbd2_super_block.s_start;
          if journal_rel == 0 {
              return ReplayStatus::Complete;
+         }
+ 
+-        // If s_start points beyond the physical journal extent the on-disk
+-        // journal superblock is inconsistent (e.g. corrupted by a crash that
+-        // also mangled s_maxlen). There are no valid transactions to replay.
+         if !journal_blocks.is_empty() && journal_rel as usize >= journal_blocks.len() {
+-            warn!(
+-                "[JBD2] s_start={} >= journal_blocks.len()={}: journal superblock is \
+-                 inconsistent, treating journal as clean",
+-                journal_rel,
+-                journal_blocks.len()
+-            );
+-            self.jbd2_super_block.s_start = 0;
+-            return ReplayStatus::Complete;
++            return ReplayStatus::Incomplete;
+         }
+ 
+         let maxlen = self.jbd2_super_block.s_maxlen;
+@@ -865,8 +872,12 @@
+                 "[JBD2 replay] write journal superblock to block={} (sequence={} s_start={})",
+                 sb_block, self.jbd2_super_block.s_sequence, self.jbd2_super_block.s_start
+             );
+-            self.write_journal_superblock_with_mapping(block_dev, journal_blocks);
+-            let _ = block_dev.flush();
++            if block_dev.flush().is_err()
++                || self.write_journal_superblock_with_mapping(block_dev, journal_blocks).is_err()
++                || block_dev.flush().is_err()
++            {
++                return ReplayStatus::Incomplete;
++            }
+         }
+         debug!(
+             "[JBD2 replay] end: status={status:?} transactions={} records={} payloads={} \
 diff --git a/components/rsext4/src/jbd2/mod.rs b/components/rsext4/src/jbd2/mod.rs
 --- a/components/rsext4/src/jbd2/mod.rs
 +++ b/components/rsext4/src/jbd2/mod.rs
@@ -1024,3 +1206,538 @@ diff --git a/components/rsext4/src/jbd2/mod.rs b/components/rsext4/src/jbd2/mod.
  /// Journal implementation data structures.
  pub mod jbdstruct;
 +mod journal_format;
+diff --git a/components/rsext4/src/ext4/mount.rs b/components/rsext4/src/ext4/mount.rs
+--- a/components/rsext4/src/ext4/mount.rs
++++ b/components/rsext4/src/ext4/mount.rs
+@@ -283,7 +283,10 @@
+                     // mounting from the recovered on-disk state.
+                     fs.reload_after_journal_replay(block_dev)?;
+                     fs.clear_recovery_state();
+-                } else if !options.readonly && block_dev.is_use_journal() {
++                }
++                // Recovery ends the previous session. The new writable session
++                // also needs RECOVER on disk before its first metadata write.
++                if !options.readonly && block_dev.is_use_journal() {
+                     fs.set_recovery_state();
+                 }
+             }
+@@ -471,7 +474,7 @@
+         // can distinguish an unclean shutdown from a real EXT4_ERROR_FS state.
+         if !options.readonly {
+             fs.sync_filesystem(block_dev)?;
+-            block_dev.umount_commit();
++            block_dev.umount_commit()?;
+         }
+ 
+         Ok(fs)
+diff --git a/components/rsext4/src/ext4/sync.rs b/components/rsext4/src/ext4/sync.rs
+--- a/components/rsext4/src/ext4/sync.rs
++++ b/components/rsext4/src/ext4/sync.rs
+@@ -37,7 +37,7 @@
+ 
+         // Commit the journal transaction so all queued metadata (including
+         // the superblock with s_state = VALID_FS) is checkpointed to disk.
+-        block_dev.umount_commit();
++        block_dev.umount_commit()?;
+ 
+         self.mounted = false;
+         info!("Filesystem unmounted cleanly");
+diff --git a/drivers/interface/rdif-serial/src/core.rs b/drivers/interface/rdif-serial/src/core.rs
+--- a/drivers/interface/rdif-serial/src/core.rs
++++ b/drivers/interface/rdif-serial/src/core.rs
+@@ -681,6 +681,30 @@
+         sent
+     }
+ 
++    /// Called on the UART owner with the corresponding queue users excluded.
++    /// RX is bounded even when the peer streams continuously. Bytes already
++    /// shifted into the hardware TX FIFO are not retractable.
++    pub fn discard_queued(&self, mut lease: OwnerLease<'_>, input: bool, output: bool) -> bool {
++        self.assert_owner(&lease);
++        let mut core = unsafe { self.core.access(&mut lease) };
++        if core.state != PortState::Running {
++            return false;
++        }
++        if output {
++            self.tx.clear_from_owner();
++        }
++        if input {
++            self.rx.clear_from_owner();
++            for _ in 0..RX_IRQ_BUDGET * 4 {
++                if core.raw.read_rx().is_none() {
++                    return true;
++                }
++            }
++            return false;
++        }
++        true
++    }
++
+     pub fn service(&self, mut lease: OwnerLease<'_>, work: SerialSoftWork) -> SerialIrqOutcome {
+         self.assert_owner(&lease);
+         let mut core = unsafe { self.core.access(&mut lease) };
+@@ -891,6 +915,26 @@
+         assert_eq!(parts.irq.owner(), OwnerId(0));
+         assert_eq!(parts.tx.write_room(), 7);
+         assert!(!parts.rx.rx_pending());
++    }
++
++    #[test]
++    fn input_flush_discards_pending_uart_and_ring_data_without_touching_tx() {
++        for service_first in [true, false] {
++            let uart = MockUart::new().irq(IrqSource::RX_DATA).rx_byte(b'A');
++            let mut parts = SerialPort::<8, 8>::split(uart, OwnerId(0));
++            parts.port.startup(lease(), &Config::new()).unwrap();
++            if service_first {
++                parts.irq.handle(lease());
++                assert!(parts.rx.rx_pending());
++            }
++            parts.tx.submit(b"abc");
++            assert!(parts.port.discard_queued(lease(), true, false));
++            parts.irq.handle(lease());
++            assert!(!parts.rx.rx_pending());
++            assert_eq!(parts.tx.chars_in_buffer(), 3);
++            assert!(parts.port.discard_queued(lease(), false, true));
++            assert_eq!(parts.tx.chars_in_buffer(), 0);
++        }
+     }
+ 
+     #[test]
+diff --git a/drivers/tpu/sg2002-tpu/src/tpu/device.rs b/drivers/tpu/sg2002-tpu/src/tpu/device.rs
+--- a/drivers/tpu/sg2002-tpu/src/tpu/device.rs
++++ b/drivers/tpu/sg2002-tpu/src/tpu/device.rs
+@@ -62,8 +62,8 @@
+     inner: Mutex<TpuDeviceInner>,
+     /// 序列号计数器
+     seq_counter: AtomicU32,
+-    /// TDMA 中断到达标志
+-    irq_pending: AtomicBool,
++    /// Serialize IRQ and polling reads/acknowledgements. Never held while sleeping.
++    irq_status: ax_kspin::SpinNoIrq<u32>,
+     /// 外部 IRQ handler 命中次数
+     irq_handler_hits: AtomicU64,
+     /// MMIO 轮询兜底命中次数
+@@ -114,7 +114,7 @@
+                 tiu_irq_callback: None,
+             }),
+             seq_counter: AtomicU32::new(0),
+-            irq_pending: AtomicBool::new(false),
++            irq_status: ax_kspin::SpinNoIrq::new(0),
+             irq_handler_hits: AtomicU64::new(0),
+             poll_fallback_hits: AtomicU64::new(0),
+             fallback_warned: AtomicBool::new(false),
+@@ -157,7 +157,7 @@
+             wait(timeout_us)
+         } else {
+             core::hint::spin_loop();
+-            self.irq_pending.load(Ordering::Acquire)
++            self.irq_pending()
+         }
+     }
+ 
+@@ -165,7 +165,7 @@
+     ///
+     /// 供 OS glue 注入的等待函数用作 `WaitQueue` 谓词。
+     pub fn irq_pending(&self) -> bool {
+-        self.irq_pending.load(Ordering::Acquire)
++        *self.irq_status.lock() != 0
+     }
+ 
+     /// 初始化 TPU 设备 (probe)
+@@ -198,18 +198,16 @@
+     ///
+     /// 返回是否有错误发生
+     pub fn handle_irq(&self) -> bool {
++        let mut pending = self.irq_status.lock();
+         let tdma = unsafe { TdmaRegs::new(self.tdma_vaddr) };
+-        let reg_value = tdma.read(super::tdma::TDMA_INT_MASK);
+-        let int_status = (reg_value >> 16) & !super::tdma::TDMA_MASK_INIT;
+-        if int_status == 0 {
++        let status = tdma.get_int_status();
++        if status == 0 {
+             return false;
+         }
+-        let has_error =
+-            int_status != super::tdma::TDMA_INT_EOD && int_status != super::tdma::TDMA_INT_EOPMU;
++        *pending |= status;
+         tdma.clear_interrupt();
+-        self.irq_handler_hits.fetch_add(1, Ordering::AcqRel);
+-        self.irq_pending.store(true, Ordering::Release);
+-        has_error
++        self.irq_handler_hits.fetch_add(1, Ordering::Relaxed);
++        status & !(super::tdma::TDMA_INT_EOD | super::tdma::TDMA_INT_EOPMU) != 0
+     }
+ 
+     /// 返回中断统计：(外部 IRQ 命中次数, MMIO 轮询兜底次数)。
+@@ -270,39 +268,36 @@
+         // 简化版超时检查 (使用 Cell 实现内部可变性)
+         let timeout_counter = Cell::new(0u64);
+         let timeout_limit = 10_000_000_000u64; // 大约 10 秒
+-        self.irq_pending.store(false, Ordering::Release);
+-        let tdma_irq_poll = unsafe { TdmaRegs::new(self.tdma_vaddr) };
+-
+-        let wait_irq = || -> Result<(), TpuError> {
+-            // 优先等待外部 IRQ：每轮睡眠 `WAIT_POLL_INTERVAL_US` 让出 CPU，
+-            // 醒来后检查中断标志；并保留直接读 TDMA 状态寄存器的 MMIO 兜底。
+-            let mut steps = 0u64;
+-            while steps < WAIT_TOTAL_STEPS {
+-                if self.irq_pending.swap(false, Ordering::AcqRel) {
+-                    return Ok(());
++        let arm = || {
++            let mut pending = self.irq_status.lock();
++            *pending = 0;
++            tdma.clear_interrupt();
++        };
++        let wait_irq = |expected: u32| -> Result<(), TpuError> {
++            for _ in 0..WAIT_TOTAL_STEPS {
++                let (status, polled) = {
++                    let mut pending = self.irq_status.lock();
++                    let observed = tdma.get_int_status();
++                    if observed != 0 {
++                        tdma.clear_interrupt();
++                    }
++                    (core::mem::take(&mut *pending) | observed, observed != 0)
++                };
++                if status != 0 {
++                    if polled {
++                        self.poll_fallback_hits.fetch_add(1, Ordering::Relaxed);
++                        if !self.fallback_warned.swap(true, Ordering::Relaxed) {
++                            warn!("[TPU] using MMIO poll fallback");
++                        }
++                    }
++                    // A PMU interrupt must never satisfy a descriptor wait.
++                    return if status == expected {
++                        Ok(())
++                    } else {
++                        Err(TpuError::TdmaError(status))
++                    };
+                 }
+-
+-                // 兜底：若外部 IRQ 未投递到内核，直接读取 TDMA 中断状态寄存器。
+-                let int_status = tdma_irq_poll.get_int_status();
+-                if int_status == super::tdma::TDMA_INT_EOD
+-                    || int_status == super::tdma::TDMA_INT_EOPMU
+-                {
+-                    tdma_irq_poll.clear_interrupt();
+-                    self.poll_fallback_hits.fetch_add(1, Ordering::AcqRel);
+-                    if self
+-                        .fallback_warned
+-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+-                        .is_ok()
+-                    {
+-                        warn!("[TPU] external IRQ path not observed yet, using MMIO poll fallback");
+-                    }
+-                    return Ok(());
+-                }
+-
+-                // 睡眠让出 CPU 一轮；若注入的等待函数报告 IRQ 已到达则下一轮
+-                // 立即被 swap 命中返回。
+                 self.wait_irq_blocking(WAIT_POLL_INTERVAL_US);
+-                steps += 1;
+             }
+             Err(TpuError::Timeout)
+         };
+@@ -320,6 +315,7 @@
+                 dmabuf_vaddr as *const u8,
+                 dmabuf_paddr,
+                 &mut runtime,
++                arm,
+                 wait_irq,
+                 timeout_checker,
+             )
+diff --git a/drivers/tpu/sg2002-tpu/src/tpu/platform.rs b/drivers/tpu/sg2002-tpu/src/tpu/platform.rs
+--- a/drivers/tpu/sg2002-tpu/src/tpu/platform.rs
++++ b/drivers/tpu/sg2002-tpu/src/tpu/platform.rs
+@@ -131,7 +131,7 @@
+     if id_node.tdma_cmd_id > 0 {
+         let tdma_id = state.reg_backup.tdma_sync_status >> 16;
+         if tdma_id < id_node.tdma_cmd_id {
+-            // return Err(TpuError::TdmaError(tdma_id));
++            return Err(TpuError::TdmaError(tdma_id));
+         }
+     }
+ 
+@@ -177,7 +177,8 @@
+     dmabuf_vaddr: *const u8,
+     dmabuf_paddr: u64,
+     state: &mut TpuRuntimeState,
+-    wait_irq: impl Fn() -> Result<(), TpuError>,
++    arm: impl Fn(),
++    wait_irq: impl Fn(u32) -> Result<(), TpuError>,
+     timeout_checker: impl Fn() -> bool,
+ ) -> Result<(), TpuError> {
+     // 解析 header
+@@ -225,6 +226,7 @@
+         let tdma_offset = desc.offset_gdma;
+ 
+         // 重置命令 ID
++        arm();
+         resync_cmd_id(tdma, tiu);
+         state.irq_received = false;
+ 
+@@ -245,7 +247,8 @@
+ 
+         // 等待 TDMA 完成
+         if tdma_num > 0 {
+-            wait_irq()?;
++            wait_irq(super::tdma::TDMA_INT_EOD)?;
++            state.reg_backup.tdma_sync_status = tdma.read(super::tdma::TDMA_SYNC_STATUS);
+         }
+ 
+         // 检查完成状态
+@@ -255,8 +258,9 @@
+     // 禁用 PMU
+     if pmu_enabled {
+         state.irq_received = false;
++        arm();
+         pmu_disable(tdma);
+-        wait_irq()?;
++        wait_irq(super::tdma::TDMA_INT_EOPMU)?;
+     }
+ 
+     Ok(())
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/tpu/device.rs b/os/StarryOS/kernel/src/pseudofs/dev/tpu/device.rs
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tpu/device.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tpu/device.rs
+@@ -71,7 +71,7 @@
+     /// 即使用户提前 close fd，物理 DMA 页也不会被回收（防 use-after-free）。
+     _buffer: Arc<IonBuffer>,
+     /// 执行结果（0 成功，-1 失败），由 worker 回填。
+-    ret: i32,
++    result: Result<(), TpuError>,
+ }
+ 
+ /// 待执行任务队列（对应 Linux `task_list`）。
+@@ -270,9 +270,7 @@
+         };
+ 
+         // 跑硬件：内部等待 TDMA 完成时经注入的 tpu_wait_irq 睡眠让出 CPU。
+-        task.ret = hw
+-            .run_one(task.seq_no, task.vaddr, task.paddr)
+-            .map_or(-1, |_| 0);
++        task.result = hw.run_one(task.seq_no, task.vaddr, task.paddr);
+ 
+         // 入队完成结果并唤醒等待者。若提交线程从不 wait（或 wait 前退出），其
+         // 完成项会滞留并攥住 `Arc<IonBuffer>` 永不释放——故对 DONE_LIST 设上限，
+@@ -382,7 +380,7 @@
+             vaddr: buffer.dma_info.cpu_addr.as_ptr() as usize,
+             paddr: buffer.dma_info.bus_addr.as_u64(),
+             _buffer: buffer,
+-            ret: 0,
++            result: Ok(()),
+         };
+ 
+         // 入队并唤醒 worker，随后立即返回（submit 不等推理）。
+@@ -419,10 +417,8 @@
+ 
+         match found {
+             Some(task) => {
+-                wait_arg.ret = task.ret;
+-                if task.ret != 0 {
+-                    return Err(TpuError::Timeout);
+-                }
++                wait_arg.ret = task.result.map_or_else(|e| e.as_errno(), |_| 0);
++                task.result?;
+                 Ok(0)
+             }
+             None => {
+@@ -530,7 +526,11 @@
+             Ok(v) => Ok(v),
+             Err(e) => {
+                 error!("TPU ioctl error: {:?}", e);
+-                Err(ax_errno::AxError::Unsupported)
++                Err(match e {
++                    TpuError::Timeout => ax_errno::AxError::TimedOut,
++                    TpuError::TdmaError(_) | TpuError::TiuError(_) => ax_errno::AxError::Io,
++                    _ => ax_errno::AxError::Unsupported,
++                })
+             }
+         }
+     }
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/tty/mod.rs b/os/StarryOS/kernel/src/pseudofs/dev/tty/mod.rs
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tty/mod.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tty/mod.rs
+@@ -236,6 +236,7 @@
+                     );
+                 }
+             }
++            TCFLSH => self.ldisc.lock().discard_queued(&self.writer, arg)?,
+             TCSBRK => {
+                 self.writer.drain()?;
+                 if arg == 0 {
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs b/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tty/serial.rs
+@@ -481,11 +481,17 @@
+     fn drain_tx(&self) -> AxResult<()> {
+         self.ensure_started()?;
+         let _guard = self.output_lock.lock();
++        let start = ax_runtime::hal::time::monotonic_time();
+         loop {
+             let outcome = self.service_on_owner(SerialSoftWork::TX_KICK);
+             publish_serial_outcome(self, outcome, false);
+             if self.tx_idle() {
+                 return Ok(());
++            }
++            if ax_runtime::hal::time::monotonic_time().saturating_sub(start)
++                >= Duration::from_secs(2)
++            {
++                return Err(AxError::TimedOut);
+             }
+             ax_task::sleep(Duration::from_millis(1));
+         }
+@@ -667,6 +673,23 @@
+         SERIAL_SYNC_ECHO_LIMIT
+     }
+ 
++    fn discard_queued(&self, input: bool, output: bool) -> AxResult<()> {
++        self.backend.ensure_started()?;
++        let _tx = if output {
++            Some(self.backend.output_lock.try_lock().ok_or(AxError::WouldBlock)?)
++        } else {
++            None
++        };
++        // The line discipline holds the input gate across this call.
++        let done = ax_serial::run_on_owner(self.backend.owner, |lease| {
++            self.backend.port.discard_queued(lease, input, output)
++        }).map_err(|_| AxError::Io)?;
++        if output {
++            self.backend.events.publish(SerialEventBits::TX_SPACE);
++        }
++        done.then_some(()).ok_or(AxError::WouldBlock)
++    }
++
+     fn drain(&self) -> AxResult<()> {
+         self.backend.drain_tx()
+     }
+diff --git a/os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs b/os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs
+--- a/os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/dev/tty/terminal/ldisc.rs
+@@ -92,6 +92,10 @@
+         Ok(())
+     }
+ 
++    fn discard_queued(&self, _input: bool, _output: bool) -> AxResult<()> {
++        Err(AxError::NotATty)
++    }
++
+     fn termios_changed(&self, _old: &Termios2, _new: &Termios2) {}
+ }
+ 
+@@ -136,10 +140,15 @@
+     line_read: Option<usize>,
+     eof_ready: Arc<AtomicBool>,
+     clear_line_buf: Arc<AtomicBool>,
++    input_gate: Arc<ax_sync::Mutex<()>>,
+ }
+ impl<R: TtyRead, W: TtyWrite> InputReader<R, W> {
+     pub fn drain_source_into_line_buffer(&mut self) -> bool {
+-        if self.clear_line_buf.swap(false, Ordering::Relaxed) {
++        let gate = self.input_gate.clone();
++        let guard = gate.lock();
++        if self.clear_line_buf.swap(false, Ordering::AcqRel) {
++            self.read_range = 0..0;
++            self.line_read = None;
+             self.line_buf.clear();
+         }
+         let mut progressed = false;
+@@ -230,6 +239,7 @@
+             }
+         }
+ 
++        drop(guard);
+         if !echo.is_empty() {
+             if echo.len() <= self.echo.max_sync_bytes() {
+                 self.echo.write_now(&echo);
+@@ -398,6 +408,7 @@
+     input_ready: Arc<PollSet>,
+     worker_source: Arc<PollSet>,
+     eof_ready: Arc<AtomicBool>,
++    input_gate: Arc<ax_sync::Mutex<()>>,
+     clear_line_buf: Arc<AtomicBool>,
+     processor: Processor<R>,
+     _writer: PhantomData<W>,
+@@ -481,6 +492,7 @@
+ 
+         let eof_ready = Arc::new(AtomicBool::new(false));
+         let clear_line_buf = Arc::new(AtomicBool::new(false));
++        let input_gate = Arc::new(ax_sync::Mutex::new(()));
+         let input_ready = Arc::new(PollSet::new());
+         let worker_source = Arc::new(PollSet::new());
+         let echo = EchoQueue::new(config.writer, worker_source.clone());
+@@ -498,6 +510,7 @@
+             line_read: None,
+             eof_ready: eof_ready.clone(),
+             clear_line_buf: clear_line_buf.clone(),
++            input_gate: input_gate.clone(),
+         };
+ 
+         let processor = match config.process_mode {
+@@ -530,17 +543,38 @@
+             input_ready,
+             worker_source,
+             eof_ready,
++            input_gate,
+             clear_line_buf,
+             processor,
+             _writer: PhantomData,
+         }
+     }
+ 
++    pub fn discard_queued(&mut self, writer: &W, selector: usize) -> AxResult<()> {
++        // Linux TCIFLUSH=0, TCOFLUSH=1, TCIOFLUSH=2.
++        if selector > 2 {
++            return Err(AxError::InvalidInput);
++        }
++        let gate = self.input_gate.clone();
++        let _guard = gate.lock();
++        writer.discard_queued(selector != 1, selector != 0)?;
++        if selector != 1 {
++            self.clear_input();
++        }
++        Ok(())
++    }
++
+     pub fn drain_input(&mut self) {
++        let gate = self.input_gate.clone();
++        let _guard = gate.lock();
++        self.clear_input();
++    }
++
++    fn clear_input(&mut self) {
+         self.buf_rx.clear();
+         self.injected_input.clear();
+         self.eof_ready.store(false, Ordering::Release);
+-        self.clear_line_buf.store(true, Ordering::Relaxed);
++        self.clear_line_buf.store(true, Ordering::Release);
+     }
+ 
+     pub fn inject_input(&mut self, input: &[u8]) {
+diff --git a/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs b/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
+--- a/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
++++ b/os/arceos/modules/axfs-ng/src/fs/ext4/rsext4/fs.rs
+@@ -9,7 +9,7 @@
+     DirEntry, DirNode, Filesystem, FilesystemOps, Reference, StatFs, VfsResult, path::MAX_NAME_LEN,
+ };
+ use rsext4::{
+-    Jbd2Dev, MountOptions, bmalloc::InodeNumber, error::Errno, superblock::Ext4Superblock,
++    Jbd2Dev, MountOptions, bmalloc::InodeNumber, error::Errno,
+ };
+ 
+ use super::{Ext4Disk, Inode, util::into_vfs_err};
+@@ -215,13 +215,11 @@
+         fs.datablock_cache.flush_all(dev).map_err(into_vfs_err)?;
+         fs.bitmap_cache.flush_all(dev).map_err(into_vfs_err)?;
+         fs.inodetable_cache.flush_all(dev).map_err(into_vfs_err)?;
+-        // Mark the filesystem clean before writing the superblock so the
+-        // on-disk state reflects a clean sync / unmount.
+-        fs.superblock.s_state = Ext4Superblock::EXT4_VALID_FS;
++        // sync is not unmount. Keep the mounted filesystem's recovery state.
+         fs.sync_superblock(dev).map_err(into_vfs_err)?;
+         fs.sync_group_descriptors(dev).map_err(into_vfs_err)?;
+         if dev.is_use_journal() {
+-            dev.umount_commit();
++            dev.umount_commit().map_err(into_vfs_err)?;
+         }
+         dev.cantflush().map_err(into_vfs_err)
+     }

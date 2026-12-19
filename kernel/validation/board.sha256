@@ -40,3 +40,10 @@ c2440aa755b58bdd9027d6bc8b92315b7e61f79fcee4b07124e6b49e1552f392  camera-board-t
 1dfb6933ff6b91e5e5d9d102d5cbfd970da901500fdc74a6938ff607ac199445  camera-board-test/results/jpu-v3-r2-RUN0002/READY.TXT
 19d4ad2a51483807f24eb242bf10af4860dd00025aef129082e82fa31e139745  camera-board-test/results/jpu-v3-r2-RUN0002/START.TXT
 875c773ee47a34643924ff49ffffb562800ba36c571ea01a6cb1cbe995e92882  camera-board-test/results/jpu-v3-r2-RUN0002/TEST.TXT
+eeb4edd1af728acc98a027f5460916ca8f140b8ea94a73efcb491ed3d025bf36  camera-board-test/results/jpu-v3-r3-RUN0001/CAMERA.LOG
+3df74a5af6a9c8b0c1f2e69f1a1397e7d51d22ee84b333a77a77db29d96f812c  camera-board-test/results/jpu-v3-r3-RUN0001/FRAMES.CSV
+b1708e6b9dd4d01c629b057233160d27ecfbf12f897ced9052b56a09cd8169ef  camera-board-test/results/jpu-v3-r3-RUN0001/KBOOT.LOG
+12db5b1e8cb0246e93b6fa6c69fed58f01ad8cda82adaf2b0f2bc2526a1200c8  camera-board-test/results/jpu-v3-r3-RUN0001/KERNEL.LOG
+acc0f94788b2488f89378af8d66a5b383dd9531f688260e45c854fa0d15ba5b5  camera-board-test/results/jpu-v3-r3-RUN0001/READY.TXT
+a146cf3f365f367c788f0971ded3270944b292f367536d9f1f79be64ffc57bab  camera-board-test/results/jpu-v3-r3-RUN0001/START.TXT
+875c773ee47a34643924ff49ffffb562800ba36c571ea01a6cb1cbe995e92882  camera-board-test/results/jpu-v3-r3-RUN0001/TEST.TXT

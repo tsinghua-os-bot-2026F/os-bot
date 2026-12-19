@@ -39,15 +39,68 @@ pub(crate) fn clearance(point: Point, bounds: [f32; 4]) -> Option<f32> {
 }
 
 pub fn shift_clear(pose: Pose, world: &WorldMap, cfg: &Config) -> bool {
+    shift_clear_heading(pose, 0., world, cfg)
+}
+
+/// Check whether translating 300 mm along `pose.heading + rel_heading_rad` clears known
+/// buckets/balls (and arena bounds if configured). Used by resilient multi-ball search recovery
+/// when absolute arena corner coordinates are not known (`arena_bounds_mm == [0.; 4]`).
+pub fn shift_clear_objects(
+    pose: Pose,
+    rel_heading_rad: f32,
+    world: &WorldMap,
+    cfg: &Config,
+) -> bool {
     let params = cfg.planner;
-    let end = pose.project(Point::polar(300., 0.));
+    let heading = pose.heading + rel_heading_rad;
+    let dir = Pose {
+        position: pose.position,
+        heading,
+    };
+    let end = dir.project(Point::polar(300., 0.));
+    let bounds_ok = params.arena_bounds_mm == [0.; 4]
+        || [pose.position, end].iter().all(|position| {
+            clearance(*position, params.arena_bounds_mm)
+                .is_some_and(|distance| distance > params.clearance_mm.max(150.))
+        });
+    bounds_ok
+        && !world.objects().any(|item| {
+            if matches!(
+                item.state,
+                State::Carried | State::Deposited | State::Lost
+            ) {
+                return false;
+            }
+            let (range, angle) = dir.relative(item.position);
+            let along = (range * angle.cos()).clamp(0., 300.);
+            let closest = dir.project(Point::polar(along, 0.));
+            closest.distance(item.position)
+                < params.clearance_mm.max(180.)
+                    + item.error_mm
+                    + if item.kind == Kind::Bucket {
+                        cfg.camera.bucket_diameter_mm * 0.5
+                    } else {
+                        50.
+                    }
+        })
+}
+
+/// Check whether translating 300 mm along `pose.heading + rel_heading_rad` clears walls/buckets/balls.
+pub fn shift_clear_heading(pose: Pose, rel_heading_rad: f32, world: &WorldMap, cfg: &Config) -> bool {
+    let params = cfg.planner;
+    let heading = pose.heading + rel_heading_rad;
+    let dir = Pose {
+        position: pose.position,
+        heading,
+    };
+    let end = dir.project(Point::polar(300., 0.));
     [pose.position, end].iter().all(|position| {
         clearance(*position, params.arena_bounds_mm)
             .is_some_and(|distance| distance > params.clearance_mm.max(150.))
     }) && !world.objects().any(|item| {
-        let (range, angle) = pose.relative(item.position);
+        let (range, angle) = dir.relative(item.position);
         let along = (range * angle.cos()).clamp(0., 300.);
-        let closest = pose.project(Point::polar(along, 0.));
+        let closest = dir.project(Point::polar(along, 0.));
         !matches!(item.state, State::Carried | State::Deposited)
             && closest.distance(item.position)
                 < params.clearance_mm.max(180.)
@@ -219,6 +272,15 @@ impl Planner {
                         + if wall { 0.9 } else { 0. }
                         + if blocked { 2.5 } else { 0. });
         }
+        let visual_source = if item.kind == Kind::Ball
+            && cfg.world_map.far_ball_min_confidence > 0.0
+            && cfg.world_map.far_ball_min_confidence < cfg.world_map.min_confidence
+            && item.confidence < cfg.world_map.min_confidence
+        {
+            None
+        } else {
+            item.source
+        };
         NavigationTarget {
             id: item.id,
             kind: item.kind,
@@ -226,7 +288,7 @@ impl Planner {
             distance_mm: distance,
             bearing_rad: bearing,
             confidence: item.confidence,
-            source: item.source,
+            source: visual_source,
             cost,
             uncertainty,
         }
@@ -270,10 +332,14 @@ impl Planner {
                 && Some(item.id) == self.locked
                 && quality == Quality::Limited
                 && now.saturating_duration_since(item.last_seen) <= Duration::from_millis(250);
+            let low_conf_far = item.kind == Kind::Ball
+                && cfg.world_map.far_ball_min_confidence > 0.0
+                && cfg.world_map.far_ball_min_confidence < cfg.world_map.min_confidence
+                && item.confidence < cfg.world_map.min_confidence;
             item.kind == kind
                 && item.eligible(now, cfg)
                 && quality != Quality::Lost
-                && (item.visible()
+                && ((item.visible() && !low_conf_far)
                     || freeze_grace
                     || (quality == Quality::Good && cfg.navigation.memory_guided_search))
                 && !clearance(item.position, cfg.planner.arena_bounds_mm)

@@ -48,7 +48,7 @@ static int snapshot(void)
     return length == 0 || fflush(stdout) != 0 || ferror(stdout);
 }
 
-static int put_file(const char *source, const char *destination)
+static int put_file(const char *source, const char *destination, int require_data)
 {
     FILE *in = fopen(source, "rb");
     if (!in) {
@@ -63,8 +63,10 @@ static int put_file(const char *source, const char *destination)
     }
     char buffer[8192];
     int status = 0;
+    int empty = 1;
     size_t count;
     while ((count = fread(buffer, 1, sizeof(buffer), in)) > 0) {
+        empty = 0;
         size_t offset = 0;
         while (offset < count) {
             ssize_t written = write(fd, buffer + offset, count - offset);
@@ -81,6 +83,10 @@ static int put_file(const char *source, const char *destination)
         if (status != 0) {
             break;
         }
+    }
+    if (require_data && empty) {
+        fprintf(stderr, "No data in %s\n", source);
+        status = 1;
     }
     if (ferror(in)) {
         perror(source);
@@ -158,13 +164,14 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "snapshot") == 0) {
         return snapshot();
     }
-    if (argc == 4 && strcmp(argv[1], "put") == 0) {
-        return put_file(argv[2], argv[3]);
+    if (argc == 4 && (!strcmp(argv[1], "put") || !strcmp(argv[1], "put-nonempty"))) {
+        return put_file(argv[2], argv[3], !strcmp(argv[1], "put-nonempty"));
     }
     if (argc >= 4 && strcmp(argv[1], "run") == 0) {
         char *end;
         long limit = strtol(argv[2], &end, 10);
-        if (*end == '\0' && limit >= 1 && limit <= 600) {
+        // A 600s camera soak is followed by TPU and UART checks.
+        if (*end == '\0' && limit >= 1 && limit <= 900) {
             return run_bench((int)limit, &argv[3]);
         }
     }
@@ -183,7 +190,7 @@ int main(int argc, char **argv)
         return 1;
     }
     fprintf(stderr,
-            "Usage: %s snapshot | put SOURCE DEST | run SECONDS PROGRAM [ARGS] | unmount PATH | poweroff\n",
+            "Usage: %s snapshot | put[-nonempty] SOURCE DEST | run SECONDS PROGRAM [ARGS] | unmount PATH | poweroff\n",
             argv[0]);
     return 2;
 }

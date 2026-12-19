@@ -1,0 +1,14 @@
+#!/bin/sh
+# No Ethernet link or SSH login is required to start the controller.
+if [ ! -e /root/disable-ssh ]; then
+    setsid nohup /bin/sh /etc/init.d/aka00-wired </dev/null >/dev/null 2>&1 &
+fi
+if [ -e /root/disable-hunt ]; then
+    echo '[boot] automatic hunt disabled, staying in standby'
+    exit 0
+fi
+
+# One start per boot. An operator stop or a hardware fault must not respawn hunt.
+echo '[boot] automatic hunt, red bucket deposit'
+unset AKARS_NO_BUCKET
+exec /bin/sh /etc/init.d/chenlongos-akars start

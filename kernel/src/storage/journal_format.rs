@@ -23,6 +23,7 @@ impl JournalSuperBllockS {
             || self.s_blocksize != BLOCK_SIZE_U32
             || self.s_first == 0
             || self.s_first >= self.s_maxlen
+            || (self.s_start != 0 && !(self.s_first..self.s_maxlen).contains(&self.s_start))
         {
             return Err(Ext4Error::bad_superblock());
         }

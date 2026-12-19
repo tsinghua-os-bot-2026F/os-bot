@@ -67,6 +67,10 @@ pub struct ChassisConfig {
     pub explore_sweep_ms: u64,
     /// 有界换位探索的短距离直行时长(ms)。
     pub explore_drive_ms: u64,
+    /// 是否允许 `assist_only` 模式使用受 `shift_clear` 保护的有界平移换位探索与全向初扫。
+    pub allow_assist_explore: bool,
+    /// 追球接近速度曲线 (`legacy` 分段线性 / `sqrt_remaining` 平滑根号减速)。
+    pub approach_curve: ApproachCurve,
     /// 是否启用 TPU 异步前向 (`CVI_NN_ForwardAsync`) 与下帧采集重叠。
     pub async_tpu: bool,
     /// 是否向相机驱动尝试锁定曝光/白平衡 (ioctl cmd 5, 老内核自动忽略)。
@@ -155,6 +159,8 @@ impl Default for ChassisConfig {
             stall_timeout_ms: 0,
             explore_sweep_ms: 0,
             explore_drive_ms: 550,
+            allow_assist_explore: false,
+            approach_curve: ApproachCurve::Legacy,
             async_tpu: false,
             lock_exposure: false,
             cam_exposure_100us: 0,
@@ -191,6 +197,14 @@ impl Default for ChassisConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApproachCurve {
+    #[default]
+    Legacy,
+    SqrtRemaining,
+}
+
 /// 抓取盲转阶段的转向。机械臂/爪子相对相机的偏心方向随装配而变,不同小车需要
 /// 不同的方向,故做成显式的 left/right,而不是跟着底盘接线极性走。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -207,6 +221,12 @@ pub enum GrabTurnDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct GrabConfig {
+    /// Opt-in single-ball trial. Existing competition profiles keep their original control.
+    pub single_trial: bool,
+    /// Single-ball V3 tracking, short arc, arm handoff and deferred transport photo.
+    pub single_v3: bool,
+    /// Guarded rolling approach, measured pre-lower and return route hints.
+    pub single_v4: bool,
     pub settled_pickup: bool,
     /// “够近可抓”的面积阈值。
     pub grab_area: f32,
@@ -237,6 +257,10 @@ pub struct GrabConfig {
     /// “够近且居中”须连续保持的驻留时长(毫秒)。用时间不用帧数,
     /// 否则确认窗随帧率跑(旧 grab_confirm_threshold 帧数口径已废弃)。
     pub grab_confirm_ms: u64,
+    /// 仅用于停车后决定是否再次移动车身。0 沿用完整抓取确认窗。
+    pub adjust_confirm_ms: u64,
+    /// 允许在还需前进时用编码器限距、限角的差速弧线纠偏。
+    pub arc_adjust: bool,
     /// 丢失宽限帧数,超过才判定真丢并开始搜索。
     pub lost_grace_frames: i32,
     /// 太近时后退的时长。
@@ -251,6 +275,10 @@ pub struct GrabConfig {
     pub grab_release_ms: u64,
     /// 爪子归位后回到追球前的等待时长。
     pub grab_home_ms: u64,
+    /// 大扇区扫球步进角(度), 0 = 沿用 30° (0.52 rad) 旧步进；推荐 55°~60° 缩短整圈扫球耗时。
+    pub fast_scan_step_deg: f32,
+    /// 预计刹停后仍在抓取窗口内时允许提前预降，停车后仍须完整复核。
+    pub pre_lower_early: bool,
 }
 
 impl Default for GrabConfig {
@@ -271,6 +299,8 @@ impl Default for GrabConfig {
             area_filter_alpha: AREA_FILTER_ALPHA,
             grab_hysteresis_frac: GRAB_HYSTERESIS_FRAC,
             grab_confirm_ms: GRAB_CONFIRM_MS,
+            adjust_confirm_ms: 0,
+            arc_adjust: false,
             lost_grace_frames: LOST_GRACE_FRAMES,
             grab_backoff_ms: GRAB_BACKOFF_MS,
             grab_turn_ms: GRAB_TURN_MS,
@@ -278,6 +308,11 @@ impl Default for GrabConfig {
             grab_close_ms: GRAB_CLOSE_MS,
             grab_release_ms: GRAB_RELEASE_MS,
             grab_home_ms: GRAB_HOME_MS,
+            fast_scan_step_deg: 0.0,
+            pre_lower_early: false,
+            single_trial: false,
+            single_v3: false,
+            single_v4: false,
         }
     }
 }
@@ -364,6 +399,10 @@ pub struct BucketConfig {
     pub fast_confirm_area: f32,
     /// 近桶对准首帧即进 Braking 计时 (消除 Approaching 与 Braking 双重刹车等待)。
     pub instant_brake_confirm: bool,
+    /// Braking 阶段近桶微抖/偏心滞回保护：桶仍在嘴边时原地纯旋转微调并放球，避免退回 Approaching 往前撞桶。
+    pub braking_hysteresis: bool,
+    /// HSV 桶目标最小全分辨率长宽比 (w/h)，0 = 关闭；用于过滤细长红条幅/场地边线。
+    pub min_aspect_ratio: f32,
     pub bucket_color: BucketColor,
     /// 连通域最小面积(全分辨率像素数,色度网格上按采样率折算)。
     pub min_area_fullres: i32,
@@ -428,6 +467,8 @@ impl Default for BucketConfig {
             specular_hole_fill: false,
             fast_confirm_area: 0.0,
             instant_brake_confirm: false,
+            braking_hysteresis: false,
+            min_aspect_ratio: 0.0,
             bucket_color: BucketColor::default(),
             min_area_fullres: BUCKET_MIN_AREA_FULLRES,
             confirm_frames: BUCKET_CONFIRM_CNT,
@@ -497,6 +538,8 @@ pub struct ArmConfig {
     pub verify_after_close: bool,
     /// 抬臂启动后延迟此毫秒(待球离地)立即并发转向找桶, 0 = 等完全抬完再找桶。
     pub lift_turn_delay_ms: u64,
+    /// 空抓判空后退离距离(mm)，>0 时使用编码器定距单次退离，避免微距反复蹭球。
+    pub miss_retreat_mm: f32,
     /// 每条 set_angle 指令的运动时长(time_ms)。
     pub lower_time_ms: i32,
     pub close_time_ms: i32,
@@ -541,6 +584,7 @@ impl Default for ArmConfig {
             pre_lower_settle_ms: 200,
             verify_after_close: false,
             lift_turn_delay_ms: 0,
+            miss_retreat_mm: 0.0,
             lower_time_ms: 0,
             close_time_ms: 0,
             lift_time_ms: 0,
@@ -691,6 +735,13 @@ pub struct WorldMapConfig {
     pub ball_merge_radius_mm: f32,
     pub bucket_merge_radius_mm: f32,
     pub min_confidence: f32,
+    /// 远距球入图置信度下限（0 = 关闭，沿用 min_confidence；推荐 0.28~0.35），
+    /// 允许远球先入图记忆，近距视觉抓取仍使用高置信度门槛。
+    pub far_ball_min_confidence: f32,
+    /// 按距离放大桶匹配/合并半径的系数（1/km，0 = 关闭，推荐 0.18~0.25），抑制远桶 ID 分裂。
+    pub far_bucket_range_scale: f32,
+    /// Drift 超限重置时仅降级地图置信度与误差而不清空记忆坐标。
+    pub soft_drift_reset: bool,
     pub transport_ball_interval: u64,
     pub inference_budget_ms: u64,
 }
@@ -710,6 +761,9 @@ impl Default for WorldMapConfig {
             ball_merge_radius_mm: 100.,
             bucket_merge_radius_mm: 200.,
             min_confidence: 0.60,
+            far_ball_min_confidence: 0.0,
+            far_bucket_range_scale: 0.0,
+            soft_drift_reset: false,
             transport_ball_interval: 8,
             inference_budget_ms: 55,
         }
@@ -746,6 +800,14 @@ pub struct PlannerConfig {
     pub turn_deg_s: f32,
     pub arena_bounds_mm: [f32; 4],
     pub clearance_mm: f32,
+    /// 10 球多球容错模式：运球受阻、PRAD 读回异常、停稳超时、退离受阻、抓球异常、扫球耗尽时局部降级恢复，不直接终止整场。
+    pub resilient_multi_ball: bool,
+    /// 单桶容量上限（0 = 不限；推荐 10 球 2~3 桶场地设为 4~5 实现满桶分流）。
+    pub bucket_capacity: u8,
+    /// 比赛剩余时间紧迫度参考（秒，0 = 不限；推荐 180 秒，后期加快高置信近球优先并收敛折扣）。
+    pub time_budget_sec: f32,
+    /// 每次确认停稳放球后均执行温和的位姿锚定与接触门限放宽，避免 10 球后半程里程计漂移累积。
+    pub contact_decay_ema: bool,
 }
 
 impl Default for PlannerConfig {
@@ -768,6 +830,10 @@ impl Default for PlannerConfig {
             turn_deg_s: 100.,
             arena_bounds_mm: [0.; 4],
             clearance_mm: 180.,
+            resilient_multi_ball: false,
+            bucket_capacity: 0,
+            time_budget_sec: 0.0,
+            contact_decay_ema: false,
         }
     }
 }
@@ -864,6 +930,8 @@ impl Config {
                     && (self.grab.grab_area + 0.04..=0.85).contains(&self.grab.grab_area_max)
                     && (1..=20).contains(&self.grab.settle_stable_px)
                     && (50..=500).contains(&self.grab.grab_confirm_ms)
+                    && (self.grab.adjust_confirm_ms == 0
+                        || (50..=self.grab.grab_confirm_ms).contains(&self.grab.adjust_confirm_ms))
                     && (40..=200).contains(&self.grab.grab_backoff_ms)
                     && (5.0..=60.).contains(&self.chassis.stop_v_mm_s)
                     && (50.0..=3000.).contains(&self.chassis.brake_decel_mm_s2)
@@ -872,8 +940,11 @@ impl Config {
                 || (!map.observe_only
                     && !self.chassis.use_encoder_odom
                     && !self.chassis.arena_map
-                    && self.chassis.explore_drive_ms == 0
-                    && self.navigation.initial_scan == ScanMode::Adaptive
+                    && (self.chassis.explore_drive_ms == 0
+                        || (self.chassis.allow_assist_explore
+                            && self.chassis.explore_drive_ms <= 800))
+                    && (self.navigation.initial_scan == ScanMode::Adaptive
+                        || self.chassis.allow_assist_explore)
                     && self.navigation.turn_brake_ms <= 400
                     && (1..=100).contains(&self.motor.speed_scale)
                     && (0..=100).contains(&self.motor.min_speed)

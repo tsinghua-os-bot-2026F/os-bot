@@ -90,6 +90,15 @@ index 3ad35b3..671b6b7 100644
      /// 当前 UVC 会话。`None` = 未初始化，或上次因拔插/错误拆除后待重新建立。
      session: Option<UvcSession>,
      jpu: Option<JpuDecoder>,
+@@ -168,7 +213,7 @@ impl UsbCameraState {
+         }
+         pinmux_usb_vbus_det_gpio_output_prep();
+         enable_usb_vbus_gpio();
+-        ax_task::sleep(Duration::from_micros(2_000_000));
++        // UvcSession::open waits for root-port connection after DWC2 host init.
+ 
+         usb::set_dwc2_base_virt(iomap_usize(DWC2_BASE, REG_MMIO_SIZE));
+         usb::set_cv182x_phy_base_virt(iomap_usize(CV182X_USB2_PHY_BASE, REG_MMIO_SIZE));
 @@ -249,17 +294,19 @@ impl UsbCameraState {
      fn frame(&mut self) -> VfsResult<&'static [u8]> {
          for attempt in 0..2u32 {

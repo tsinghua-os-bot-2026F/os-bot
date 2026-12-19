@@ -26,7 +26,7 @@ BASE_SHA256 = "fa6af9e723714eda1065e06be6feff5455d02f45f9b90f082987564723098640"
 ORIGINAL_FILES = {
     "/root/akars": ("e4e1dcd5444b1b0423168e7ca3edb4ce5f1260b42fb47f565063f624d81bfc0c", 0o755),
     "/root/akars.toml": ("5af5d7dbdd0164f02759685a786b086d31fd1dafc83d86533c73d311b876a261", 0o644),
-    "/root/yolov8n_tennis_v4.cvimodel": ("53db971e800186e1175a3c8b8df9d3357847b236be2ff0a58cba063b981a4b39", 0o644),
+    "/root/yolov8n_tennis_v4.cvimodel": ("72d72d2586756f722a69a9e5cecc1586507153acb1c57f906c937328ae418d0d", 0o644),
     "/root/AKA-00/aka-capp": ("968cd7c6058189ea2977b45fe1715cc40f0f10bbb75a535000a82215f5df225d", 0o755),
     "/etc/init.d/starry-akars": ("21860157769938aa98b8d3752d1c33429378825f14df8e9eed2ce4101821b243", 0o755),
     "/usr/bin/starry-run-case-tests": ("ccb1be91eeb1790b2496f487c2bba5ee41248c7edd5d8f7413d90c01e55f83ad", 0o755),
@@ -153,23 +153,44 @@ class Ext4:
 
     def data(self, node):
         if node["flags"] & 0x80000:
-            extents, stack = [], [(node["iblock"], 0)]
+            # debugfs can leave holes in zero-filled ELF pages, and a fragmented
+            # file can have an extent index in the inode rather than leaf records.
+            if node["size"] > self.blocks_count * self.block_size:
+                raise ValueError("ext4: unexpected file size")
+            out = bytearray(node["size"])
+            stack, visited = [(node["iblock"], None)], set()
             while stack:
-                data, depth = stack.pop()
-                magic, entries = struct.unpack_from("<HH", data, 0)
-                if magic != 0xF30A:
-                    continue
+                data, parent = stack.pop()
+                magic, entries, capacity, depth = struct.unpack_from("<HHHH", data)
+                if (magic != 0xF30A or depth > 5 or entries > capacity
+                        or 12 + capacity * 12 > len(data)
+                        or (parent is not None and depth != parent - 1)):
+                    raise ValueError("ext4: invalid extent header")
                 for i in range(entries):
-                    ee_block, ee_len, hi, lo = struct.unpack_from("<IHHI", data, 12 + i * 12)
-                    start = lo | (hi << 32)
+                    pos = 12 + i * 12
                     if depth:
-                        stack.append((self.read(self.base + start * self.block_size, self.block_size), depth - 1))
-                    else:
-                        extents.append((ee_block, start, ee_len))
-            out = bytearray()
-            for _logical, phys, length in sorted(extents):
-                out.extend(self.read(self.base + phys * self.block_size, length * self.block_size))
-            return bytes(out[:node["size"]])
+                        _, lo, hi = struct.unpack_from("<IIH", data, pos)
+                        block = lo | (hi << 32)
+                        if block in visited or not 0 < block < self.blocks_count:
+                            raise ValueError("ext4: invalid extent index")
+                        visited.add(block)
+                        child = self.read(self.base + block * self.block_size, self.block_size)
+                        stack.append((child, depth))
+                        continue
+                    logical, count, hi, lo = struct.unpack_from("<IHHI", data, pos)
+                    physical = lo | (hi << 32)
+                    if count > 32768:  # Unwritten extents read as zeroes.
+                        continue
+                    if not count or not physical or physical + count > self.blocks_count:
+                        raise ValueError("ext4: invalid extent")
+                    start = logical * self.block_size
+                    size = min(count * self.block_size, len(out) - start)
+                    if size > 0:
+                        part = self.read(self.base + physical * self.block_size, size)
+                        if len(part) != size:
+                            raise ValueError("ext4: truncated extent")
+                        out[start:start + size] = part
+            return bytes(out)
         out = bytearray()
         for i in range(12):
             block, = struct.unpack_from("<I", node["iblock"], i * 4)

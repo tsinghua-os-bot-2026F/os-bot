@@ -1,0 +1,72 @@
+SG2002 jpu-v3-r4, 2026-12-13
+Comparison of offline builds. No physical board or card used.
+Rust nightly-2026-05-28 (kernel), stable 1.99.1 (probe), Debian QEMU 10.0.13.
+Kallsyms length = first LE u64 in .kallsyms, section offset from the corresponding ELF.
+original uses the rebuilt base section offset. Checked length, trailing zero fill and FIT payload hash.
+FIT checks: names, file sizes and kernel payload sizes in bytes, reserved/used symbol bytes, payload SHA-256
+original 13301184 13299616 8388608 1338752 483899c6d6dc27a32e0f31f9e647d209e60d823eb3b952a1b191e6bb33f4b39e
+base 13301184 13299616 8388608 1338200 0e19593db3c798093178fb5db2b004cf4b191e152246304fc657f8770b26b725
+small 7009728 7008160 2097152 1338608 e36402a50c8e83bfc2915ebc22b19edf18babdc73d01e1a02535a547ac2a1e2e
+warn 7009728 7008160 2097152 1338456 bd455e1e46258b3e17338d59d174ca67fc763fa358b21ec15c7813855e36e20e
+debug_off 6921968 6920400 2097152 1301256 050354a19806139e013288d6101efc84e94e98f806ee17b2fda23a1e017123db
+up 6889184 6887616 2097152 1285280 bd328349a2ac2412222ea71e4bf04219061b72b2ae1d203ea0d5892c6197ae2b
+r3 profile, excluding initial window, order Lock Uvc JpuInit JpuDecode CopyOut Total
+[1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0, 0, 0]
+[1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[0, 0, 0, 0, 1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[0, 0, 1011, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1024, 0, 0, 0, 0, 0]
+r3 profile line lengths in bytes, excluding newline [183, 602, 182, 602, 182, 602, 182, 602, 182, 602]
+--- Single-vCPU QEMU, thead-c906, virt, static RV64 musl ---
+SHA-256
+ab23fde6dfe828d6002aa92975c0bda3e8ab33bbedddf19f43b2963961be44c6  akars/src/frame_feed.rs
+e934ba4f08660e827e83dbd16d44f28b69429b9cf0d176305628593974fefd6e  kernel/tests/handoff/probe.rs
+4ddde57f83e96276fd77a0b3b2e130148e82ed7234ecc51073d7d22ec82bcb5c  stock (r4 sd-export-qemu)
+ceafbc9fd2ac5f9a08bdeb59025e14b125d9a0ac34e8ce4b18ae57f8b4f1d188  qrr5 (2M, dynamic_debug and dev-log disabled, RR=5)
+0ced1f9d3a38b88f31e0c0e49b375e51f2b1c2e5a36cfccb6b53f14137863f7a  qrr1 (as qrr5 with RR=1)
+stock
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=45923 lag95_us=50128 request95_us=110506
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=434 lag95_us=879 request95_us=61265
+HANDOFF busy=false yield=false n=48 skipped=0 lag50_us=345 lag95_us=623 request95_us=61378
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=358 lag95_us=514 request95_us=60897
+HANDOFF busy=true yield=false n=48 skipped=1 lag50_us=44611 lag95_us=50000 request95_us=110443
+TIMER busy=true yield=false n=48 sleep50_us=40674 sleep95_us=48795
+TIMER busy=true yield=true n=48 sleep50_us=40667 sleep95_us=49020
+TIMER busy=false yield=false n=48 sleep50_us=8277 sleep95_us=8448
+qrr5
+HANDOFF busy=true yield=false n=48 skipped=3 lag50_us=45433 lag95_us=49902 request95_us=110288
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=366 lag95_us=493 request95_us=60861
+HANDOFF busy=false yield=false n=48 skipped=0 lag50_us=374 lag95_us=601 request95_us=61482
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=372 lag95_us=493 request95_us=60861
+HANDOFF busy=true yield=false n=48 skipped=1 lag50_us=45725 lag95_us=50453 request95_us=110820
+TIMER busy=true yield=false n=48 sleep50_us=40675 sleep95_us=49810
+TIMER busy=true yield=true n=48 sleep50_us=40152 sleep95_us=49531
+TIMER busy=false yield=false n=48 sleep50_us=8316 sleep95_us=9016
+qrr1
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=5439 lag95_us=9884 request95_us=70286
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=302 lag95_us=430 request95_us=60818
+HANDOFF busy=false yield=false n=48 skipped=0 lag50_us=349 lag95_us=702 request95_us=61729
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=287 lag95_us=423 request95_us=60810
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=5344 lag95_us=10122 request95_us=70525
+TIMER busy=true yield=false n=48 sleep50_us=9972 sleep95_us=13373
+TIMER busy=true yield=true n=48 sleep50_us=9952 sleep95_us=15887
+TIMER busy=false yield=false n=48 sleep50_us=8317 sleep95_us=8684
+
+--- check-akars-qemu.sh with qrr1 on temporary generic-musl copies ---
+[selfcheck] RESULT: 4 FAILURE(S)
+result=FAILED
+[selfcheck] RESULT: 4 FAILURE(S)
+result=FAILED
+rootfs: recovering journal
+PASS: QEMU generic musl only. Two no-device failures reported and archived.
+
+--- Repeat of stock with the workspace image, after test runner diagnostics change ---
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=45070 lag95_us=50228 request95_us=110587
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=364 lag95_us=496 request95_us=60854
+HANDOFF busy=false yield=false n=48 skipped=0 lag50_us=343 lag95_us=619 request95_us=61826
+HANDOFF busy=true yield=true n=48 skipped=0 lag50_us=364 lag95_us=557 request95_us=60997
+HANDOFF busy=true yield=false n=48 skipped=0 lag50_us=44961 lag95_us=49932 request95_us=110287
+TIMER busy=true yield=false n=48 sleep50_us=40426 sleep95_us=49299
+TIMER busy=true yield=true n=48 sleep50_us=41048 sleep95_us=48616
+TIMER busy=false yield=false n=48 sleep50_us=8297 sleep95_us=8903

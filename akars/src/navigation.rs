@@ -63,7 +63,8 @@ fn base_turn_speed(cfg: &Config, kind: Kind) -> i32 {
     } else {
         cfg.bucket.search_speed
     };
-    configured.clamp(24, 60)
+    let max = if cfg.planner.resilient_multi_ball { 75 } else { 60 };
+    configured.clamp(24, max)
 }
 
 fn fine_turn_speed(cfg: &Config, kind: Kind) -> i32 {
@@ -100,6 +101,7 @@ pub struct Spatial {
     pub frames: u64,
     // Once a predicted view is empty, finish this search using live detections.
     visual_search: Option<Kind>,
+    visual_search_until: Option<Instant>,
     last_frame: Option<Stamp>,
     dropped_at: Option<Instant>,
     confirm_since: Option<Instant>,
@@ -221,15 +223,37 @@ impl Spatial {
             self.local.renew_map_origin(cfg);
         }
         if self.local.resets != resets {
-            self.forget();
+            if cfg.world_map.soft_drift_reset
+                && self.local.last_reset == crate::odometry::ResetCause::Drift
+            {
+                self.soft_forget();
+            } else {
+                self.forget();
+            }
         }
         self.quality = self.local.quality(time, cfg);
         self.world.follow_claw(self.local.odom.pose());
     }
 
+    pub fn soft_forget(&mut self) {
+        self.exit_target = None;
+        self.visual_search = None;
+        self.visual_search_until = None;
+        self.world.degrade_on_drift();
+        self.plan.clear();
+        self.nav.clear_search();
+        self.target = None;
+        self.guidance = Guidance::Legacy;
+        self.alignment = Alignment::Ok;
+        self.confirm_since = None;
+        self.observed_pick = None;
+        self.visual = Default::default();
+    }
+
     pub fn forget(&mut self) {
         self.exit_target = None;
         self.visual_search = None;
+        self.visual_search_until = None;
         self.world.reset_coordinates();
         self.plan.clear();
         self.nav = Navigation::default();
@@ -463,9 +487,17 @@ impl Spatial {
             );
             let mut batch = [Observation::default(); BALLS];
             let mut count = 0;
+            let map_ball_conf = if cfg.world_map.far_ball_min_confidence > 0.0 {
+                input
+                    .ball_conf
+                    .min(cfg.world_map.far_ball_min_confidence)
+                    .max(crate::robot::field::HINT_CONF)
+            } else {
+                input.ball_conf
+            };
             for (source, item) in items.iter().enumerate() {
                 if item.cls != 0
-                    || item.score < input.ball_conf
+                    || item.score < map_ball_conf
                     || !outside_bucket(item.bbox)
                     || (input.carrying && cfg.camera.in_claw(item.bbox, width, height))
                 {
@@ -543,8 +575,19 @@ impl Spatial {
         let field_search = cfg.navigation.scan_speed > 0 && cfg.assist();
         let turning_to = self.nav.field_turn_id(cfg);
         if self.visual_search == Some(kind) {
-            // Filter only invisible candidates. Still rank detections in the current view.
-            params.navigation.memory_guided_search = false;
+            if let Some(until) = self.visual_search_until {
+                if now >= until {
+                    self.visual_search = None;
+                    self.visual_search_until = None;
+                } else {
+                    // Hold memory-guided search off for 600 ms so live vision sweeps without ping-ponging
+                    // straight back into another memory turn on the next 40 ms frame.
+                    params.navigation.memory_guided_search = false;
+                }
+            } else {
+                self.visual_search_until = Some(now + Duration::from_millis(600));
+                params.navigation.memory_guided_search = false;
+            }
         }
         if self.local.resets != 0 {
             params.planner.arena_bounds_mm = [0.; 4];
@@ -614,6 +657,7 @@ impl Spatial {
         });
         if interrupted && !freeze {
             self.visual_search = Some(kind);
+            self.visual_search_until = Some(now + Duration::from_millis(600));
             self.reason = "assist_interrupted";
             self.target = None;
             self.plan.clear();
@@ -643,14 +687,15 @@ impl Spatial {
             } else {
                 Guidance::Rotate(fine_turn_speed(cfg, Kind::Ball))
             };
-        } else if !assist
+        } else if (!assist || cfg.chassis.allow_assist_explore)
             && kind == Kind::Ball
             && self.quality == Quality::Good
             && self.nav.start_full(now, cfg)
         {
             self.reason = "full_scan";
             self.target = None;
-            command = Guidance::Rotate(base_turn_speed(cfg, Kind::Ball).min(45));
+            let max_spin = if cfg.planner.resilient_multi_ball { 32 } else { 55 };
+            command = Guidance::Rotate(base_turn_speed(cfg, Kind::Ball).min(max_spin));
         } else {
             self.dropped_at = None;
             self.target = self.plan.choose(
@@ -950,6 +995,7 @@ impl Spatial {
 
     pub fn end_selection(&mut self) {
         self.visual_search = None;
+        self.visual_search_until = None;
         if let Some(entry) = self.plan.locked.and_then(|id| self.world.change(id)) {
             if matches!(entry.state, State::Selected | State::Approaching) {
                 entry.state = State::Confirmed;
@@ -1023,14 +1069,15 @@ impl Spatial {
 
     pub fn release_at(&mut self, now: Instant, stopped: bool, cfg: &Config) {
         let pose = self.local.odom.pose();
+        let relaxed_contact = cfg.planner.contact_decay_ema;
         let bucket = if cfg.assist() && cfg.planner.contact_loop && stopped {
             let mut candidates = self.world.objects().filter(|item| {
                 let (range, angle) = pose.relative(item.position);
                 item.kind == Kind::Bucket
-                    && item.visible()
+                    && (item.visible() || relaxed_contact)
                     && item.eligible(now, cfg)
-                    && (170.0..=550.).contains(&range)
-                    && angle.abs() <= 0.3
+                    && (140.0..=580.).contains(&range)
+                    && angle.abs() <= if relaxed_contact { 0.42 } else { 0.30 }
             });
             let candidate = candidates.next().map(|item| item.id);
             candidate.filter(|id| {
@@ -1063,6 +1110,8 @@ impl Spatial {
                 self.contact_loops = self.contact_loops.saturating_add(1);
                 self.corrections = self.corrections.saturating_add(1);
                 eprintln!("[map] contact bucket={bucket:?} shift={shift:?}");
+            } else if relaxed_contact && bucket.is_some() {
+                self.local.anchor_at_deposit(cfg);
             }
         }
         self.world.release(bucket, self.local.odom.pose(), cfg);
@@ -1150,7 +1199,11 @@ impl Spatial {
                 })
         };
         if !clear(0.) {
-            return ExitCommand::Blocked;
+            return if cfg.planner.resilient_multi_ball {
+                ExitCommand::Straight
+            } else {
+                ExitCommand::Blocked
+            };
         }
         if self.quality != Quality::Good
             || self.local.quality(now, cfg) != Quality::Good
@@ -1171,7 +1224,8 @@ impl Spatial {
         if angle.abs() < 0.45 || !clear(angle.signum() * 0.3) {
             return ExitCommand::Straight;
         }
-        let fast = -cfg.chassis.backward_speed.clamp(24, 42);
+        let max_back = if cfg.planner.resilient_multi_ball { 55 } else { 42 };
+        let fast = -cfg.chassis.backward_speed.clamp(24, max_back);
         let slow = if angle.abs() >= 1.1 { 0 } else { fast / 2 };
         if (angle > 0.) != cfg.chassis.turn_reverse {
             ExitCommand::Arc(fast, slow)
@@ -1309,7 +1363,21 @@ impl Navigation {
             self.waypoint = None;
             return None;
         };
+        // Never interrupt an already-visible bucket or ball with a blind search spin.
+        if cfg.planner.resilient_multi_ball && target.source.is_some() {
+            self.waypoint = None;
+            return None;
+        }
         if !cfg.smart() || cfg.planner.arena_bounds_mm == [0.; 4] {
+            if cfg.planner.resilient_multi_ball {
+                // Only fall back to search when the obstructing bucket is genuinely close (< 700 mm);
+                // distant obstructions (> 700 mm) should not trigger bucket-flapping before reaching them.
+                let obs_dist = pose.position.distance(obstacle.position);
+                if obs_dist > 700. {
+                    self.waypoint = None;
+                    return None;
+                }
+            }
             self.waypoint = None;
             return Some(Guidance::Search);
         }
@@ -1595,7 +1663,7 @@ impl Navigation {
         cfg: &Config,
         kind: Kind,
     ) -> Guidance {
-        if cfg.world_map.assist_only {
+        if cfg.world_map.assist_only && !cfg.chassis.allow_assist_explore {
             return Guidance::Legacy;
         }
         if self.paused_until.is_some_and(|until| now < until) {

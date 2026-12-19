@@ -862,32 +862,82 @@ fn scale_plane_5_to_3_strided(
     pad_top: usize,
 ) {
     let dst_w = src_w * 3 / 5;
-    let blocks_x = src_w / 5;
     let blocks_y = src_h / 5;
-    const Y_SPEC: [(usize, u32, u32); 3] = [(0, 171, 85), (2, 256, 0), (3, 85, 171)];
+
+    #[inline(always)]
+    fn mix171_85(p: u8, q: u8) -> u32 {
+        let p = p as u32;
+        let q = q as u32;
+        (p << 7) + (p << 5) + (p << 3) + (p << 1) + p + (q << 6) + (q << 4) + (q << 2) + q + 128
+    }
+
+    #[inline(always)]
+    fn mix85_171(p: u8, q: u8) -> u32 {
+        mix171_85(q, p)
+    }
 
     for by in 0..blocks_y {
         let sy_base = by * 5;
         let dy_base = pad_top + by * 3;
-        for (oy, &(y_off, wy0, wy1)) in Y_SPEC.iter().enumerate() {
-            let r0 = &src[(sy_base + y_off) * src_w..(sy_base + y_off + 1) * src_w];
-            let r1 = if wy1 == 0 {
-                r0
-            } else {
-                &src[(sy_base + y_off + 1) * src_w..(sy_base + y_off + 2) * src_w]
-            };
-            let out = &mut dst[(dy_base + oy) * dst_stride..(dy_base + oy) * dst_stride + dst_w];
-            for bx in 0..blocks_x {
-                let sx = bx * 5;
-                let dx = bx * 3;
-                let h0 = wy0 * (171 * r0[sx] as u32 + 85 * r0[sx + 1] as u32)
-                    + wy1 * (171 * r1[sx] as u32 + 85 * r1[sx + 1] as u32);
-                let h1 = (wy0 * r0[sx + 2] as u32 + wy1 * r1[sx + 2] as u32) << 8;
-                let h2 = wy0 * (85 * r0[sx + 3] as u32 + 171 * r0[sx + 4] as u32)
-                    + wy1 * (85 * r1[sx + 3] as u32 + 171 * r1[sx + 4] as u32);
-                out[dx] = ((h0 + 32_768) >> 16) as u8;
-                out[dx + 1] = ((h1 + 32_768) >> 16) as u8;
-                out[dx + 2] = ((h2 + 32_768) >> 16) as u8;
+        let r0 = &src[sy_base * src_w..(sy_base + 1) * src_w];
+        let r1 = &src[(sy_base + 1) * src_w..(sy_base + 2) * src_w];
+        let r2 = &src[(sy_base + 2) * src_w..(sy_base + 3) * src_w];
+        let r3 = &src[(sy_base + 3) * src_w..(sy_base + 4) * src_w];
+        let r4 = &src[(sy_base + 4) * src_w..(sy_base + 5) * src_w];
+
+        // Row 0: (171 * r0 + 85 * r1) / 256
+        {
+            let start = dy_base * dst_stride;
+            let out = &mut dst[start..start + dst_w];
+            for ((a, b), o) in r0
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .zip(r1.as_chunks::<5>().0.iter())
+                .zip(out.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let m0 = mix171_85(a[0], a[1]) - 128;
+                let n0 = mix171_85(b[0], b[1]) - 128;
+                let m2 = mix85_171(a[3], a[4]) - 128;
+                let n2 = mix85_171(b[3], b[4]) - 128;
+                o[0] = ((171 * m0 + 85 * n0 + 32_768) >> 16) as u8;
+                o[1] = (mix171_85(a[2], b[2]) >> 8) as u8;
+                o[2] = ((171 * m2 + 85 * n2 + 32_768) >> 16) as u8;
+            }
+        }
+        // Row 1: pure row r2 (wy0=256, wy1=0)
+        {
+            let start = (dy_base + 1) * dst_stride;
+            let out = &mut dst[start..start + dst_w];
+            for (a, o) in r2
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<3>().0.iter_mut())
+            {
+                o[0] = (mix171_85(a[0], a[1]) >> 8) as u8;
+                o[1] = a[2];
+                o[2] = (mix85_171(a[3], a[4]) >> 8) as u8;
+            }
+        }
+        // Row 2: (85 * r3 + 171 * r4) / 256
+        {
+            let start = (dy_base + 2) * dst_stride;
+            let out = &mut dst[start..start + dst_w];
+            for ((a, b), o) in r3
+                .as_chunks::<5>()
+                .0
+                .iter()
+                .zip(r4.as_chunks::<5>().0.iter())
+                .zip(out.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let m0 = mix171_85(a[0], a[1]) - 128;
+                let n0 = mix171_85(b[0], b[1]) - 128;
+                let m2 = mix85_171(a[3], a[4]) - 128;
+                let n2 = mix85_171(b[3], b[4]) - 128;
+                o[0] = ((85 * m0 + 171 * n0 + 32_768) >> 16) as u8;
+                o[1] = (mix85_171(a[2], b[2]) >> 8) as u8;
+                o[2] = ((85 * m2 + 171 * n2 + 32_768) >> 16) as u8;
             }
         }
     }
@@ -1841,7 +1891,7 @@ mod tests {
                 }
                 times.push(start.elapsed().as_micros());
             }
-            assert_eq!(actual.iter().zip(&reference).position(|(got, want)| got != want), None, "{plane}");
+            assert_eq!(actual, reference, "{plane} mismatch");
             times.sort_unstable();
             eprintln!("plane={plane} median_us={} p95_us={}", times[15], times[30]);
         }
