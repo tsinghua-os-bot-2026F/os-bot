@@ -255,9 +255,11 @@ pub(super) struct Correction {
     speed: i32,
 }
 impl Correction {
-    pub(super) fn new(speed: i32, turn: bool, goal: f32) -> Self {
+    pub(super) fn new(speed: i32, turn: bool, goal: f32, arc: bool) -> Self {
         Self {
-            kind: if turn {
+            kind: if arc {
+                "arc"
+            } else if turn {
                 "align"
             } else if speed > 0 {
                 "creep"

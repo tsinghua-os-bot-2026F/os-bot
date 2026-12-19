@@ -383,6 +383,7 @@ pub(super) enum Pickup {
     Drive,
     Brake,
     Adjust { speed: i32, turn: bool, goal: f32 },
+    Arc { distance_mm: f32, yaw_right: f32 },
     Stage,
     Grab,
     Cancel,
@@ -404,7 +405,9 @@ pub(super) struct View {
 pub(super) struct PickupControl {
     fast_correction: bool,
     brake: Option<Instant>,
-    stable: Option<(Instant, i32, i32, u8, bool)>,
+    stable: Option<StableWindow>,
+    pending_entry: bool,
+    arc_attempted: bool,
     invalid_since: Option<Instant>,
     alignment: Progress,
     range: Progress,
@@ -457,10 +460,95 @@ fn stopped(odom: &Odometry, since: Instant, now: Instant, cfg: &Config) -> bool 
         && odom.wheels_stopped(limit)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StableWindow {
+    since: Instant,
+    first: View,
+    ready: bool,
+    frames: u8,
+    quick: bool,
+}
+
+impl View {
+    fn centered(self, cfg: &Config) -> bool {
+        if cfg.grab.settled_width_px > 0 && cfg.camera.image_width == 640. {
+            (-4..=24).contains(&self.offset)
+        } else {
+            self.offset.abs() <= cfg.chassis.center_margin
+        }
+    }
+
+    // Do not shorten a window that crosses a steering or range boundary.
+    fn same_correction(self, other: View, cfg: &Config) -> bool {
+        let width = cfg.grab.settled_width_px;
+        let width_band = |w: i32| (w < width - 12, w > width + 12);
+        let area_band = |a: f32| (a < cfg.grab.grab_area, a >= cfg.grab.grab_area_max);
+        self.centered(cfg) == other.centered(cfg)
+            && area_band(self.area) == area_band(other.area)
+            && area_band(self.filtered) == area_band(other.filtered)
+            && (width == 0
+                || cfg.camera.image_width != 640.
+                || width_band(self.width) == width_band(other.width))
+    }
+}
+
+// V4 overlaps the first part of arm travel with stopping. The calibrated
+// aperture must contain both the observed and the projected stopping pose.
+fn can_pre_lower(view: View, odom: &Odometry, cfg: &Config) -> bool {
+    if !cfg.grab.pre_lower_early
+        || view.clipped
+        || view.age_ms > 125
+        || !view.centered(cfg)
+        || view.offset.abs() > cfg.chassis.center_margin
+        || !(-2.0..=85.0).contains(&odom.v_mm_s)
+        || odom.omega_rad_s.abs() > 0.12
+    {
+        return false;
+    }
+    let travel = odom.braking_distance_mm(cfg.chassis.brake_decel_mm_s2, view.age_ms);
+    let drift = odom.omega_rad_s * (view.age_ms as f32 * 0.001 + 0.068) * cfg.camera.fx;
+    let offset = view.offset as f32 + drift;
+    let width = cfg.grab.settled_width_px;
+    let calibrated = width > 0 && cfg.camera.image_width == 640.;
+    let min = cfg.grab.grab_area;
+    let max = cfg.grab.grab_area_max;
+    // FNeDhH/t009: the arm added ~4 px of width and the reconstructed
+    // area rose from 0.421 to 0.457. Keep the near and left edges on
+    // the normal, unobstructed confirmation path (ffmdHG/t002 shifted left).
+    if calibrated
+        && (view.offset < 0
+            || offset < 0.
+            || view.area.max(view.filtered) > max - 0.020
+            || (view.area - view.filtered).abs() > 0.015)
+    {
+        return false;
+    }
+    let lower = if calibrated { min } else { min * 0.85 };
+    let in_range = |area| {
+        let distance = camera_distance(area) - travel;
+        (lower..max).contains(&area)
+            && distance <= camera_distance(min)
+            && distance > camera_distance(max)
+    };
+    if !in_range(view.area)
+        || !in_range(view.filtered)
+        || offset.abs() > cfg.chassis.center_margin as f32
+    {
+        return false;
+    }
+    let distance = camera_distance(view.area.max(view.filtered)) - travel;
+    let growth = view.width as f32 * travel / distance;
+    growth <= 25.0
+        && (!calibrated
+            || ((width - 12..=width + 12).contains(&view.width)
+                && view.width as f32 + growth <= (width + 6) as f32))
+}
+
 impl PickupControl {
     pub(super) fn recover(&mut self, now: Instant, cfg: &Config) {
         self.brake(now);
         self.staged_view = None;
+        self.pending_entry = false;
         self.recovering = Some(now + Duration::from_millis(cfg.arm.lift_time_ms.max(550) as u64));
     }
 
@@ -480,19 +568,30 @@ impl PickupControl {
 
     fn stable(&mut self, view: View, ready: bool, now: Instant, cfg: &Config) -> bool {
         let limit = cfg.grab.settle_stable_px;
-        let entry = self
-            .stable
-            .get_or_insert((now, view.offset, view.width, 0, ready));
-        if entry.4 != ready
-            || (entry.1 - view.offset).abs() > limit
-            || (entry.2 - view.width).abs() > limit
+        let fresh = !view.clipped && view.age_ms <= 125;
+        let initial = StableWindow {
+            since: now,
+            first: view,
+            ready,
+            frames: 0,
+            quick: fresh && !ready,
+        };
+        let entry = self.stable.get_or_insert(initial);
+        if entry.ready != ready
+            || (entry.first.offset - view.offset).abs() > limit
+            || (entry.first.width - view.width).abs() > limit
         {
-            *entry = (now, view.offset, view.width, 0, ready);
+            *entry = initial;
         }
-        entry.3 = entry.3.saturating_add(1);
-        // Only shorten the wait for a clear correction, never for lowering the arm.
+        entry.frames = entry.frames.saturating_add(1);
+        entry.quick &= fresh && entry.first.same_correction(view, cfg);
+        let mut frames = 3;
         let mut confirm_ms = cfg.grab.grab_confirm_ms;
-        if self.fast_correction
+        if entry.quick && cfg.grab.adjust_confirm_ms > 0 {
+            frames = 2;
+            confirm_ms = cfg.grab.adjust_confirm_ms.max(50);
+        } else if cfg.grab.adjust_confirm_ms == 0
+            && self.fast_correction
             && !ready
             && !view.clipped
             && (view.offset.abs() >= cfg.chassis.center_margin + 6
@@ -500,7 +599,18 @@ impl PickupControl {
         {
             confirm_ms = confirm_ms.min(75);
         }
-        entry.3 >= 3 && now.saturating_duration_since(entry.0) >= Duration::from_millis(confirm_ms)
+        entry.frames >= frames
+            && now.saturating_duration_since(entry.since) >= Duration::from_millis(confirm_ms)
+    }
+
+    fn early_stage(&mut self, view: View, odom: &Odometry, cfg: &Config) -> bool {
+        if self.cancellations != 0 || self.stable.is_some() || !can_pre_lower(view, odom, cfg) {
+            return false;
+        }
+        self.staged_view = Some(view);
+        self.pending_entry = true;
+        self.reset_view();
+        true
     }
 
     pub(super) fn decide(
@@ -551,6 +661,9 @@ impl PickupControl {
                 return Pickup::Drive;
             }
             self.brake(now);
+            if staged.is_none() && self.early_stage(view, odom, cfg) {
+                return Pickup::Stage;
+            }
             return Pickup::Brake;
         }
         if !settled {
@@ -569,6 +682,12 @@ impl PickupControl {
         {
             return Pickup::Reacquire;
         }
+        let within = (min..max).contains(&view.area) && (min..max).contains(&view.filtered);
+        let widths = width - 12..=width + 12;
+        let width_ok = widths.contains(&view.width);
+        let within = within && (!calibrated || width_ok);
+        let centered = view.centered(cfg);
+        let entry_ready = !view.clipped && within && centered;
         if let Some(start) = staged {
             let lower = min * (1. - cfg.grab.grab_hysteresis_frac);
             let upper = max + 0.025;
@@ -594,7 +713,7 @@ impl PickupControl {
             } else {
                 ready
             };
-            if !ready {
+            if !ready || (self.pending_entry && (!entry_ready || view.age_ms > 125)) {
                 self.stable = None;
                 let since = *self.invalid_since.get_or_insert(now);
                 if now.saturating_duration_since(since) >= Duration::from_millis(240) {
@@ -603,11 +722,17 @@ impl PickupControl {
                 return Pickup::Brake;
             }
             self.invalid_since = None;
-            if self.stable(view, true, now, cfg)
-                && now.saturating_duration_since(start)
+            if self.stable(view, true, now, cfg) {
+                // Arm shadow tolerance is only available after strict entry.
+                if self.pending_entry {
+                    self.pending_entry = false;
+                    self.staged_view = Some(view);
+                }
+                if now.saturating_duration_since(start)
                     >= Duration::from_millis(super::pre_lower_ready_ms(&cfg.arm))
-            {
-                return Pickup::Grab;
+                {
+                    return Pickup::Grab;
+                }
             }
             return Pickup::Brake;
         }
@@ -617,27 +742,22 @@ impl PickupControl {
             self.range = Default::default();
             self.alignment = Default::default();
             self.near_since = None;
+            self.arc_attempted = false;
             return Pickup::Drive;
         }
-        let within = (min..max).contains(&view.area) && (min..max).contains(&view.filtered);
-        let widths = width - 12..=width + 12;
-        let width_ok = widths.contains(&view.width);
-        let within = within && (!calibrated || width_ok);
-        let centered = if calibrated {
-            (-4..=24).contains(&view.offset)
-        } else {
-            view.offset.abs() <= cfg.chassis.center_margin
-        };
-        let ready = !view.clipped && within && centered;
         let started = *self.near_since.get_or_insert(now);
         if now.saturating_duration_since(started) > Duration::from_secs(6) {
             return Pickup::Reacquire;
         }
-        if !self.stable(view, ready, now, cfg) {
+        if entry_ready && self.early_stage(view, odom, cfg) {
+            return Pickup::Stage;
+        }
+        if !self.stable(view, entry_ready, now, cfg) {
             return Pickup::Brake;
         }
         self.reset_view();
-        if ready {
+        if entry_ready {
+            self.pending_entry = false;
             self.staged_view = Some(view);
             return Pickup::Stage;
         }
@@ -649,6 +769,35 @@ impl PickupControl {
                 return Pickup::Reacquire;
             }
             let bearing = (view.offset.abs() as f32 / cfg.camera.fx).atan();
+            // Only one forward arc per approach. Use the closer observation,
+            // and reject an arc that would cross the calibrated width limit.
+            let current_mm = camera_distance(latest);
+            let distance_mm = current_mm - camera_distance(min + (max - min) * 0.34);
+            let forward_mm = distance_mm.min(22.0);
+            let yaw_goal = bearing * 0.82;
+            let half_difference = yaw_goal * cfg.chassis.wheel_base_mm * 0.5;
+            if cfg.grab.arc_adjust
+                && !self.arc_attempted
+                && !too_close
+                && latest < min
+                && view.age_ms <= 125
+                && view.offset.abs() <= 52
+                && (9.0..=25.0).contains(&distance_mm)
+                && (0.0..=0.42 * forward_mm).contains(&half_difference)
+                && (!calibrated
+                    || (view.width > 0
+                        && view.width as f32 * current_mm
+                            <= (width + 12) as f32 * (current_mm - forward_mm)))
+                && cfg.chassis.chase_speed_near == 20
+                && cfg.motor.min_speed == 18
+                && cfg.motor.speed_scale == 80
+            {
+                self.arc_attempted = true;
+                return Pickup::Arc {
+                    distance_mm: forward_mm,
+                    yaw_right: view.offset.signum() as f32 * yaw_goal,
+                };
+            }
             let speed = match view.offset.abs() {
                 0..=24 => 20,
                 25..=46 => 22,
@@ -746,6 +895,7 @@ pub(super) fn pickup(
     now: Instant,
     cfg: &Config,
 ) -> Pickup {
+    let dispatch = Instant::now();
     let feedback = motor.encoder_healthy()
         && (cfg.p0_visual() || robot.spatial.quality != crate::odometry::Quality::Lost)
         && robot
@@ -773,7 +923,15 @@ pub(super) fn pickup(
     robot.gate.engaged = action != Pickup::Drive && view.area >= cfg.grab.grab_area * 0.60;
     robot.status = RobotStatus::ChaseTennis;
     if action != Pickup::Drive {
-        motor.brake();
+        // A predicted stopping pose is invalid if the brake write failed.
+        // Do not send an arm command or a corrective pulse on this path.
+        if let Err(error) = motor.try_brake() {
+            eprintln!("[pickup] brake write failed: {error}");
+            motor.brake();
+            robot.action = "abort";
+            robot.field_abort = Some("pickup_brake_write_failed");
+            return Pickup::Abort;
+        }
         robot.vel_pi.reset();
         robot.near_stall_anchor = None;
         robot.near_stiction_boost = 0;
@@ -786,15 +944,17 @@ pub(super) fn pickup(
         Pickup::Brake => "brake",
         Pickup::Stage => {
             arm.pre_lower();
-            robot.arm_pre_lowered_at = Some(now);
+            // Keep the control-loop clock and account for sending the commands.
+            robot.arm_pre_lowered_at = Some(now + dispatch.elapsed());
             eprintln!(
-                "[pickup] stage area={:.3} ema={:.3} off={} age_ms={} cx={} aim={}",
+                "[pickup] stage area={:.3} ema={:.3} off={} age_ms={} cx={} aim={} early={}",
                 view.area,
                 view.filtered,
                 view.offset,
                 view.age_ms,
                 robot.ball_cx,
-                robot.ball_cx - view.offset
+                robot.ball_cx - view.offset,
+                robot.pickup.pending_entry
             );
             "stage"
         }
@@ -832,8 +992,23 @@ pub(super) fn pickup(
             robot.field_abort = Some("pickup_feedback_or_stop_timeout");
             "abort"
         }
+        Pickup::Arc {
+            distance_mm,
+            yaw_right,
+        } => {
+            adjust(
+                robot,
+                motor,
+                cfg,
+                cfg.chassis.chase_speed_near,
+                false,
+                distance_mm,
+                yaw_right,
+            );
+            "arc"
+        }
         Pickup::Adjust { speed, turn, goal } => {
-            adjust(robot, motor, cfg, speed, turn, goal);
+            adjust(robot, motor, cfg, speed, turn, goal, 0.);
             if turn {
                 "align"
             } else if speed > 0 {
@@ -858,6 +1033,29 @@ fn turn_projection(travel: f32, omega: f32, goal: f32, sample_s: f32, anticipate
     travel + omega.abs() * (0.068 + extra)
 }
 
+// fullcal-eHCjBd/stiction.csv: commands 17/20/23 give PWM 24/26/28.
+// Keep the inner wheel above cold-start friction. The encoder stops the
+// differential before the end of the forward pulse if the yaw goal is met.
+fn arc_trim(distance_mm: f32, yaw_right: f32, cfg: &Config) -> i32 {
+    let ratio = yaw_right * cfg.chassis.wheel_base_mm / (2.0 * distance_mm);
+    let trim = (ratio.abs() * 7.5).round().clamp(2.0, 3.0) as i32;
+    let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
+    trim * yaw_right.signum() as i32 * polarity
+}
+
+// Return None to end the pulse. Once coasting to the target, never restart
+// the differential on a noisy velocity sample.
+fn arc_next_trim(trim: i32, goal: f32, yaw: f32, omega: f32) -> Option<i32> {
+    let projected = (yaw - omega * 0.068) * goal.signum();
+    if projected >= goal.abs() + 0.015 || yaw.abs() >= goal.abs() + 0.015 {
+        None
+    } else if projected >= goal.abs() {
+        Some(0)
+    } else {
+        Some(trim)
+    }
+}
+
 fn adjust(
     robot: &mut RobotState,
     motor: &mut Motor,
@@ -865,8 +1063,10 @@ fn adjust(
     speed: i32,
     turn: bool,
     goal: f32,
+    yaw_right: f32,
 ) {
-    motor.brake();
+    // pickup() has already sent the paired brake before dispatch.
+    let arc = yaw_right != 0.0;
     let origin = robot.spatial.local.odom.pose();
     let epoch = robot.spatial.local.resets;
     let started = Instant::now();
@@ -884,19 +1084,22 @@ fn adjust(
         speed
     };
     let mut travel = 0.;
-    let mut trim = 0;
+    let mut trim = if arc {
+        arc_trim(goal, yaw_right, cfg)
+    } else {
+        0
+    };
     let mut projected = 0.;
-    let correction = super::p0::Correction::new(speed, turn, goal);
+    let correction = super::p0::Correction::new(speed, turn, goal, arc);
     correction.record(motor, robot, "begin", 0., 0., None);
     while !super::stop_requested() && Instant::now() < deadline {
-        let drive = (
-            signed + trim.max(0),
-            if turn {
-                -signed
-            } else {
-                signed + (-trim).max(0)
-            },
-        );
+        let drive = if arc {
+            (signed + trim, signed - trim)
+        } else if turn {
+            (signed, -signed)
+        } else {
+            (signed + trim.max(0), signed + (-trim).max(0))
+        };
         motor.drive(drive.0, drive.1);
         std::thread::sleep(
             deadline
@@ -917,8 +1120,9 @@ fn adjust(
         }
         let odom = &robot.spatial.local.odom;
         let pose = odom.pose();
+        let yaw = wrap_angle(origin.heading - pose.heading);
         projected = if turn {
-            travel = wrap_angle(origin.heading - pose.heading) * speed.signum() as f32;
+            travel = yaw * speed.signum() as f32;
             let sample_s = motor
                 .encoder_sample_time
                 .zip(before)
@@ -938,7 +1142,8 @@ fn adjust(
                 + odom.v_mm_s.powi(2) / (2. * cfg.chassis.brake_decel_mm_s2)
         };
         correction.record(motor, robot, "sample", travel, projected, Some(drive));
-        if motor.p0_trial.as_ref().is_some_and(|trial| trial.pickup()) && !turn && speed > 0 {
+        if motor.p0_trial.as_ref().is_some_and(|trial| trial.pickup()) && !turn && !arc && speed > 0
+        {
             let delta_mm = wrap_angle(pose.heading - origin.heading) * cfg.chassis.wheel_base_mm;
             if !delta_mm.is_finite() || delta_mm.abs() > 5.0 {
                 robot.field_abort = Some("p0_creep_wheel_mismatch");
@@ -947,18 +1152,28 @@ fn adjust(
             trim = super::p0::wheel_trim(delta_mm, goal - projected, odom.v_mm_s);
         }
         let reverse_limit = if turn { -0.025 } else { -3. };
-        if travel < reverse_limit {
+        if travel < reverse_limit || (arc && yaw * yaw_right.signum() < -0.025) {
             robot.field_abort = Some("adjust_direction_mismatch");
             break;
         }
         if projected >= goal {
             break;
         }
+        if arc {
+            let Some(next) = arc_next_trim(trim, yaw_right, yaw, odom.omega_rad_s) else {
+                break;
+            };
+            trim = next;
+        }
     }
-    motor.brake();
+    if let Err(error) = motor.try_brake() {
+        eprintln!("[pickup] correction brake failed: {error}");
+        motor.brake();
+        robot.field_abort = Some("pickup_brake_write_failed");
+    }
     let now = Instant::now();
     correction.record(motor, robot, "brake", travel, projected, None);
-    eprintln!("[pickup] correction turn={turn} speed={speed} goal={goal:.3} measured={travel:.3} elapsed_ms={}",now.duration_since(started).as_millis());
+    eprintln!("[pickup] correction turn={turn} speed={speed} goal={goal:.3} measured={travel:.3} elapsed_ms={} yaw_right={yaw_right:.3}",now.duration_since(started).as_millis());
     robot.pickup.brake(now);
     robot.gate.reset();
     robot.prev_ema = None;
@@ -1194,23 +1409,344 @@ impl Scan {
 mod review_tests {
     use super::*;
 
+    fn profiles() -> impl Iterator<Item = Config> {
+        [
+            include_str!("../../profiles/06-p0.toml"),
+            include_str!("../../profiles/07-p1.toml"),
+            include_str!("../../profiles/08-p2.toml"),
+            include_str!("../../profiles/09-p3.toml"),
+        ]
+        .into_iter()
+        .map(|text| toml::from_str(text).unwrap())
+    }
+
+    fn sample() -> View {
+        View {
+            area: 0.4,
+            filtered: 0.4,
+            offset: 0,
+            width: 308,
+            clipped: false,
+            age_ms: 60,
+        }
+    }
+
+    fn stationary(cfg: &Config, now: Instant) -> Odometry {
+        let mut odom = RobotState::default().spatial.local.odom;
+        for dt in [100, 50, 0] {
+            odom.update_timed(
+                0,
+                0,
+                &cfg.chassis,
+                cfg.motor.ppr,
+                now - Duration::from_millis(dt),
+            );
+        }
+        odom
+    }
+
+    #[test]
+    fn pickup_steers_earlier_without_oscillating_at_center() {
+        for cfg in profiles() {
+            let wheels = |offset| {
+                super::super::pd_wheel_speeds(
+                    offset,
+                    Some(offset),
+                    640,
+                    40,
+                    Some(Duration::from_millis(40)),
+                    &cfg.chassis,
+                )
+            };
+            assert_eq!(wheels(8), (40, 40));
+            assert_eq!(wheels(-8), (40, 40));
+            assert_eq!(wheels(49), (45, 35));
+            assert_eq!(wheels(-49), (35, 45));
+        }
+    }
+
+    #[test]
+    fn pickup_arc_cuts_steering_before_coast_and_brakes_on_overshoot() {
+        for sign in [-1.0, 1.0] {
+            let next = |trim, yaw: f32, omega: f32| {
+                arc_next_trim(trim, sign * 0.05, sign * yaw, sign * omega)
+            };
+            assert_eq!(next(3, 0.01, -0.20), Some(3));
+            assert_eq!(next(3, 0.04, -0.20), Some(0));
+            assert_eq!(next(0, 0.04, 0.0), Some(0));
+            assert_eq!(next(3, 0.04, -0.40), None);
+            assert_eq!(next(0, 0.07, 0.1), None);
+        }
+    }
+
+    #[test]
+    fn replay_omjong_post_turn_window_keeps_the_arm_dwell() {
+        // Recorded frames after the last turn. Compare the same observations
+        // at rest, not an estimate of the physical path or the time to score.
+        const RUN: &str = include_str!("../../tests/data/p3-omjonG.csv");
+        let start = Instant::now();
+        let replay = |cfg: &Config| {
+            let mut control = PickupControl::default();
+            let mut stage = None;
+            let mut gate = super::super::GrabGate::default();
+            for line in RUN.lines().skip(92).take(21) {
+                let f: Vec<_> = line.split(',').collect();
+                let seq = f[0].parse::<usize>().unwrap();
+                let now = start + Duration::from_micros(f[1].parse().unwrap());
+                if seq == 92 {
+                    control.brake(now);
+                    continue;
+                }
+                let px = |i: usize| f[i].parse::<f32>().unwrap();
+                let det = Detection {
+                    bbox: crate::detector::Box2d {
+                        x: px(8),
+                        y: px(9),
+                        w: px(10),
+                        h: px(11),
+                    },
+                    score: px(7),
+                    ..Default::default()
+                };
+                let (area, clipped) = super::super::effective_ball_area_ratio(&det, 640, 360, cfg);
+                gate.observe(area, cfg);
+                // Frame 95 is only 127 ms after braking. At 96 ms frame age
+                // the earliest usable observation is frame 96.
+                let view = View {
+                    area,
+                    filtered: gate.ema,
+                    offset: det.bbox.x as i32 - 320 - cfg.pickup_aim_px(640, gate.ema),
+                    width: det.bbox.w.round() as i32,
+                    clipped,
+                    age_ms: if seq == 110 { 97 } else { 96 },
+                };
+                match control.decide(view, stage, &stationary(cfg, now), true, now, cfg) {
+                    Pickup::Stage => {
+                        assert!(stage.replace(now).is_none());
+                    }
+                    Pickup::Brake => {}
+                    Pickup::Grab => {
+                        let staged = stage.unwrap();
+                        assert!(now.duration_since(staged) >= Duration::from_millis(550));
+                        return (
+                            staged.duration_since(start).as_micros(),
+                            seq,
+                            now.duration_since(start).as_micros(),
+                        );
+                    }
+                    action => panic!("unexpected action {action:?} at frame {seq}"),
+                }
+            }
+            panic!("missed pickup window")
+        };
+        for mut cfg in profiles() {
+            assert_eq!(replay(&cfg), (4_402_018, 109, 4_960_010));
+            cfg.grab.pre_lower_early = false;
+            cfg.grab.adjust_confirm_ms = 0;
+            assert_eq!(replay(&cfg), (4_536_901, 112, 5_098_489));
+        }
+    }
+
+    #[test]
+    fn four_profiles_distinguish_quick_adjustments_from_grip_and_boundary_wobble() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for mut cfg in profiles() {
+            let mut ctl = PickupControl::default();
+            let v = View {
+                offset: -7,
+                ..sample()
+            };
+            assert!(!ctl.stable(v, false, start, &cfg));
+            assert!(!ctl.stable(v, false, at(54), &cfg));
+            assert!(ctl.stable(v, false, at(55), &cfg));
+            // The calibrated aperture is asymmetric about x=384.
+            for (a, b) in [(-5, -4), (24, 25)] {
+                ctl.reset_view();
+                let v = View {
+                    offset: a,
+                    area: 0.33,
+                    filtered: 0.33,
+                    ..sample()
+                };
+                assert!(!ctl.stable(v, false, start, &cfg));
+                assert!(!ctl.stable(View { offset: b, ..v }, false, at(55), &cfg));
+                assert!(!ctl.stable(v, false, at(85), &cfg));
+                assert!(ctl.stable(v, false, at(105), &cfg));
+            }
+            for (view, ready) in [
+                (sample(), true),
+                (View { clipped: true, ..v }, false),
+                (View { age_ms: 126, ..v }, false),
+            ] {
+                ctl.reset_view();
+                assert!(!ctl.stable(view, ready, start, &cfg));
+                assert!(!ctl.stable(view, ready, at(55), &cfg));
+                assert!(!ctl.stable(view, ready, at(104), &cfg));
+                assert!(ctl.stable(view, ready, at(105), &cfg));
+            }
+            for invalid in [1, 49, 106] {
+                cfg.grab.adjust_confirm_ms = invalid;
+                assert!(!cfg.mapping_valid());
+            }
+        }
+    }
+
+    #[test]
+    fn early_stage_requires_strict_entry_after_stopping_before_allowing_arm_shadow() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for cfg in profiles() {
+            let v = sample();
+            let mut odom = stationary(&cfg, start);
+            odom.v_mm_s = 25.;
+            let mut ctl = PickupControl::default();
+            assert_eq!(ctl.decide(v, None, &odom, true, start, &cfg), Pickup::Stage);
+            assert!(ctl.pending_entry);
+            let invalid = View { width: 321, ..v };
+            let shadow = View {
+                area: 0.452,
+                filtered: 0.445,
+                ..invalid
+            };
+            let decide = |ctl: &mut PickupControl, view: View, ms| {
+                ctl.decide(
+                    view,
+                    Some(start),
+                    &stationary(&cfg, at(ms)),
+                    true,
+                    at(ms),
+                    &cfg,
+                )
+            };
+            let mut rejected = ctl;
+            assert_eq!(decide(&mut rejected, invalid, 160), Pickup::Brake);
+            assert_eq!(decide(&mut rejected, shadow, 400), Pickup::Cancel);
+            for ms in [150, 205, 254] {
+                assert_eq!(decide(&mut ctl, v, ms), Pickup::Brake);
+                assert!(ctl.pending_entry);
+            }
+            assert_eq!(decide(&mut ctl, v, 255), Pickup::Brake);
+            assert!(!ctl.pending_entry);
+            for ms in [390, 445, 549] {
+                assert_eq!(decide(&mut ctl, shadow, ms), Pickup::Brake);
+            }
+            assert_eq!(decide(&mut ctl, shadow, 550), Pickup::Grab);
+            for bad in [
+                invalid,
+                shadow,
+                View { clipped: true, ..v },
+                View { age_ms: 126, ..v },
+                View { offset: -5, ..v },
+                View { width: 319, ..v },
+                View {
+                    filtered: 0.425,
+                    ..v
+                },
+            ] {
+                assert!(!can_pre_lower(bad, &odom, &cfg), "{bad:?}");
+            }
+            let mut retry = PickupControl {
+                cancellations: 1,
+                ..Default::default()
+            };
+            assert_eq!(
+                retry.decide(v, None, &odom, true, start, &cfg),
+                Pickup::Brake
+            );
+            assert_eq!(
+                PickupControl::default().decide(v, None, &odom, false, start, &cfg),
+                Pickup::Brake
+            );
+            odom.v_mm_s = 85.;
+            assert!(!can_pre_lower(v, &odom, &cfg));
+        }
+    }
+
+    #[test]
+    fn one_bounded_arc_needs_enough_distance_and_releases_the_differential() {
+        let start = Instant::now();
+        for cfg in profiles() {
+            let decide = |ctl: &mut PickupControl, v: View, ms| {
+                let now = start + Duration::from_millis(ms);
+                ctl.decide(v, None, &stationary(&cfg, now), true, now, &cfg)
+            };
+            for sign in [-1, 1] {
+                let mut ctl = PickupControl::default();
+                let v = View {
+                    area: 0.288,
+                    filtered: 0.288,
+                    width: 260,
+                    offset: 42 * sign,
+                    ..sample()
+                };
+                ctl.brake(start);
+                assert_eq!(decide(&mut ctl, v, 200), Pickup::Brake);
+                let Pickup::Arc {
+                    distance_mm,
+                    yaw_right,
+                } = decide(&mut ctl, v, 255)
+                else {
+                    panic!("expected one arc for {v:?}");
+                };
+                assert!((9.0..=22.0).contains(&distance_mm));
+                assert_eq!(yaw_right.signum(), sign as f32);
+                let trim = arc_trim(distance_mm, yaw_right, &cfg);
+                assert!((2..=3).contains(&trim.abs()));
+                assert_eq!(trim.signum(), sign);
+                assert_eq!(arc_next_trim(trim, yaw_right, yaw_right, 0.), Some(0));
+                assert_eq!(arc_next_trim(0, yaw_right, 0., 0.), Some(0));
+                assert_eq!(
+                    arc_next_trim(trim, yaw_right, yaw_right + 0.02 * sign as f32, 0.),
+                    None
+                );
+                for (repeat, view) in [
+                    (true, v),
+                    (false, View { width: 300, ..v }),
+                    (false, View { age_ms: 126, ..v }),
+                    (
+                        false,
+                        View {
+                            offset: sign * 55,
+                            ..v
+                        },
+                    ),
+                    (
+                        false,
+                        View {
+                            area: 0.37,
+                            filtered: 0.37,
+                            ..v
+                        },
+                    ),
+                ] {
+                    let mut check = if repeat {
+                        ctl
+                    } else {
+                        PickupControl::default()
+                    };
+                    check.brake(start);
+                    assert_eq!(decide(&mut check, view, 300), Pickup::Brake);
+                    let mut action = decide(&mut check, view, 355);
+                    if action == Pickup::Brake {
+                        action = decide(&mut check, view, 405);
+                    }
+                    assert!(
+                        matches!(action, Pickup::Adjust { turn: true, .. }),
+                        "{view:?}: {action:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn p1_auto_exposure_pickup_bounds_and_arm_shadow() {
         let cfg: Config = toml::from_str(include_str!("../../profiles/07-p1.toml")).unwrap();
         let begin = Instant::now();
         let decide = |ctl: &mut PickupControl, view: View, staged: Option<Instant>, ms| {
             let now = begin + Duration::from_millis(ms);
-            let mut odom = RobotState::default().spatial.local.odom;
-            for dt in [100, 50, 0] {
-                odom.update_timed(
-                    0,
-                    0,
-                    &cfg.chassis,
-                    cfg.motor.ppr,
-                    now - Duration::from_millis(dt),
-                );
-            }
-            ctl.decide(view, staged, &odom, true, now, &cfg)
+            ctl.decide(view, staged, &stationary(&cfg, now), true, now, &cfg)
         };
         // Width and area must both pass before the arm starts moving.
         for (width, area, expected_speed) in [
@@ -1229,10 +1765,8 @@ mod review_tests {
                 clipped: false,
                 age_ms: 110,
             };
-            for ms in [300, 360] {
-                assert!(matches!(decide(&mut ctl, v, None, ms), Pickup::Brake));
-            }
-            assert!(matches!(decide(&mut ctl, v, None, 420),
+            assert_eq!(decide(&mut ctl, v, None, 300), Pickup::Brake);
+            assert!(matches!(decide(&mut ctl, v, None, 355),
                 Pickup::Adjust { turn: false, speed, .. } if speed == expected_speed));
         }
         // Calibration samples, both endpoints and the ogIEph approach frames.
@@ -1260,19 +1794,29 @@ mod review_tests {
                 clipped: false,
                 age_ms: 110,
             };
-            for ms in [300, 360] {
-                assert!(matches!(decide(&mut ctl, v, None, ms), Pickup::Brake));
-            }
-            let action = decide(&mut ctl, v, None, 420);
-            assert!(matches!(action, Pickup::Stage));
-            let stage = Some(begin + Duration::from_millis(420));
+            let stage = if (0..=12).contains(&offset) && area <= 0.410 && width <= 314 {
+                assert_eq!(decide(&mut ctl, v, None, 300), Pickup::Stage);
+                let stage = Some(begin + Duration::from_millis(300));
+                for ms in [350, 405, 455] {
+                    assert_eq!(decide(&mut ctl, v, stage, ms), Pickup::Brake);
+                }
+                assert!(!ctl.pending_entry);
+                stage
+            } else {
+                // Outside the inner pre-lower window require full entry first.
+                for ms in [300, 360] {
+                    assert_eq!(decide(&mut ctl, v, None, ms), Pickup::Brake);
+                }
+                assert_eq!(decide(&mut ctl, v, None, 420), Pickup::Stage);
+                Some(begin + Duration::from_millis(420))
+            };
             let shadow = View {
                 width: width + 5,
                 area: 0.466,
                 filtered: 0.461,
                 ..v
             };
-            for ms in [850, 910] {
+            for ms in [720, 810] {
                 assert!(matches!(decide(&mut ctl, shadow, stage, ms), Pickup::Brake));
             }
             assert!(matches!(

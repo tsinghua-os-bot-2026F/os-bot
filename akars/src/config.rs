@@ -242,6 +242,12 @@ pub struct GrabConfig {
     /// “够近且居中”须连续保持的驻留时长(毫秒)。用时间不用帧数,
     /// 否则确认窗随帧率跑(旧 grab_confirm_threshold 帧数口径已废弃)。
     pub grab_confirm_ms: u64,
+    /// Zero keeps the legacy confirmation window for corrective motion.
+    pub adjust_confirm_ms: u64,
+    /// One forward arc may combine alignment and approach.
+    pub arc_adjust: bool,
+    /// Overlap partial lowering with braking. Full confirmation still required.
+    pub pre_lower_early: bool,
     /// 丢失宽限帧数,超过才判定真丢并开始搜索。
     pub lost_grace_frames: i32,
     /// 太近时后退的时长。
@@ -277,6 +283,9 @@ impl Default for GrabConfig {
             area_filter_alpha: AREA_FILTER_ALPHA,
             grab_hysteresis_frac: GRAB_HYSTERESIS_FRAC,
             grab_confirm_ms: GRAB_CONFIRM_MS,
+            adjust_confirm_ms: 0,
+            arc_adjust: false,
+            pre_lower_early: false,
             lost_grace_frames: LOST_GRACE_FRAMES,
             grab_backoff_ms: GRAB_BACKOFF_MS,
             grab_turn_ms: GRAB_TURN_MS,
@@ -945,6 +954,8 @@ impl Config {
                     && matches!(self.grab.settled_width_px, 0 | 300..=320)
                     && (1..=20).contains(&self.grab.settle_stable_px)
                     && (50..=500).contains(&self.grab.grab_confirm_ms)
+                    && (self.grab.adjust_confirm_ms == 0
+                        || (50..=self.grab.grab_confirm_ms).contains(&self.grab.adjust_confirm_ms))
                     && (40..=200).contains(&self.grab.grab_backoff_ms)
                     && (5.0..=60.).contains(&self.chassis.stop_v_mm_s)
                     && (50.0..=3000.).contains(&self.chassis.brake_decel_mm_s2)
@@ -1320,11 +1331,12 @@ mod tests {
     }
 
     #[test]
-    fn final_p0_p1_p2_profiles_match_field_iteration() {
+    fn final_p0_to_p3_profiles_match_field_iteration() {
         let profiles = [
             include_str!("../profiles/06-p0.toml"),
             include_str!("../profiles/07-p1.toml"),
             include_str!("../profiles/08-p2.toml"),
+            include_str!("../profiles/09-p3.toml"),
         ];
         for (index, text) in profiles.into_iter().enumerate() {
             let cfg: Config = toml::from_str(text).unwrap();
@@ -1335,6 +1347,11 @@ mod tests {
             assert!(cfg.grab.settled_pickup);
             assert_eq!(cfg.grab.grab_offset_px, 64);
             assert_eq!(cfg.grab.settled_width_px, 308);
+            assert_eq!((cfg.grab.adjust_confirm_ms, cfg.grab.grab_confirm_ms), (55, 105));
+            assert!(cfg.grab.pre_lower_early && cfg.grab.arc_adjust);
+            assert_eq!((cfg.chassis.pd_kp, cfg.chassis.pd_kd), (42., 2.8));
+            assert_eq!((cfg.chassis.lane_break_px, cfg.chassis.turn_pulse_speed_diff), (8, 14));
+            assert_eq!(cfg.planner.carry_guard, index == 3);
             assert_eq!(cfg.grab.grab_area, 0.38);
             assert_eq!(cfg.grab.grab_area_max, 0.43);
             assert!(cfg.chassis.far_ball_review);
@@ -1353,7 +1370,7 @@ mod tests {
                     assert_eq!(cfg.planner.bucket_strategy, super::Strategy::Global);
                     assert!(!cfg.dual_bucket());
                 }
-                2 => {
+                2 | 3 => {
                     assert!(cfg.chassis.multi_ball);
                     assert!(cfg.dual_bucket());
                     assert_eq!(cfg.world_map.max_buckets, 2);

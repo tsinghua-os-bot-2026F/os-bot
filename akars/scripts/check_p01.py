@@ -109,6 +109,14 @@ def verify(profile, trials, clear, lifted):
         arm['pulse_max'] - arm['pulse_min']) / arm['angle_max']
     require(all((int(row['prad_pulse']) > cutoff) == (row['verdict'] == 'held') for row in trials), 'PRAD cutoff')
     grab = cfg['grab']
+    require((body['pd_kp'], body['pd_kd'], body['lane_break_px'], body['turn_pulse_speed_diff'])
+            == (42.0, 2.8, 8, 14), 'V4 steering settings')
+    require((grab['adjust_confirm_ms'], grab['grab_confirm_ms']) == (55, 105)
+            and grab['arc_adjust'] and grab['pre_lower_early'] and arm['pre_lower_min_ms'] >= 550,
+            'V4 pickup windows and pre-lower')
+    require((body['chase_speed_near'], motor['min_speed'], motor['speed_scale']) == (20, 18, 80),
+            'arc drive calibration')
+    require(plan.get('carry_guard', False) == (profile == '09-p3.toml'), 'P3 carry guard')
     require(grab['settled_pickup'] and plan['bearing_lock'] and body['explore_drive_ms'] == 0,
             'stationary pickup and visual search guards')
     require(not body['lock_exposure'] and body['cam_exposure_100us'] == 0 and body['cam_auto_wb'],
@@ -136,5 +144,5 @@ def verify(profile, trials, clear, lifted):
 
 if __name__ == '__main__':
     samples = grips()
-    for name in ('06-p0.toml', '07-p1.toml', '08-p2.toml'):
+    for name in ('06-p0.toml', '07-p1.toml', '08-p2.toml', '09-p3.toml'):
         verify(name, *samples)
