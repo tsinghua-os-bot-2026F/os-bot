@@ -25,6 +25,13 @@ exec bash scripts/race-cross.sh
 & wsl.exe -d Ubuntu --cd $root --exec bash -lc $build.Replace("`r", '') upload $id
 if ($LASTEXITCODE -ne 0) { throw "$Version 编译失败，未上传。" }
 Copy-Item -LiteralPath $source -Destination "$package/$config" -Force
+$fallback = $null
+if ($id -eq 'p3') {
+    $fallbackSource = (Resolve-Path -LiteralPath "$root/profiles/08-p2.toml").Path
+    $fallback = Join-Path $package 'p2-fallback.toml'
+    Copy-Item -LiteralPath $fallbackSource -Destination $fallback -Force
+    Write-Host "P2 回退配置 SHA-256：$((Get-FileHash -LiteralPath $fallback).Hash)"
+}
 $launcher = [IO.File]::ReadAllText("$PSScriptRoot/run-profile.sh").Replace("`r`n", "`n")
 [IO.File]::WriteAllText("$package/run-profile.sh", $launcher)
 if ($BuildOnly) {
@@ -41,6 +48,7 @@ if ($remote -isnot [string] -or $remote -cnotmatch "^/tmp/akars-upload-$id-[A-Za
     throw '未能创建车端临时目录。'
 }
 $files = @('akars', $config, 'run-profile.sh') | ForEach-Object { Join-Path $package $_ }
+if ($fallback) { $files += $fallback }
 try {
     Invoke-AkarsTransfer scp.exe (@('-O') + $options + $files + "aka00-wired:${remote}/") -TimeoutSeconds 60
 } catch {
@@ -70,7 +78,7 @@ trap - EXIT
 if [ -n "$previous" ] && [ -d "$old" ]; then
     # The launcher holds this directory during its countdown and foreground run.
     if mkdir "$old/in-use" 2>/dev/null; then
-        /bin/busybox rm -f "$previous" "$old/akars" "$old/__CONFIG__"
+        /bin/busybox rm -f "$previous" "$old/akars" "$old/__CONFIG__" "$old/p2-fallback.toml"
         /bin/busybox rmdir "$old/in-use" "$old" || true
     fi
 fi
@@ -81,3 +89,4 @@ $count = if ($id -eq 'p0') { 1 } else { 2 }
 Write-Host "$Version 上传完成，未启动运动。重启小车后请重新上传。" -ForegroundColor Green
 Write-Host "在小车 Xshell 手动运行    sh /tmp/$id.sh $count"
 if ($id -ne 'p0') { Write-Host '最后一个数字是投放次数，可填 1 到 10。' }
+if ($id -eq 'p3') { Write-Host 'P2 回退运行方式         sh /tmp/p3.sh p2 2' }

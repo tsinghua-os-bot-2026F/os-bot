@@ -1,0 +1,5 @@
+run,distance_cm,valid,excluded,chase,bucket,straight_pwm,chase_cruise_pwm_frames,return_full_frames,chase_best5_cm_s,return_best5_cm_s
+run-20261218-154357-review-d2a0dc,60,True,,85,85,69,5,0,52.54,40.21
+run-20261218-154619-review-592f8e,120,True,,85,85,69,34,10,56.88,54.1
+run-20261218-154821-review-e77394,180,True,,85,85,69,58,45,56.08,56.43
+run-20261218-155043-review-4cd011,240,True,,85,85,69,82,50,57.1,54.99

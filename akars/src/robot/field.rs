@@ -16,6 +16,7 @@ const MAX_FRAMES: usize = 64;
 pub(super) struct Evidence {
     folder: Option<std::path::PathBuf>,
     frames: Vec<(String, Vec<u8>)>,
+    p3_frames: Vec<(String, Vec<u8>)>,
     last_pause: Option<u8>,
     awaiting_result: bool,
     preclose_taken: bool,
@@ -107,7 +108,8 @@ impl Evidence {
                     return;
                 }
                 self.preclose_taken = true;
-                let Some(started) = until.checked_sub(Duration::from_millis(arm.pre_lower_settle_ms))
+                let Some(started) =
+                    until.checked_sub(Duration::from_millis(arm.pre_lower_settle_ms))
                 else {
                     return;
                 };
@@ -132,7 +134,10 @@ impl Evidence {
             return;
         }
         let elapsed = started.elapsed().as_millis();
-        match camera.capture(buffer, Instant::now()).map(|_| buffer.view()) {
+        match camera
+            .capture(buffer, Instant::now())
+            .map(|_| buffer.view())
+        {
             Ok(frame)
                 if (frame.width, frame.height) == (640, 360)
                     && frame.pixels.len() >= 640 * 360 * 2 =>
@@ -167,6 +172,29 @@ impl Evidence {
         self.capture(frame, sequence, action);
     }
 
+    // Separate budget keeps the opening and detour views across grip retries.
+    pub(super) fn p3(
+        &mut self,
+        frame: &crate::camera::CameraFrame<&[u8]>,
+        seq: u64,
+        label: Option<&str>,
+    ) {
+        let Some(label) = label else { return };
+        if self.folder.is_none()
+            || (frame.width, frame.height) != (640, 360)
+            || frame.pixels.len() < 640 * 360 * 2
+        {
+            return;
+        }
+        if self.p3_frames.len() >= 36 {
+            self.p3_frames.remove(10);
+        }
+        self.capture(frame, seq, label);
+        if let Some(saved) = self.frames.pop() {
+            self.p3_frames.push(saved);
+        }
+    }
+
     fn capture(&mut self, frame: &crate::camera::CameraFrame<&[u8]>, sequence: u64, label: &str) {
         let mut pixels = Vec::with_capacity(320 * 180 * 2);
         for (offset, stride) in [(0, 640), (640 * 360, 320), (640 * 540, 320)] {
@@ -183,7 +211,7 @@ impl Evidence {
 
     pub(super) fn save(self) {
         let Some(folder) = self.folder else { return };
-        for (name, pixels) in self.frames {
+        for (name, pixels) in self.frames.into_iter().chain(self.p3_frames) {
             if let Err(error) =
                 crate::image_bridge::save_yuv422p(&pixels, 320, 180, &folder.join(&name))
             {
@@ -206,6 +234,7 @@ pub(super) struct Candidates {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Transport {
+    pub(super) guard: super::p3::Guard,
     check: Option<Instant>,
     progress: Option<(Instant, f32, f32)>,
     unreadable: u8,
@@ -246,7 +275,8 @@ pub(super) fn carry(
         && motor
             .last_sent_pwm()
             .is_some_and(|(left, right)| left > 0 && right > 0);
-    robot.transport.blocked |= moving_in
+    robot.transport.blocked |= !cfg.planner.carry_guard
+        && moving_in
         && robot
             .transport
             .obstructed(area, robot.spatial.local.path_mm, now, cfg);
@@ -462,7 +492,9 @@ impl PickupControl {
         entry.3 = entry.3.saturating_add(1);
         // Only shorten the wait for a clear correction, never for lowering the arm.
         let mut confirm_ms = cfg.grab.grab_confirm_ms;
-        if self.fast_correction && !ready && !view.clipped
+        if self.fast_correction
+            && !ready
+            && !view.clipped
             && (view.offset.abs() >= cfg.chassis.center_margin + 6
                 || view.area.max(view.filtered) <= cfg.grab.grab_area - 0.015)
         {
@@ -588,7 +620,8 @@ impl PickupControl {
             return Pickup::Drive;
         }
         let within = (min..max).contains(&view.area) && (min..max).contains(&view.filtered);
-        let width_ok = (width - 6..=width + 8).contains(&view.width);
+        let widths = width - 12..=width + 12;
+        let width_ok = widths.contains(&view.width);
         let within = within && (!calibrated || width_ok);
         let centered = if calibrated {
             (-4..=24).contains(&view.offset)
@@ -608,7 +641,8 @@ impl PickupControl {
             self.staged_view = Some(view);
             return Pickup::Stage;
         }
-        let too_close = view.clipped || view.area >= max || (calibrated && view.width > width + 8);
+        let too_close =
+            view.clipped || view.area >= max || (calibrated && view.width > *widths.end());
         let target = camera_distance(view.area) - camera_distance(min + (max - min) * 0.34);
         if !centered && (!too_close || view.offset.abs() > 120) {
             if !self.alignment.record(view.offset.abs() as f32, 3.) {
@@ -755,7 +789,12 @@ pub(super) fn pickup(
             robot.arm_pre_lowered_at = Some(now);
             eprintln!(
                 "[pickup] stage area={:.3} ema={:.3} off={} age_ms={} cx={} aim={}",
-                view.area, view.filtered, view.offset, view.age_ms, robot.ball_cx, robot.ball_cx - view.offset
+                view.area,
+                view.filtered,
+                view.offset,
+                view.age_ms,
+                robot.ball_cx,
+                robot.ball_cx - view.offset
             );
             "stage"
         }
@@ -764,9 +803,16 @@ pub(super) fn pickup(
                 "[grab] confirmed area={:.3} ema={:.3} cx={} off={} w={}",
                 view.area, view.filtered, robot.ball_cx, view.offset, view.width
             );
+            // The staged view has already passed the displacement checks. Use
+            // the last unobstructed distance for start_grab's backoff gate.
+            let entry_area = robot
+                .pickup
+                .staged_view
+                .filter(|_| cfg.grab.settled_width_px > 0 && cfg.camera.image_width == 640.)
+                .map_or(view.filtered, |entry| entry.filtered);
             robot.status = RobotStatus::GrabTennis;
             robot.pickup = Default::default();
-            super::start_grab(robot, view.filtered);
+            super::start_grab(robot, entry_area);
             "confirm"
         }
         Pickup::Cancel => {
@@ -803,13 +849,12 @@ pub(super) fn pickup(
 fn turn_projection(travel: f32, omega: f32, goal: f32, sample_s: f32, anticipate: bool) -> f32 {
     // If just short of the setpoint, waiting a whole encoder interval can
     // already carry the ball across the grip window. Bound the extra lookahead.
-    let extra = if anticipate && (0.030..=0.085).contains(&goal)
-        && travel > 0. && omega.abs() >= 0.30
-    {
-        (0.60 * sample_s).clamp(0., 0.012)
-    } else {
-        0.
-    };
+    let extra =
+        if anticipate && (0.030..=0.085).contains(&goal) && travel > 0. && omega.abs() >= 0.30 {
+            (0.60 * sample_s).clamp(0., 0.012)
+        } else {
+            0.
+        };
     travel + omega.abs() * (0.068 + extra)
 }
 
@@ -846,7 +891,11 @@ fn adjust(
     while !super::stop_requested() && Instant::now() < deadline {
         let drive = (
             signed + trim.max(0),
-            if turn { -signed } else { signed + (-trim).max(0) },
+            if turn {
+                -signed
+            } else {
+                signed + (-trim).max(0)
+            },
         );
         motor.drive(drive.0, drive.1);
         std::thread::sleep(
@@ -870,11 +919,18 @@ fn adjust(
         let pose = odom.pose();
         projected = if turn {
             travel = wrap_angle(origin.heading - pose.heading) * speed.signum() as f32;
-            let sample_s = motor.encoder_sample_time.zip(before)
+            let sample_s = motor
+                .encoder_sample_time
+                .zip(before)
                 .map(|(end, start)| end.saturating_duration_since(start).as_secs_f32())
                 .unwrap_or_default();
-            turn_projection(travel, odom.omega_rad_s, goal, sample_s,
-                robot.p0_review && robot.pickup.alignment.stalled == 0)
+            turn_projection(
+                travel,
+                odom.omega_rad_s,
+                goal,
+                sample_s,
+                robot.p0_review && robot.pickup.alignment.stalled == 0,
+            )
         } else {
             travel = origin.backed_mm(pose.position) * -speed.signum() as f32;
             travel
@@ -923,6 +979,7 @@ pub(super) struct Scan {
     reverse: bool,
     weak_pause: bool,
     review_hold: bool,
+    completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -971,7 +1028,9 @@ pub(super) fn search(
             // A failed map turn must not consume any part of the ordinary search sweep.
             robot.scan = Scan::default();
         }
-        robot.scan.step(now, odom, direction, robot.candidates.weak, cfg)
+        robot
+            .scan
+            .step(now, odom, direction, robot.candidates.weak, cfg)
     };
     robot.action = match step {
         ScanStep::Watch => {
@@ -1018,9 +1077,7 @@ impl Scan {
                 return ScanStep::End;
             }
             let settle_ms = cfg.navigation.turn_brake_ms.max(120) + cfg.localization.frame_delay_ms;
-            if wait < Duration::from_millis(settle_ms)
-                || !stopped(odom, pause, now, cfg)
-            {
+            if wait < Duration::from_millis(settle_ms) || !stopped(odom, pause, now, cfg) {
                 return ScanStep::Watch;
             }
             self.pause = None;
@@ -1028,11 +1085,20 @@ impl Scan {
         if !odom.has_fresh_velocity(now, Duration::from_millis(125)) {
             return ScanStep::Watch;
         }
-        ScanStep::Spin(if cfg.chassis.turn_reverse { -speed } else { speed })
+        ScanStep::Spin(if cfg.chassis.turn_reverse {
+            -speed
+        } else {
+            speed
+        })
     }
 
     pub(super) fn active(&self) -> bool {
         self.started.is_some()
+    }
+
+    // A clock timeout or an interrupted memory turn says nothing about coverage.
+    pub(super) fn full_sweep(&self) -> bool {
+        self.completed
     }
 
     pub(super) fn hold_for_review(&mut self) {
@@ -1092,6 +1158,7 @@ impl Scan {
                 return ScanStep::Watch;
             }
             if self.reverse && self.total >= 1.4 {
+                self.completed = true;
                 return ScanStep::End;
             }
             if !self.reverse && self.total >= 5.95 {
@@ -1128,40 +1195,192 @@ mod review_tests {
     use super::*;
 
     #[test]
-    fn p1_ogieph_pickup_replay() {
+    fn p1_auto_exposure_pickup_bounds_and_arm_shadow() {
         let cfg: Config = toml::from_str(include_str!("../../profiles/07-p1.toml")).unwrap();
         let begin = Instant::now();
         let decide = |ctl: &mut PickupControl, view: View, staged: Option<Instant>, ms| {
             let now = begin + Duration::from_millis(ms);
             let mut odom = RobotState::default().spatial.local.odom;
             for dt in [100, 50, 0] {
-                odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, now - Duration::from_millis(dt));
+                odom.update_timed(
+                    0,
+                    0,
+                    &cfg.chassis,
+                    cfg.motor.ppr,
+                    now - Duration::from_millis(dt),
+                );
             }
             ctl.decide(view, staged, &odom, true, now, &cfg)
         };
-        for (width, offset, area) in [(305, 10, 0.403), (302, 7, 0.396), (312, 3, 0.423), (313, 5, 0.424)] {
+        // Width and area must both pass before the arm starts moving.
+        for (width, area, expected_speed) in [
+            (295, 0.40, 20),
+            (321, 0.40, -20),
+            (308, 0.379, 20),
+            (308, 0.430, -20),
+        ] {
             let mut ctl = PickupControl::default();
             ctl.brake(begin);
-            let v = View { area, filtered: area, offset, width, clipped: false, age_ms: 110 };
+            let v = View {
+                area,
+                filtered: area,
+                offset: 0,
+                width,
+                clipped: false,
+                age_ms: 110,
+            };
+            for ms in [300, 360] {
+                assert!(matches!(decide(&mut ctl, v, None, ms), Pickup::Brake));
+            }
+            assert!(matches!(decide(&mut ctl, v, None, 420),
+                Pickup::Adjust { turn: false, speed, .. } if speed == expected_speed));
+        }
+        // Calibration samples, both endpoints and the ogIEph approach frames.
+        for (width, offset, area) in [
+            (296, 0, 0.380),
+            (297, 0, 0.38352),
+            (305, -4, 0.40261),
+            (306, -3, 0.40698),
+            (308, 0, 0.41174),
+            (309, 8, 0.39690),
+            (309, 19, 0.40943),
+            (320, 3, 0.41945),
+            (305, 10, 0.403),
+            (302, 7, 0.396),
+            (312, 3, 0.423),
+            (313, 5, 0.424),
+        ] {
+            let mut ctl = PickupControl::default();
+            ctl.brake(begin);
+            let v = View {
+                area,
+                filtered: area,
+                offset,
+                width,
+                clipped: false,
+                age_ms: 110,
+            };
             for ms in [300, 360] {
                 assert!(matches!(decide(&mut ctl, v, None, ms), Pickup::Brake));
             }
             let action = decide(&mut ctl, v, None, 420);
-            if width < 310 {
-                assert!(matches!(action, Pickup::Adjust { turn: false, speed: 20, goal } if goal <= 3.));
-                continue;
-            }
             assert!(matches!(action, Pickup::Stage));
             let stage = Some(begin + Duration::from_millis(420));
-            let shadow = View { width: 321, offset: 7, area: 0.466, filtered: 0.461, ..v };
+            let shadow = View {
+                width: width + 5,
+                area: 0.466,
+                filtered: 0.461,
+                ..v
+            };
             for ms in [850, 910] {
                 assert!(matches!(decide(&mut ctl, shadow, stage, ms), Pickup::Brake));
             }
-            assert!(matches!(decide(&mut ctl, shadow, stage, 1050), Pickup::Grab));
+            assert!(matches!(
+                decide(&mut ctl, shadow, stage, 1050),
+                Pickup::Grab
+            ));
             let moved = View { offset: -32, ..v };
-            assert!(matches!(decide(&mut ctl, moved, stage, 1100), Pickup::Brake));
-            assert!(matches!(decide(&mut ctl, moved, stage, 1360), Pickup::Cancel));
+            assert!(matches!(
+                decide(&mut ctl, moved, stage, 1100),
+                Pickup::Brake
+            ));
+            assert!(matches!(
+                decide(&mut ctl, moved, stage, 1360),
+                Pickup::Cancel
+            ));
         }
+    }
+
+    #[test]
+    fn race_needs_the_goal_and_a_clean_sweep_including_the_reverse_seam() {
+        let cfg: Config = toml::from_str(include_str!("../../profiles/08-p2.toml")).unwrap();
+        let mut robot = RobotState::default();
+        let motor = Motor::mock();
+        let mut race = super::super::race::Race::default();
+        let now = Instant::now();
+        let begin = now - Duration::from_millis(500);
+        for dt in [120, 80, 40, 0] {
+            robot.spatial.encoder_wheels_guarded(
+                (0, 0),
+                now - Duration::from_millis(dt),
+                [false; 2],
+                false,
+                &cfg,
+            );
+        }
+        robot.spatial.quality = crate::odometry::Quality::Good;
+        robot.spatial.alignment = crate::odometry::Alignment::Ok;
+        let odom = &mut robot.spatial.local.odom;
+        odom.update_timed(
+            0,
+            0,
+            &cfg.chassis,
+            cfg.motor.ppr,
+            now - Duration::from_millis(80),
+        );
+        odom.update_timed(0, 0, &cfg.chassis, cfg.motor.ppr, now);
+        robot.scan = Scan {
+            started: Some(now - Duration::from_secs(21)),
+            pause: Some(begin),
+            reverse: true,
+            total: 1.45,
+            ..Default::default()
+        };
+        assert_eq!(robot.scan.step(now, odom, 1, false, &cfg), ScanStep::End);
+        robot.field_abort = Some("search_exhausted");
+        race.after_deposit(true, 0);
+        robot.spatial.world.releases = 10;
+        assert!(!race.complete(&robot, &motor, now, &cfg));
+        robot.scan.started = Some(begin);
+        assert_eq!(
+            robot
+                .scan
+                .step(now, &robot.spatial.local.odom, 1, false, &cfg),
+            ScanStep::End
+        );
+        race.after_deposit(false, 0);
+        assert!(!race.complete(&robot, &motor, now, &cfg));
+        race.after_deposit(true, 0);
+        assert!(race.complete(&robot, &motor, now, &cfg));
+        race.invalidate_sweep();
+        assert!(!race.complete(&robot, &motor, now, &cfg));
+    }
+
+    #[test]
+    fn race_sweeps_on_encoder_samples_before_the_deadline() {
+        let mut cfg: Config = toml::from_str(include_str!("../../profiles/08-p2.toml")).unwrap();
+        cfg.race_recovery = true;
+        let mut scan = Scan::default();
+        let mut odom = Odometry::default();
+        let start = Instant::now();
+        let mut ticks = 0;
+        let mut forward = false;
+        let mut reverse = false;
+        // 50 ms samples, one startup interval, ~60 deg/s forward sweep and
+        // ~45 deg/s seam review. Raw wheel signs match 08-p2.toml.
+        let mut turning = false;
+        for ms in (0..=cfg.navigation.max_scan_ms).step_by(50) {
+            let now = start + Duration::from_millis(ms);
+            odom.update_timed(ticks, ticks, &cfg.chassis, cfg.motor.ppr, now);
+            match scan.step(now, &odom, 1, false, &cfg) {
+                ScanStep::Spin(speed) => {
+                    forward |= speed > 0;
+                    reverse |= speed < 0;
+                    if turning {
+                        ticks += if speed > 0 { -128 } else { 96 };
+                    }
+                    turning = true;
+                }
+                ScanStep::Watch => turning = false,
+                ScanStep::End => {
+                    assert!(forward && reverse && scan.full_sweep());
+                    assert!(scan.stationary(now, &odom));
+                    assert!(ms < cfg.navigation.max_scan_ms);
+                    return;
+                }
+            }
+        }
+        panic!("P2-race never completed the sweep");
     }
 
     #[test]
@@ -1174,7 +1393,10 @@ mod review_tests {
             assert!(turn_projection(travel, omega, goal, dt, true) >= goal);
         }
         for (travel, omega, goal) in [(0.02, 0.2, 0.04), (0.02, 0.4, 0.12), (-0.01, 0.4, 0.04)] {
-            assert_eq!(turn_projection(travel, omega, goal, 0.02, true), travel + omega * 0.068);
+            assert_eq!(
+                turn_projection(travel, omega, goal, 0.02, true),
+                travel + omega * 0.068
+            );
         }
         assert!(turn_projection(0.02, 0.4, 0.06, 0.5, true) < 0.06);
     }
@@ -1186,15 +1408,29 @@ mod review_tests {
         cfg.chassis.center_margin = 12;
         let t = Instant::now();
         for (enabled, ready, offset, early) in [
-            (false, false, 40, false), (true, false, 40, true),
-            (true, true, 4, false), (true, false, 13, false),
+            (false, false, 40, false),
+            (true, false, 40, true),
+            (true, true, 4, false),
+            (true, false, 13, false),
         ] {
-            let mut ctl = PickupControl { fast_correction: enabled, ..Default::default() };
-            let v = View { area: cfg.grab.grab_area + 0.01, filtered: cfg.grab.grab_area + 0.01,
-                offset, width: 311, clipped: false, age_ms: 60 };
+            let mut ctl = PickupControl {
+                fast_correction: enabled,
+                ..Default::default()
+            };
+            let v = View {
+                area: cfg.grab.grab_area + 0.01,
+                filtered: cfg.grab.grab_area + 0.01,
+                offset,
+                width: 311,
+                clipped: false,
+                age_ms: 60,
+            };
             assert!(!ctl.stable(v, ready, t, &cfg));
             assert!(!ctl.stable(v, ready, t + Duration::from_millis(76), &cfg));
-            assert_eq!(ctl.stable(v, ready, t + Duration::from_millis(95), &cfg), early);
+            assert_eq!(
+                ctl.stable(v, ready, t + Duration::from_millis(95), &cfg),
+                early
+            );
             assert!(ctl.stable(v, ready, t + Duration::from_millis(106), &cfg));
         }
     }

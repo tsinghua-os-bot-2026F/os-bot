@@ -164,6 +164,27 @@ impl CameraGeometry {
         })
     }
 
+    /// Size-only cue for P3 when one pixel near the horizon moves the
+    /// ground intersection by hundreds of mm. Never range a truncated ball.
+    pub(crate) fn p3_ball(&self,b:Box2d,w:i32,h:i32,score:f32)->Option<Measurement>{
+        match self.map_measurement_reason(Kind::Ball,b,w,h,score) {
+            Ok(m)=>Some(m),
+            Err("horizon"|"ground_width_disagreement")=>{
+                let px=b.w*self.image_width/w as f32;
+                let bottom=(b.y+b.h*0.5)*self.image_height/h as f32;
+                let depth=self.fx*self.ball_diameter_mm/px;
+                if !(80.0..=4200.).contains(&depth) || bottom<self.cy-3.
+                    || bottom>self.cy+self.fy*self.height_mm/depth*1.9+15.
+                    || !(0.62..=1.55).contains(&(b.w/b.h)) {return None;}
+                let lens=Pose{position:Point{forward:self.forward_mm,left:self.left_mm},heading:self.yaw_deg.to_radians()};
+                Some(Measurement{local:lens.project(Point{forward:depth,
+                    left:(self.cx-b.x*self.image_width/w as f32)*depth/self.fx}),
+                    error_mm:38.+depth*0.12,confidence:score})
+            }
+            Err(_)=>None,
+        }
+    }
+
     pub fn map_measurement(
         &self,
         kind: Kind,
@@ -172,12 +193,27 @@ impl CameraGeometry {
         height: i32,
         score: f32,
     ) -> Option<Measurement> {
-        if bounds.y + bounds.h * 0.5 >= height as f32 - 2.
-            || (kind == Kind::Ball && bounds.y - bounds.h * 0.5 <= 1.)
-        {
-            return None;
+        self.map_measurement_reason(kind, bounds, width, height, score).ok()
+    }
+
+    pub(crate) fn map_measurement_reason(
+        &self,
+        kind: Kind,
+        bounds: Box2d,
+        width: i32,
+        height: i32,
+        score: f32,
+    ) -> Result<Measurement, &'static str> {
+        if bounds.y + bounds.h * 0.5 >= height as f32 - 2. {
+            return Err("bottom_cut");
         }
-        self.measure(kind, bounds, width, height, score)
+        if kind == Kind::Ball && bounds.y - bounds.h * 0.5 <= 1. {
+            return Err("top_cut");
+        }
+        if bounds.x - bounds.w * 0.5 <= 1. || bounds.x + bounds.w * 0.5 >= width as f32 - 1. {
+            return Err("side_cut");
+        }
+        self.measure_checked(kind, bounds, width, height, score)
     }
 
     pub fn measure(
@@ -188,6 +224,17 @@ impl CameraGeometry {
         height: i32,
         score: f32,
     ) -> Option<Measurement> {
+        self.measure_checked(kind, bounds, width, height, score).ok()
+    }
+
+    fn measure_checked(
+        &self,
+        kind: Kind,
+        bounds: Box2d,
+        width: i32,
+        height: i32,
+        score: f32,
+    ) -> Result<Measurement, &'static str> {
         if width <= 0
             || height <= 0
             || !self.valid()
@@ -201,12 +248,12 @@ impl CameraGeometry {
             || bounds.x - bounds.w * 0.5 <= 1.
             || bounds.x + bounds.w * 0.5 >= width as f32 - 1.
         {
-            return None;
+            return Err("invalid_geometry");
         }
         let clipped = bounds.y + bounds.h * 0.5 >= height as f32 - 2.;
         let cut_top = bounds.y - bounds.h * 0.5 <= 1.;
         if cut_top && clipped {
-            return None;
+            return Err("both_vertical_edges");
         }
         let scale_x = self.image_width / width as f32;
         let scale_y = self.image_height / height as f32;
@@ -221,12 +268,12 @@ impl CameraGeometry {
             self.bucket_diameter_mm
         };
         if !clipped && !cut_top && ball && !(0.55..=1.65).contains(&(span / tall)) {
-            return None;
+            return Err("ball_aspect");
         }
         let side_a = self.normalized(pixel_x - span * 0.5, pixel_y).0;
         let side_b = self.normalized(pixel_x + span * 0.5, pixel_y).0;
         if !side_a.is_finite() || !side_b.is_finite() || side_b <= side_a + 1e-6 {
-            return None;
+            return Err("lens_distortion");
         }
         let angle_a = side_a.atan();
         let angle_b = side_b.atan();
@@ -235,19 +282,19 @@ impl CameraGeometry {
             || half_angle <= 1e-4
             || half_angle >= std::f32::consts::FRAC_PI_2 - 0.05
         {
-            return None;
+            return Err("invalid_span");
         }
         let mid_angle = 0.5 * (angle_a + angle_b);
         let depth = (diameter * 0.5 / half_angle.tan()) * mid_angle.cos();
         if !depth.is_finite() || depth <= 1. {
-            return None;
+            return Err("invalid_depth");
         }
         let (horizontal, vertical) = self.normalized(pixel_x, pixel_y);
         let (sin, cos) = self.pitch_deg.to_radians().sin_cos();
         if !ball && cut_top {
             let expected_height = self.fy * self.bucket_height_mm * cos / depth;
             if !(0.75..=1.25).contains(&(tall / expected_height)) {
-                return None;
+                return Err("top_cut_height");
             }
         }
         let mut size = Point {
@@ -257,7 +304,7 @@ impl CameraGeometry {
         if !ball && !clipped && !cut_top {
             let height_depth = self.fy * self.bucket_height_mm * cos / tall;
             if !(0.45..=1.8).contains(&(height_depth / depth)) {
-                return None;
+                return Err("height_width_disagreement");
             }
             size = size.blend(
                 Point {
@@ -270,7 +317,8 @@ impl CameraGeometry {
         let mut residual = 0.;
         let mut estimate = size;
         if !clipped {
-            let mut ground = self.ground(pixel_x, pixel_y + tall * 0.5)?;
+            let mut ground = self.ground(pixel_x, pixel_y + tall * 0.5)
+                .ok_or(if self.ground_h == [0.; 9] { "horizon" } else { "singular_homography" })?;
             if !ball {
                 let radius = diameter * 0.5;
                 let range = ground.distance(Point::default());
@@ -278,13 +326,13 @@ impl CameraGeometry {
             }
             residual = ground.distance(size);
             if !residual.is_finite() || ground.forward <= 0. || residual > 55. + 0.28 * depth {
-                return None;
+                return Err("ground_width_disagreement");
             }
             estimate = size.blend(ground, if ball { 0.54 } else { 0.70 });
         }
         let range = estimate.distance(Point::default());
         if !(45.0..=4200.).contains(&range) || estimate.forward <= 0. {
-            return None;
+            return Err("out_of_range");
         }
         let extrinsics = Pose {
             position: Point {
@@ -295,7 +343,7 @@ impl CameraGeometry {
         };
         let error_mm =
             12. + range * 0.035 + residual * 0.27 + if clipped || cut_top { 55. } else { 0. };
-        Some(Measurement {
+        Ok(Measurement {
             local: extrinsics.project(estimate),
             error_mm,
             confidence: score * if clipped || cut_top { 0.75 } else { 1. },

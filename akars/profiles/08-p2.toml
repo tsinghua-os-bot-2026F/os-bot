@@ -58,10 +58,10 @@ turn_reverse = false
 [grab]
 settled_pickup = true
 grab_area = 0.38
-# Static grip survey selects x=384 (center 320 + 64). Valid clean widths were
-# 296, 308 and 320. Bias toward the nearer half after the dim-light misses.
-grab_area_max = 0.46
-settled_width_px = 316
+# Auto exposure at 640x360. Before lowering, require both the area band
+# and a width of 308 +/- 12 px. The horizontal aim is x=384 (320 + 64).
+grab_area_max = 0.43
+settled_width_px = 308
 grab_offset_px = 64
 grab_turn_count = 0
 grab_turn_speed = 35

@@ -4,13 +4,19 @@ set -eu
 umask 077
 script=$(readlink -f "$0")
 cd "${script%/*}"
-count=${1:-}
-if [ "$#" -ne 1 ]; then echo "用法：sh $0 投放次数" >&2; exit 2; fi
-set -- ??-p?.toml
-if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then echo '配置文件缺失或不唯一。' >&2; exit 1; fi
-profile=$1
+if [ "${1:-}" = p2 ] && [ -f p2-fallback.toml ]; then
+    if [ "$#" -ne 2 ]; then echo "用法：sh $0 p2 投放次数" >&2; exit 2; fi
+    count=$2
+    profile=p2-fallback.toml
+else
+    count=${1:-}
+    if [ "$#" -ne 1 ]; then echo "用法：sh $0 投放次数" >&2; exit 2; fi
+    set -- ??-p?.toml
+    if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then echo '配置文件缺失或不唯一。' >&2; exit 1; fi
+    profile=$1
+fi
 case "$profile:$count" in
-    ??-p0.toml:1|??-p[123].toml:[1-9]|??-p[123].toml:10) ;;
+    ??-p0.toml:1|??-p[123].toml:[1-9]|??-p[123].toml:10|p2-fallback.toml:[1-9]|p2-fallback.toml:10) ;;
     *) echo 'P0 只接受 1，P1、P2、P3 接受 1 到 10。' >&2; exit 2 ;;
 esac
 
@@ -32,6 +38,10 @@ if [ -s /tmp/aka00-384-20411c19.cvimodel ]; then
     model=$(sh /etc/init.d/chenlongos-akars model-path)
 fi
 duration=$((30 * count))
+if [ "$profile" = 09-p3.toml ]; then
+    # One opening survey plus a bounded, encoder-checked bypass.
+    duration=$((duration + 55))
+fi
 if [ "$duration" -gt 180 ]; then duration=180; fi
 folder=$(mktemp -d /tmp/akars-field-XXXXXX)
 cp "$profile" "$folder/profile.toml"

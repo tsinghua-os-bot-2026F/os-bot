@@ -14,16 +14,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-mod field;
 mod far_ball;
-pub(crate) mod p0;
+mod field;
 #[cfg(feature = "imaging")]
 pub mod grip_cal;
+pub(crate) mod p0;
+mod p3;
+mod race;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Debug, Default)]
 pub struct RobotConfig {
+    pub camera_device: String,
     pub inference: InferenceConfig,
     pub stop_after_deposits: Option<u8>,
     /// Optional monotonic timestamp captured at process startup for `[boot-timing]` logs.
@@ -258,6 +261,7 @@ struct RobotState {
     last_transport_verify: Option<Instant>,
     transport_miss_streak: u8,
     transport: field::Transport,
+    mission: p3::Mission,
     last_ball_area: f32,
     last_ball_bearing: f32,
     consecutive_misses: u8,
@@ -310,6 +314,7 @@ impl Default for RobotState {
             last_transport_verify: None,
             transport_miss_streak: 0,
             transport: Default::default(),
+            mission: Default::default(),
             last_ball_area: 0.0,
             last_ball_bearing: 0.0,
             consecutive_misses: 0,
@@ -518,7 +523,11 @@ fn defer_map_renew(robot: &RobotState, cfg: &config::Config) -> bool {
 fn image_age_ms(stamp: crate::frame_feed::Stamp, cfg: &config::Config) -> u64 {
     cfg.localization.frame_delay_ms
         + stamp.delivered.elapsed().as_millis() as u64
-        + stamp.delivered.saturating_duration_since(stamp.requested).as_millis() as u64 / 2
+        + stamp
+            .delivered
+            .saturating_duration_since(stamp.requested)
+            .as_millis() as u64
+            / 2
 }
 
 fn poll_position(
@@ -610,7 +619,22 @@ fn guide_ball<'a>(
     prev_offset: &mut Option<i32>,
     cfg: &config::Config,
 ) -> (&'a [Detection], bool) {
-    let command = robot.spatial.control(Kind::Ball, near, now, cfg);
+    let command = if cfg.planner.carry_guard {
+        let command = p3::ball_command(robot, motor, detections, near, now, cfg);
+        if matches!(command, Guidance::Rotate(_) | Guidance::Hold) {
+            if !near || robot.field_abort.is_some() || robot.spatial.reason == "p3_pickup_blocked" {
+                field::retract(robot, arm, now, cfg);
+                robot.track = BallTrack::default();
+                robot.gate.reset();
+                robot.prev_ema = None;
+                robot.vel_pi.reset();
+            }
+            return (&[], apply_guidance(command, motor, cfg));
+        }
+        command
+    } else {
+        robot.spatial.control(Kind::Ball, near, now, cfg)
+    };
     if cfg.p0_visual() && p0::visual_control(&mut robot.spatial, command) {
         if let Guidance::Rotate(speed) = command {
             if !detections.iter().any(|item| item.cls == 0) {
@@ -732,7 +756,19 @@ fn guide_bucket(
         apply_guidance(command, motor, cfg);
         return true;
     }
-    let mut command = robot.spatial.control(Kind::Bucket, near, now, cfg);
+    let command = robot.spatial.control(Kind::Bucket, near, now, cfg);
+    follow_bucket(robot, motor, buckets, near, command, now, cfg)
+}
+
+fn follow_bucket(
+    robot: &mut RobotState,
+    motor: &mut Motor,
+    buckets: &[bucket::BucketResult],
+    near: bool,
+    mut command: Guidance,
+    now: Instant,
+    cfg: &config::Config,
+) -> bool {
     if cfg.p0_visual() && p0::visual_control(&mut robot.spatial, command) {
         if let Guidance::Rotate(speed) = command {
             if buckets.is_empty() && matches!(robot.bucket.phase(), BucketPhase::Find) {
@@ -748,7 +784,10 @@ fn guide_bucket(
         // At the rim we often cannot range the cropped component anymore.
         // Never let an unrelated red blob take over a final approach or release.
         if let Some(last) = previous.filter(|_| {
-            matches!(command, Guidance::Legacy | Guidance::Visual(_) | Guidance::Search)
+            matches!(
+                command,
+                Guidance::Legacy | Guidance::Visual(_) | Guidance::Search
+            )
         }) {
             let mut matches = buckets.iter().enumerate().filter(|(_, item)| {
                 item.w * 2 >= last.w
@@ -769,7 +808,11 @@ fn guide_bucket(
     }
     if cfg.navigation.scan_speed > 0 && matches!(command, Guidance::Rotate(_)) {
         if !motor.encoder_healthy()
-            || !robot.spatial.local.odom.has_fresh_velocity(now, Duration::from_millis(125))
+            || !robot
+                .spatial
+                .local
+                .odom
+                .has_fresh_velocity(now, Duration::from_millis(125))
         {
             robot.action = "map_bucket_wait";
             motor.brake();
@@ -995,8 +1038,16 @@ pub(crate) fn observe_with(
             &mut detections,
         )?;
         if let Some(review) = &mut far {
-            review.check(&mut model, &view, stamp, inference, &mut timing.inference,
-                         &mut detections, ball_conf, far_ball::Window::Observe)?;
+            review.check(
+                &mut model,
+                &view,
+                stamp,
+                inference,
+                &mut timing.inference,
+                &mut detections,
+                ball_conf,
+                far_ball::Window::Observe,
+            )?;
         }
         let bucket_start = Instant::now();
         let frame = bucket::FrameView {
@@ -1091,7 +1142,8 @@ pub(crate) fn observe_with(
                 };
                 eprintln!(
                     "[p2] 末帧选中{side}红桶 #{}，距轮轴约 {:.0} cm，角度 {angle:+.1}°",
-                    target.id, target.distance_mm / 10.
+                    target.id,
+                    target.distance_mm / 10.
                 );
             }
             Some(_) => eprintln!("[p2] 末帧仅有记忆目标，需要转向后重新确认。"),
@@ -1201,12 +1253,20 @@ pub fn run_tennis_hunter(
     let hunter_start = Instant::now();
     let boot_origin = config.boot_start.unwrap_or(hunter_start);
     let mut deposits = DepositCount::default();
+    let mut race = race::Race::default();
     let chassis = config::get().chassis;
     let prepare_start = Instant::now();
-    if let Err(err) = camera.prepare(&chassis) {
+    let mut warmup_failures = 0u32;
+    while let Err(err) = camera.prepare(&chassis) {
         motor.brake();
-        eprintln!("[camera] warmup failed: {err}");
-        return;
+        warmup_failures = warmup_failures.saturating_add(1);
+        if warmup_failures.is_power_of_two() {
+            eprintln!("[camera] warmup failed: {err}");
+        }
+        if !config::get().race_recovery || stop_requested() {
+            return;
+        }
+        sleep_us(300_000);
     }
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
     let mut frame = crate::camera::CameraFrame::default();
@@ -1214,6 +1274,7 @@ pub fn run_tennis_hunter(
     let mut buckets = Vec::with_capacity(crate::world_map::BUCKETS);
     let mut map_trace = crate::race_trace::MapTrace::from_env();
     let initial = config::get();
+    robot.mission.configure_court(&initial, config.stop_after_deposits);
     match p0::Trial::open(&initial, config.stop_after_deposits) {
         Ok(trial) => motor.p0_trial = trial,
         Err(error) => {
@@ -1235,6 +1296,12 @@ pub fn run_tennis_hunter(
     #[cfg(feature = "imaging")]
     let mut evidence = field::Evidence::from_env();
     if initial.mapping() {
+        if initial.planner.carry_guard {
+            eprintln!(
+                "[p3] carry_guard=on detour={} clearance_mm={} yolo=every_frame",
+                initial.planner.carry_detour, initial.planner.clearance_mm
+            );
+        }
         if initial.dual_bucket() {
             eprintln!(
                 "[p2] red_buckets={} balls={:?} buckets={:?} limit={:?}",
@@ -1255,6 +1322,7 @@ pub fn run_tennis_hunter(
         poll_position(&mut robot, &mut motor, &initial, true);
     }
     let mut detections: Vec<Detection> = Vec::with_capacity(64);
+    let mut p3_raw = Vec::<Detection>::new();
 
     let feed_start = Instant::now();
     let mapped = camera.mapped();
@@ -1283,10 +1351,10 @@ pub fn run_tennis_hunter(
     );
     let grab = config::get().grab;
     eprintln!(
-        "[hunt] far={} near={} sweep_ms={} grab={:.3}..{:.3} aim={} width_range={} blind_turns={} bucket={}",
+        "[hunt] far={} near={} sweep_ms={} grab={:.3}..{:.3} aim={} width_range={} blind_turns={} bucket={} settled_width_px={}",
         chassis.chase_speed_far, chassis.chase_speed_near, chassis.explore_sweep_ms,
         grab.grab_area, grab.grab_area_max, grab.grab_offset_px, grab.clip_width_ranging,
-        grab.grab_turn_count, bucket_enabled()
+        grab.grab_turn_count, bucket_enabled(), grab.settled_width_px
     );
     let mut fresh_after = Instant::now();
     let mut first_inference = true;
@@ -1315,10 +1383,37 @@ pub fn run_tennis_hunter(
     let mut capture_errors = 0u64;
     let mut inference_errors = 0u64;
     let mut stale_brakes = 0u64;
+    let mut logs_capped = false;
+    let mut log_check = loop_start;
     eprintln!("[hunt] waiting for first frame");
     // 一直跑到收到 SIGINT/SIGTERM 为止:调用方传入的帧数上限不再生效。
     while !stop_requested() {
         motor.trace_frame(None);
+        if initial.race_recovery {
+            if log_check.elapsed() >= Duration::from_secs(5) {
+                race::cap_log(deposits.0);
+                log_check = Instant::now();
+            }
+            if !logs_capped && loop_start.elapsed() >= Duration::from_secs(300) {
+                // Offline mode has no overall deadline. Bound the two high-rate
+                // traces so they cannot grow for the rest of a long search.
+                trace = None;
+                map_trace = None;
+                logs_capped = true;
+                eprintln!("[race] CSV recording complete, continuing hunt");
+            }
+            if race.complete(&robot, &motor, Instant::now(), &initial) {
+                exit_reason = "goal_and_clear_sweep";
+                break;
+            }
+            if race.recovering(&mut robot, &mut motor, &mut arm, &initial) {
+                prev_offset = None;
+                recent_bucket = None;
+                fresh_after = Instant::now();
+                sleep_us(25_000);
+                continue;
+            }
+        }
         if let Some(reason) = robot.field_abort {
             motor.brake();
             exit_reason = reason;
@@ -1356,7 +1451,7 @@ pub fn run_tennis_hunter(
         // latest_frame 模式可在抓/抬阶段非阻塞地做查表桶扫描。
         if !robot.bucket.is_active() && !grab_phase_needs_vision(robot.grab_phase) {
             #[cfg(feature = "imaging")]
-            if cfg.grab.settled_pickup && !motor.is_commanding_motion() {
+            if !cfg.race_recovery && cfg.grab.settled_pickup && !motor.is_commanding_motion() {
                 if let Some(camera) = requested.as_mut() {
                     evidence.grip_phase(camera, &mut frame, frame_idx, robot.grab_phase, &cfg.arm);
                     if camera.failed() {
@@ -1442,9 +1537,9 @@ pub fn run_tennis_hunter(
         }
 
         // ── 2) 桶流程纯定时尾部 (DepositRelease/DepositHome/Backoff):
-        // 不再依赖相机帧，按墙钟推进松爪/归位/倒退，相机抖动不会卡死放球。
+        // P3 samples the scene with drive braked at release and during retreat.
         if robot.bucket.is_active() && !robot.bucket.needs_vision() {
-            let now = Instant::now();
+            let mut now = Instant::now();
             poll_pending_lift_verify(&mut robot, &mut motor, &mut arm, now, &cfg);
             if std::mem::take(&mut robot.needs_fresh_capture) {
                 recent_bucket = None;
@@ -1454,6 +1549,91 @@ pub fn run_tennis_hunter(
             if !robot.bucket.is_active() {
                 robot.deposit_backoff_origin = None;
                 continue;
+            }
+            if cfg.race_recovery && race.release_pending(robot.bucket.phase(), &mut arm, now, &cfg)
+            {
+                motor.standby();
+                sleep_us(25_000);
+                continue;
+            }
+            if cfg.planner.carry_guard {
+                let pose = robot.spatial.local.odom.pose();
+                let distance = robot
+                    .deposit_backoff_origin
+                    .map_or(0., |(origin, _)| origin.backed_mm(pose.position));
+                if let Some(label) =
+                    robot
+                        .mission
+                        .exit_view(robot.bucket.phase(), distance, now, &cfg)
+                {
+                    motor.brake();
+                    if let Some(camera) = requested.as_mut() {
+                        frame_idx = frame_idx.saturating_add(1);
+                        let start = Instant::now();
+                        let read = camera.capture(&mut frame, start).map(|delivered| {
+                            crate::frame_feed::Stamp {
+                                sequence: frame_idx,
+                                requested: start,
+                                delivered,
+                            }
+                        });
+                        let Ok(stamp) = check_capture_deadline(&mut motor, start, read) else {
+                            exit_reason = "p3_exit_capture";
+                            break;
+                        };
+                        let frame = frame.view();
+                        let view = bucket::FrameView {
+                            pixels: frame.pixels,
+                            width: frame.width as i32,
+                            height: frame.height as i32,
+                            planar: crate::camera::PlanarFormat::I422,
+                        };
+                        let mut params = inference;
+                        params.confidence_threshold =
+                            params.confidence_threshold.min(field::HINT_CONF);
+                        if let Err(e) =
+                            model.infer_timed_into(&frame, params, None, &mut detections)
+                        {
+                            eprintln!("[p3-exit] phase={label} inference_error={e}");
+                            exit_reason = "p3_exit_inference";
+                            break;
+                        }
+                        vision.detect_all(view, &cfg.bucket, &mut buckets);
+                        poll_position(&mut robot, &mut motor, &cfg, true);
+                        robot.mission.screen_reds(&robot.spatial, stamp, view.width, view.height, &mut buckets, &cfg);
+                        let at = Instant::now();
+                        if !Spatial::expired(stamp, at) {
+                            let sightings = Sightings {
+                                stamp,
+                                frame: view,
+                                balls: Some(&detections),
+                                buckets: Some(&buckets),
+                                ball_conf: robot.ball_conf,
+                                carrying: false,
+                            };
+                            robot.spatial.observe(sightings, at, &cfg);
+                            robot.mission.observe(
+                                &mut robot.spatial,
+                                sightings,
+                                &detections,
+                                at,
+                                &cfg,
+                            );
+                            #[cfg(feature = "imaging")]
+                            evidence.p3(&frame, frame_idx, Some(label));
+                            eprintln!("[p3-exit] seq={frame_idx} phase={label} backed_mm={distance:.1} quality={:?} alignment={:?}", robot.spatial.quality, robot.spatial.alignment);
+                        } else {
+                            eprintln!("[p3-quality] seq={frame_idx} reason=exit_stale_image");
+                        }
+                        previous_sequence = frame_idx;
+                        fresh_after = Instant::now();
+                        now = Instant::now();
+                        if robot.bucket.is_in_backoff() && !Spatial::expired(stamp, now) {
+                            let pause = robot.mission.retreat_captured(stamp, now);
+                            robot.bucket.pause_backoff(pause);
+                        }
+                    }
+                }
             }
             let mut exit_wheels = None;
             let backed_mm =
@@ -1469,7 +1649,17 @@ pub fn run_tennis_hunter(
                     };
                     let elapsed = Duration::from_millis(cfg.bucket.deposit_backoff_ms)
                         .saturating_sub(until.saturating_duration_since(now));
-                    let command = if motor.encoder_healthy() && epoch == local.resets {
+                    // At the distance/deadline limit the timed step only brakes
+                    // and parks the arm. A new image is required for every
+                    // further reverse command, never to authorize stopping.
+                    let reversing = now < until && distance < cfg.bucket.deposit_backoff_dist_mm;
+                    let command = if cfg.planner.carry_guard && reversing
+                        && !robot
+                            .mission
+                            .retreat_clear(&robot.spatial, distance, now, &cfg)
+                    {
+                        ExitCommand::Blocked
+                    } else if motor.encoder_healthy() && epoch == local.resets {
                         robot.spatial.exit_command(distance, elapsed, now, &cfg)
                     } else {
                         ExitCommand::FeedbackLost
@@ -1479,6 +1669,20 @@ pub fn run_tennis_hunter(
                         ExitCommand::Arc(left, right) => exit_wheels = Some((left, right)),
                         reason => {
                             motor.brake();
+                            if cfg.race_recovery {
+                                robot.field_abort = Some(match reason {
+                                    _ if local.last_reset
+                                        == crate::odometry::ResetCause::WheelStall
+                                        && epoch != local.resets =>
+                                    {
+                                        "retreat_stalled"
+                                    }
+                                    ExitCommand::Blocked => "retreat_blocked",
+                                    ExitCommand::InsufficientDistance => "retreat_short",
+                                    _ => "retreat_feedback_lost",
+                                });
+                                continue;
+                            }
                             eprintln!(
                                 "[hunt] retreat aborted, reason={reason:?} backed_mm={distance:.1}"
                             );
@@ -1509,11 +1713,14 @@ pub fn run_tennis_hunter(
                 .bucket
                 .step_timed_with_distance(&mut motor, &mut arm, now, backed_mm);
             if outcome == BucketOutcome::Finished {
-                if deposits.finished(
+                let goal = deposits.finished(
                     cfg.bucket.stop_after_deposit,
                     config.stop_after_deposits,
                     boot_origin.elapsed(),
-                ) {
+                );
+                if cfg.race_recovery {
+                    race.after_deposit(goal, robot.spatial.local.resets);
+                } else if goal {
                     exit_reason = "deposit_limit";
                     break;
                 }
@@ -1547,8 +1754,15 @@ pub fn run_tennis_hunter(
             Ok(stamp) => (stamp, frame.view()),
             Err(err) => {
                 let elapsed_us = capture_start.elapsed().as_micros() as i64;
-                let fatal = matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::BrokenPipe);
-                let reason = if fatal { "capture_deadline" } else { "camera_error" };
+                let fatal = matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::BrokenPipe
+                );
+                let reason = if fatal {
+                    "capture_deadline"
+                } else {
+                    "camera_error"
+                };
                 on_frame_error(&mut robot, &mut motor, &mut arm);
                 prev_offset = None;
                 if let Some(trace) = &mut trace {
@@ -1563,6 +1777,32 @@ pub fn run_tennis_hunter(
                     });
                 }
                 capture_errors += 1;
+                if cfg.race_recovery {
+                    race.vision_error(&mut robot);
+                    capture_failures += 1;
+                    let mut reopen = err.kind() == std::io::ErrorKind::BrokenPipe;
+                    if let Some(feed) = requested.as_mut().filter(|f| f.failed()) {
+                        match feed.drain_late() {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                            Err(_) => reopen = true,
+                        }
+                    }
+                    if capture_failures == 1 {
+                        eprintln!("[race] braked on camera error: {err}");
+                    }
+                    if reopen {
+                        drop(requested.take());
+                        requested = race::reopen_camera(&config.camera_device, &cfg);
+                        if requested.is_none() {
+                            break;
+                        }
+                        capture_failures = 0;
+                    }
+                    fresh_after = Instant::now();
+                    sleep_us(15_000);
+                    continue;
+                }
                 if fatal {
                     exit_reason = reason;
                     eprintln!("[hunt] stopping reason={reason} after_seq={previous_sequence} elapsed_us={elapsed_us} error={err}");
@@ -1613,7 +1853,7 @@ pub fn run_tennis_hunter(
         let log_frame = servo_log() || frame_idx == 1 || frame_idx.is_multiple_of(30);
         robot.enc_poll_div = robot.enc_poll_div.wrapping_add(1);
 
-        // ── 3) 桶流程进行中 (Find / Approaching / Braking): 独占本帧跑 LUT 桶检测(不跑 YOLO)。
+        // ── 3) Find / Approaching / Braking. P3 always needs a fresh ball frame.
         if robot.bucket.is_active() {
             #[cfg(feature = "imaging")]
             evidence.observe(&frame, stamp.sequence, &robot);
@@ -1660,7 +1900,12 @@ pub fn run_tennis_hunter(
                     .bucket
                     .last_area()
                     .is_some_and(|area| area >= cfg.bucket.area_brake);
-            let run_yolo = bucket_yolo || extra;
+            let run_yolo = cfg.planner.carry_guard || bucket_yolo || extra || race.needs_view();
+            let mut inference = inference;
+            if cfg.planner.carry_guard {
+                inference.confidence_threshold =
+                    inference.confidence_threshold.min(field::HINT_CONF);
+            }
             let job = if run_yolo && cfg.chassis.async_tpu {
                 Some(model.start_forward_async(&frame))
             } else {
@@ -1704,6 +1949,7 @@ pub fn run_tennis_hunter(
                     on_frame_error(&mut robot, &mut motor, &mut arm);
                     prev_offset = None;
                     inference_errors += 1;
+                    race.vision_error(&mut robot);
                     record_failure("bucket_inference_error", &robot, &motor);
                     eprintln!("[bucket] inference failed: {error}");
                     continue;
@@ -1730,26 +1976,36 @@ pub fn run_tennis_hunter(
                         &cfg.bucket,
                     );
                 }
+                robot.mission.screen_reds(&robot.spatial, stamp, view.width, view.height, &mut buckets, &cfg);
                 let poll_now = Instant::now();
                 if cfg.map_control() && Spatial::expired(stamp, poll_now) {
+                    race.vision_error(&mut robot);
                     brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
                     stale_brakes += 1;
                     record_failure("stale_frame", &robot, &motor);
                     prev_offset = None;
                     continue;
                 }
-                robot.spatial.observe(
-                    Sightings {
+                let sightings = Sightings {
+                    stamp,
+                    frame: view,
+                    balls: run_yolo.then_some(detections.as_slice()),
+                    buckets: Some(&buckets),
+                    ball_conf: robot.ball_conf,
+                    carrying: true,
+                };
+                robot.spatial.observe(sightings, poll_now, &cfg);
+                if race.needs_view()
+                    && race.check_shift(
+                        &mut robot,
+                        &mut motor,
+                        &cfg,
                         stamp,
-                        frame: view,
-                        balls: run_yolo.then_some(detections.as_slice()),
-                        buckets: Some(&buckets),
-                        ball_conf: robot.ball_conf,
-                        carrying: true,
-                    },
-                    poll_now,
-                    &cfg,
-                );
+                        !buckets.is_empty() || detections.iter().any(|item| item.cls == 0),
+                    )
+                {
+                    continue;
+                }
                 let near = robot.spatial.continue_bucket(
                     robot.bucket.previous_result(),
                     &buckets,
@@ -1758,7 +2014,14 @@ pub fn run_tennis_hunter(
                     poll_now,
                     &cfg,
                 );
-                guided = guide_bucket(&mut robot, &mut motor, &buckets, near, poll_now, &cfg);
+                guided = if cfg.planner.carry_guard {
+                    let guided = p3::guide(&mut robot, &mut motor, sightings, near, &cfg);
+                    #[cfg(feature = "imaging")]
+                    evidence.p3(&frame, stamp.sequence, robot.mission.photo.take());
+                    guided
+                } else {
+                    guide_bucket(&mut robot, &mut motor, &buckets, near, poll_now, &cfg)
+                };
             }
             let poll_now = Instant::now();
             let healthy = usable_pose(&robot, &motor, &cfg, poll_now);
@@ -1806,8 +2069,12 @@ pub fn run_tennis_hunter(
                 p0::record_bucket(&mut motor, &robot, prev_phase, guided);
             }
             if outcome == BucketOutcome::StopUnconfirmed {
-                exit_reason = "stop_unconfirmed";
                 record_failure("stop_unconfirmed", &robot, &motor);
+                if cfg.race_recovery {
+                    robot.field_abort = Some("stop_unconfirmed");
+                    continue;
+                }
+                exit_reason = "stop_unconfirmed";
                 eprintln!(
                     "[hunt] deposit aborted, no confirmed stop at bucket in {} ms",
                     cfg.bucket.stop_confirm_timeout_ms
@@ -1818,6 +2085,11 @@ pub fn run_tennis_hunter(
                 && !matches!(prev_phase, BucketPhase::DepositRelease { .. })
                 && matches!(robot.bucket.phase(), BucketPhase::DepositRelease { .. })
             {
+                if cfg.planner.carry_guard {
+                    robot
+                        .mission
+                        .release(&robot.spatial, stopped, poll_now, &cfg);
+                }
                 robot.spatial.release_at(poll_now, stopped, &cfg);
             }
             if cfg.mapping() {
@@ -1893,11 +2165,14 @@ pub fn run_tennis_hunter(
                 });
             }
             if outcome == BucketOutcome::Finished {
-                if deposits.finished(
+                let goal = deposits.finished(
                     cfg.bucket.stop_after_deposit,
                     config.stop_after_deposits,
                     boot_origin.elapsed(),
-                ) {
+                );
+                if cfg.race_recovery {
+                    race.after_deposit(goal, robot.spatial.local.resets);
+                } else if goal {
                     exit_reason = "deposit_limit";
                     break;
                 }
@@ -1986,8 +2261,16 @@ pub fn run_tennis_hunter(
         let inference_result = inference_result.and_then(|()| {
             if let Some(review) = &mut far {
                 let window = far_ball::Window::for_hunt(&robot, &motor, &cfg, Instant::now());
-                review.check(&mut model, &frame, stamp, inference, &mut timing,
-                             &mut detections, robot.ball_conf, window)?;
+                review.check(
+                    &mut model,
+                    &frame,
+                    stamp,
+                    inference,
+                    &mut timing,
+                    &mut detections,
+                    robot.ball_conf,
+                    window,
+                )?;
                 if matches!(window, far_ball::Window::Search) && review.verifying() {
                     robot.scan.hold_for_review();
                 }
@@ -1997,6 +2280,7 @@ pub fn run_tennis_hunter(
         let preprocess_us = timing.preprocess_us;
 
         if let Err(err) = inference_result {
+            race.vision_error(&mut robot);
             on_frame_error(&mut robot, &mut motor, &mut arm);
             prev_offset = None;
             inference_errors += 1;
@@ -2030,6 +2314,7 @@ pub fn run_tennis_hunter(
 
         // 用 delivered.elapsed() 衡量真实像素年龄，不再把 VSYNC 等待时间算成帧过期。
         if (latest.is_some() || cfg.map_control()) && Spatial::expired(stamp, Instant::now()) {
+            race.vision_error(&mut robot);
             brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
             stale_brakes += 1;
             record_failure("stale_frame", &robot, &motor);
@@ -2081,9 +2366,21 @@ pub fn run_tennis_hunter(
                 if hybrid_bucket {
                     bucket::verify_components(&mut buckets, view, &detections, None, &cfg.bucket);
                 }
+                robot.mission.screen_reds(&robot.spatial, stamp, view.width, view.height, &mut buckets, &cfg);
                 if cfg.assist() {
                     if cfg.navigation.scan_speed > 0 {
-                        robot.candidates = field::filter(&mut detections, &buckets, robot.ball_conf, stamp.sequence);
+                        if cfg.planner.carry_guard {
+                            p3_raw.clone_from(&detections);
+                        }
+                        robot.candidates = field::filter(
+                            &mut detections,
+                            &buckets,
+                            robot.ball_conf,
+                            stamp.sequence,
+                        );
+                        if cfg.race_recovery && detections.iter().any(|item| item.cls == 0) {
+                            race.invalidate_sweep();
+                        }
                     } else {
                         detections.retain(|item| {
                             item.cls != 0 || crate::navigation::outside_buckets(item.bbox, &buckets)
@@ -2097,6 +2394,7 @@ pub fn run_tennis_hunter(
             }
             let observed_at = Instant::now();
             if cfg.map_control() && Spatial::expired(stamp, observed_at) {
+                race.vision_error(&mut robot);
                 brake_stale_frame(&mut robot, &mut motor, &mut arm, &mut map_trace, &cfg);
                 stale_brakes += 1;
                 record_failure("stale_frame", &robot, &motor);
@@ -2104,18 +2402,26 @@ pub fn run_tennis_hunter(
                 continue;
             }
             robot.spatial.inference_ms = (timing.forward_us / 1000) as u64;
-            robot.spatial.observe(
-                Sightings {
-                    stamp,
-                    frame: view,
-                    balls: Some(&detections),
-                    buckets: sample_bucket.then_some(buckets.as_slice()),
-                    ball_conf: robot.ball_conf,
-                    carrying: false,
-                },
-                observed_at,
-                &cfg,
-            );
+            let sightings = Sightings {
+                stamp,
+                frame: view,
+                balls: Some(&detections),
+                buckets: sample_bucket.then_some(buckets.as_slice()),
+                ball_conf: robot.ball_conf,
+                carrying: false,
+            };
+            robot.spatial.observe(sightings, observed_at, &cfg);
+            if cfg.planner.carry_guard {
+                robot
+                    .mission
+                    .observe(&mut robot.spatial, sightings, &p3_raw, observed_at, &cfg);
+            }
+            if race.needs_view() {
+                let occupied = !sample_bucket || !buckets.is_empty() || robot.candidates.count > 0;
+                if race.check_shift(&mut robot, &mut motor, &cfg, stamp, occupied) {
+                    continue;
+                }
+            }
             if matches!(
                 robot.grab_phase,
                 GrabPhase::Idle | GrabPhase::BackoffSettle { .. }
@@ -2192,6 +2498,10 @@ pub fn run_tennis_hunter(
 
         #[cfg(feature = "imaging")]
         evidence.observe(&frame, stamp.sequence, &robot);
+        #[cfg(feature = "imaging")]
+        if cfg.planner.carry_guard {
+            evidence.p3(&frame, stamp.sequence, robot.mission.photo.take());
+        }
         let odom_sample = odom_sample
             .filter(|_| !robot.needs_fresh_capture && pose_trusted(&robot, &motor, &cfg));
         // 追球期若进入原地盲搜旋转，清除过期的视觉桶提示并累加 360° 扫描角。
@@ -2623,6 +2933,7 @@ fn pose_trusted(robot: &RobotState, motor: &Motor, cfg: &config::Config) -> bool
 }
 
 fn reset_after_bucket(robot: &mut RobotState, motor: &Motor, now: Instant, cfg: &config::Config) {
+    robot.mission.next_trip();
     robot.transport = Default::default();
     robot.vel_pi.reset();
     robot.reverse_braked = false;
@@ -2681,8 +2992,31 @@ fn poll_pending_lift_verify(
     }
     robot.pending_lift_verify = None;
     motor.brake();
-    let verdict = arm.verify();
+    let Some(verdict) = lift_verdict(arm, cfg) else {
+        robot.close_confirmed = false;
+        robot.pending_lift_verify = Some(now + Duration::from_millis(200));
+        robot.needs_fresh_capture = true;
+        return;
+    };
     handle_lift_verify_result(robot, motor, arm, Instant::now(), cfg, verdict);
+}
+
+fn lift_verdict(arm: &mut Arm, cfg: &config::Config) -> Option<GrabVerdict> {
+    if !cfg.race_recovery {
+        return Some(arm.verify());
+    }
+    // A missing reply is not an empty claw. An actual open claw, however,
+    // cannot hold the ball and must not pin the robot in the verification loop.
+    let pulse = arm.read_claw_pulse_fast(Duration::from_millis(50), &cfg.arm)?;
+    if !(cfg.arm.pulse_min..=cfg.arm.pulse_max).contains(&pulse) {
+        return None;
+    }
+    Some(
+        match crate::arm::claw_verdict_from_pulse(Some(pulse), &cfg.arm) {
+            GrabVerdict::Unknown => GrabVerdict::Missed { pulse },
+            verdict => verdict,
+        },
+    )
 }
 
 fn poll_transport_drop_verify(
@@ -2742,6 +3076,7 @@ fn transport_dropped(streak: &mut u8, mut read: impl FnMut() -> GrabVerdict) -> 
 }
 fn abort_transport(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, cfg: &config::Config) {
     robot.transport = Default::default();
+    robot.mission.next_trip();
     if cfg.grab.settled_pickup {
         robot.pickup.recover(Instant::now(), cfg);
         robot.scan = Default::default();
@@ -2942,7 +3277,9 @@ pub fn camera_deadline_probe(raised_drive: bool) -> std::io::Result<()> {
 
     let (_hold, blocked) = std::sync::mpsc::channel::<()>();
     let mut feed = Requested::spawn(move |_| {
-        blocked.recv().map_err(|_| Error::from(ErrorKind::BrokenPipe))
+        blocked
+            .recv()
+            .map_err(|_| Error::from(ErrorKind::BrokenPipe))
     })?;
     let mut motor = Motor::open(&crate::motor::MotorConfig {
         speed_scale: 80,
@@ -2990,13 +3327,19 @@ pub fn camera_deadline_probe(raised_drive: bool) -> std::io::Result<()> {
     }
     motor.try_brake()?;
     motor.try_standby()?;
-    println!("[camera-check] brake_us={} origin={origin:?} last={prev:?} still={still}", elapsed.as_micros());
+    println!(
+        "[camera-check] brake_us={} origin={origin:?} last={prev:?} still={still}",
+        elapsed.as_micros()
+    );
     for (us, (l, r)) in samples {
         println!("ticks,{us},{l},{r}");
     }
     if !matches!(result, Err(err) if err.kind() == ErrorKind::TimedOut)
-        || !brake_requested || elapsed > CONTROL_WAIT + Duration::from_millis(30)
-        || still < 4 || origin.0.abs_diff(prev.0) < 20 || origin.1.abs_diff(prev.1) < 20
+        || !brake_requested
+        || elapsed > CONTROL_WAIT + Duration::from_millis(30)
+        || still < 4
+        || origin.0.abs_diff(prev.0) < 20
+        || origin.1.abs_diff(prev.1) < 20
     {
         return Err(Error::other("inconclusive wheel travel, stop or deadline"));
     }
@@ -3010,9 +3353,7 @@ fn check_capture_deadline(
     read: std::io::Result<crate::frame_feed::Stamp>,
 ) -> std::io::Result<crate::frame_feed::Stamp> {
     let limit = crate::frame_feed::CONTROL_WAIT;
-    if start.elapsed() >= limit
-        || read.as_ref().is_ok_and(|s| s.requested.elapsed() >= limit)
-    {
+    if start.elapsed() >= limit || read.as_ref().is_ok_and(|s| s.requested.elapsed() >= limit) {
         motor.brake();
         return Err(std::io::ErrorKind::TimedOut.into());
     }
@@ -3030,6 +3371,9 @@ fn brake_stale_frame(
     cfg: &config::Config,
 ) {
     on_frame_error(robot, motor, arm);
+    if cfg.planner.carry_guard && robot.mission.stale(&robot.spatial, Instant::now()) {
+        robot.field_abort = Some("p3_stale_image");
+    }
     if cfg.mapping() {
         robot
             .spatial
@@ -3090,18 +3434,34 @@ fn effective_ball_area_ratio(
     image_h: i32,
     cfg: &config::Config,
 ) -> (f32, bool) {
+    ball_area_with_clip_limit(
+        best,
+        image_w,
+        image_h,
+        cfg.grab.clip_width_ranging,
+        cfg.grab.grab_area_max,
+    )
+}
+
+fn ball_area_with_clip_limit(
+    best: &Detection,
+    image_w: i32,
+    image_h: i32,
+    clip_width_ranging: bool,
+    clip_limit: f32,
+) -> (f32, bool) {
     let raw = ball_area_ratio(best, image_w, image_h);
     let clipped = ball_bottom_clipped(best, image_h);
     if !clipped {
         return (raw, false);
     }
-    if cfg.grab.clip_width_ranging
+    if clip_width_ranging
         && ball_horizontally_unclipped(best, image_w)
         && (0.55..=1.08).contains(&(best.bbox.h / best.bbox.w))
     {
         let image_area = (image_w.max(1) * image_h.max(1)) as f32;
         let reconstructed = raw.max((best.bbox.w * best.bbox.w) / image_area);
-        let fatal_clip = reconstructed >= cfg.grab.grab_area_max;
+        let fatal_clip = reconstructed >= clip_limit;
         return (reconstructed, fatal_clip);
     }
     (raw, true)
@@ -3149,7 +3509,15 @@ fn handle_detections(
     motor: &mut Motor,
     arm: &mut Arm,
 ) -> Option<i32> {
-    handle_at(detections, (image_w, image_h), prev_offset, robot, motor, arm, Instant::now())
+    handle_at(
+        detections,
+        (image_w, image_h),
+        prev_offset,
+        robot,
+        motor,
+        arm,
+        Instant::now(),
+    )
 }
 
 fn handle_at(
@@ -3282,7 +3650,25 @@ fn handle_at(
     robot.search = BallSearch::default();
     robot.odom.reset_sweep();
 
-    let (area_ratio, fatal_clip) = effective_ball_area_ratio(best, image_w, image_h, &cfg);
+    // A stationary ball can appear larger under the arm (324.64 px, area
+    // 0.457 in grip FNeDhH/t009). Keep the old reconstruction ceiling only
+    // after staging. PickupControl also checks motion against the entry frame.
+    let clip_limit = if robot.arm_pre_lowered_at.is_some()
+        && cfg.grab.settled_pickup
+        && cfg.grab.settled_width_px > 0
+        && (image_w, image_h) == (640, 360)
+    {
+        0.46
+    } else {
+        cfg.grab.grab_area_max
+    };
+    let (area_ratio, fatal_clip) = ball_area_with_clip_limit(
+        best,
+        image_w,
+        image_h,
+        cfg.grab.clip_width_ranging,
+        clip_limit,
+    );
     if !cfg.grab.settled_pickup && (fatal_clip || area_ratio >= cfg.grab.grab_area_max) {
         motor.brake();
         if take_lowered_arm(robot) {
@@ -3349,9 +3735,18 @@ fn handle_at(
         };
         let action = field::pickup(robot, motor, arm, view, now, &cfg);
         if action == field::Pickup::Drive {
-            let predicted = predicted_area_ratio(view.filtered, prev_ema, now, cfg.chassis.brake_lookahead_ms);
+            let predicted =
+                predicted_area_ratio(view.filtered, prev_ema, now, cfg.chassis.brake_lookahead_ms);
             let speed_area = predicted.max(area_ratio).min(cfg.grab.grab_area - 0.001);
-            servo_step(offset, prev_offset, image_w, speed_area, false, robot, motor);
+            servo_step(
+                offset,
+                prev_offset,
+                image_w,
+                speed_area,
+                false,
+                robot,
+                motor,
+            );
         }
         return Some(offset);
     }
@@ -4523,7 +4918,10 @@ fn advance_grab_with_cfg(
                         );
                     }
                     eprintln!("[grab] lifting");
-                    if cfg.grab.settled_pickup && robot.close_confirmed && cfg.arm.held_tighten_deg > 0. {
+                    if cfg.grab.settled_pickup
+                        && robot.close_confirmed
+                        && cfg.arm.held_tighten_deg > 0.
+                    {
                         arm.lift_holding(&cfg.arm);
                     } else {
                         arm.lift();
@@ -4553,7 +4951,15 @@ fn advance_grab_with_cfg(
         }
         GrabPhase::Lifting { started, until } => {
             if now >= until {
-                let verdict = arm.verify();
+                let Some(verdict) = lift_verdict(arm, cfg) else {
+                    motor.brake();
+                    robot.close_confirmed = false;
+                    robot.grab_phase = GrabPhase::Lifting {
+                        started,
+                        until: now + Duration::from_millis(200),
+                    };
+                    return;
+                };
                 let missed = matches!(verdict, GrabVerdict::Missed { .. })
                     || (matches!(verdict, GrabVerdict::Unknown) && cfg.arm.grab_verify);
                 if !missed {
@@ -4726,14 +5132,18 @@ mod tests {
         let mut feed = Requested::spawn(move |_| {
             blocked.recv().map_err(|_| std::io::ErrorKind::BrokenPipe)?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         let mut buffer = crate::camera::CameraFrame::default();
         let mut motor = crate::motor::Motor::mock();
         motor.drive(70, 68);
         assert!(motor.is_commanding_motion());
         let start = std::time::Instant::now();
-        let read = feed.capture(&mut buffer, start)
-            .map(|delivered| Stamp { requested: start, delivered, sequence: 53 });
+        let read = feed.capture(&mut buffer, start).map(|delivered| Stamp {
+            requested: start,
+            delivered,
+            sequence: 53,
+        });
         let err = super::check_capture_deadline(&mut motor, start, read).unwrap_err();
         let elapsed = start.elapsed();
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
@@ -4741,7 +5151,9 @@ mod tests {
         assert!(elapsed >= CONTROL_WAIT && elapsed < CONTROL_WAIT * 3);
         eprintln!("camera stall -> mock brake in {elapsed:?}");
         wake.send(()).unwrap();
-        assert!(feed.capture(&mut buffer, std::time::Instant::now()).is_err());
+        assert!(feed
+            .capture(&mut buffer, std::time::Instant::now())
+            .is_err());
         assert!(feed.failed());
     }
 
@@ -4769,7 +5181,8 @@ mod tests {
                 buffer.pixels.push(n);
                 Ok(())
             }
-        }).unwrap();
+        })
+        .unwrap();
         let mut buffer = crate::camera::CameraFrame::default();
         for seq in 1..=8 {
             let now = std::time::Instant::now();
@@ -5706,7 +6119,7 @@ mod tests {
                     error_mm: 24.,
                     confidence: 0.95,
                 },
-                width: 316.,
+                width: 308.,
                 source: 0,
             };
             for _ in 0..3 {
@@ -5721,9 +6134,18 @@ mod tests {
                 let at = now - Duration::from_millis((25 - index) * 60);
                 robot.spatial.encoder((0, 0), at, false, &cfg);
                 // At width 205 the scaled aim is +54 px. Final pickup uses +64 px.
-                let (cx, size) = if index < 2 { (374., 205.) } else { (384., 316.) };
+                let sample = if index < 2 {
+                    ball(374., 180., 205.)
+                } else if robot.arm_pre_lowered_at.is_some() {
+                    let mut shadow = ball(386., 218., 324.64);
+                    shadow.bbox.h = 284.;
+                    assert!(super::effective_ball_area_ratio(&shadow, 640, 360, &cfg).1);
+                    shadow
+                } else {
+                    ball(384., 180., 308.)
+                };
                 let offset = super::handle_at(
-                    &[ball(cx, 180., size)],
+                    &[sample],
                     (640, 360),
                     None,
                     &mut robot,
@@ -5732,7 +6154,7 @@ mod tests {
                     at,
                 );
                 assert!(offset.is_some_and(|pixels| pixels.abs() <= 10));
-                if size == 205. {
+                if index < 2 {
                     assert!(robot.arm_pre_lowered_at.is_none());
                 }
                 if robot.action == "stage" {
@@ -6624,10 +7046,15 @@ mod tests {
             complete.send(take()).unwrap();
         });
         wait_for_entry.recv().unwrap();
-        assert!(matches!(observed.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            observed.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         release.send(()).unwrap();
-        assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(),
-            vec![Event::Motor(0x12, vec![0]), Event::Motor(0x12, vec![1])]);
+        assert_eq!(
+            observed.recv_timeout(Duration::from_secs(2)).unwrap(),
+            vec![Event::Motor(0x12, vec![0]), Event::Motor(0x12, vec![1])]
+        );
         worker.join().unwrap();
     }
 

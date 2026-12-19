@@ -66,8 +66,17 @@ def verify(profile, trials, clear, lifted):
 
     cruise = {int(row['pwm']): row for row in rows(SPEED / 'cruise.csv') if row['ok'] == '1'}
     bucket = cfg['bucket']
-    require(bucket['predictive_approach'] and bucket['approach_speed'] == body['chase_speed_far']
-            and pwm(bucket['approach_speed']) in cruise, 'bucket and chase must share a measured far speed')
+    far = body['chase_speed_far']
+    require(bucket['predictive_approach'] and bucket['approach_speed'] == far, 'bucket and chase speed mismatch')
+    # The bench sweep skipped PWM 69. The later field runs cover both legs.
+    # Keep those separate from the bench braking and steady speed data.
+    if pwm(far) not in cruise:
+        measured = {int(r['distance_cm']) for r in rows(CAL / 'field-cruise-20261218.csv')
+                    if r['valid'] == 'True' and not r['excluded']
+                    and int(r['chase']) == int(r['bucket']) == far and int(r['straight_pwm']) == pwm(far)
+                    and min(int(r['chase_cruise_pwm_frames']), int(r['return_full_frames'])) > 0
+                    and min(float(r['chase_best5_cm_s']), float(r['return_best5_cm_s'])) > 0}
+        require({120, 180, 240} <= measured, 'missing field measurements at the requested far speed')
     require(bucket['area_brake'] == 0.50 and bucket['area_deposit'] == 0.90
             and bucket['brake_speed'] == 20, 'calibrated bucket slowdown thresholds')
     require(bucket['instant_stop_release'] and bucket['min_brake_ms'] >= 100
@@ -102,8 +111,14 @@ def verify(profile, trials, clear, lifted):
     grab = cfg['grab']
     require(grab['settled_pickup'] and plan['bearing_lock'] and body['explore_drive_ms'] == 0,
             'stationary pickup and visual search guards')
+    require(not body['lock_exposure'] and body['cam_exposure_100us'] == 0 and body['cam_auto_wb'],
+            'pickup calibration needs automatic exposure and white balance')
+    require((grab['grab_offset_px'], grab['settled_width_px'], grab['grab_area'], grab['grab_area_max'])
+            == (64, 308, 0.38, 0.43), 'automatic exposure pickup calibration')
+    # Only a geometric screen of legacy samples. Motion and stability need a frame sequence.
     accepted = [row for row in trials if grab['grab_area'] <= float(row['eff_area']) < grab['grab_area_max']
-                and row['fatal_clip'] == '0' and abs(float(row['dx_px']) - grab['grab_offset_px']) <= body['center_margin']]
+                and row['fatal_clip'] == '0' and -4 <= int(float(row['cx'])) - 320 - grab['grab_offset_px'] <= 24
+                and abs(math.floor(float(row['w']) + 0.5) - grab['settled_width_px']) <= 12]
     require(cfg['bucket'].get('stop_after_deposit', False) == (profile == '06-p0.toml'), 'stop policy')
     require(cfg['world_map']['assist_only'] and arm['grab_verify'] and arm['verify_after_close'], 'control guards')
     if profile == '08-p2.toml':
@@ -114,10 +129,9 @@ def verify(profile, trials, clear, lifted):
                 and cfg['bucket']['vision_mode'] == 'hsv' and cfg['bucket']['chase_bucket']
                 and plan['ball_strategy'] == plan['bucket_strategy'] == 'global',
                 'P2 needs two interchangeable red buckets and P1 global planning')
-    held = sum(row['verdict'] == 'held' for row in accepted)
     total_held = sum(row['verdict'] == 'held' for row in trials)
     print(f'{profile} wheel_base={statistics.median(bases):.4f}mm loaded_lift={clear}/{lifted}ms '
-          f'cutoff={cutoff:.1f} static_gate_held={held}/{len(accepted)} total_held={total_held}/{len(trials)}')
+          f'cutoff={cutoff:.1f} legacy_in_window={len(accepted)} total_held={total_held}/{len(trials)}')
 
 
 if __name__ == '__main__':

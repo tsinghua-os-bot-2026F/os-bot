@@ -876,6 +876,21 @@ fn run_camera_warm(cli: CameraWarmCli, proc_start: Instant) {
     );
 }
 
+fn open_for_hunt<T, E: std::fmt::Display>(
+    race: bool, device: &str, mut open: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    for attempt in 1..=3 {
+        match open() {
+            Err(err) if race && !stop_requested() && attempt < 3 => {
+                eprintln!("[race] {device} startup failed: {err}, retrying");
+                std::thread::sleep(std::time::Duration::from_millis(200 * attempt));
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 fn run_hunt(cli: Cli, boot_start: Instant) {
     let cfg_start = Instant::now();
     let cfg = match config::checked(&cli.config) {
@@ -915,7 +930,7 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
         ppr: motor_file.ppr,
         pwm_freq: motor_file.pwm_freq,
     };
-    let pending_motor = match Motor::open_port(&motor_config) {
+    let pending_motor = match open_for_hunt(cfg.race_recovery, "motor", || Motor::open_port(&motor_config)) {
         Ok(pending) => pending,
         Err(err) => {
             eprintln!("[motor] failed to open {}: {err}", cli.motor);
@@ -926,7 +941,7 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
 
     // 2) Open arm early and command ready posture so servo travel overlaps with camera/model load.
     let arm_start = Instant::now();
-    let mut arm = match Arm::open(&cli.arm, 115200) {
+    let mut arm = match open_for_hunt(cfg.race_recovery, "arm", || Arm::open(&cli.arm, 115200)) {
         Ok(arm) => arm,
         Err(err) => {
             eprintln!("[arm] failed to open {}: {err}", cli.arm);
@@ -947,12 +962,12 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
         let cam_dev = cli.camera.as_str();
         let cam_handle = scope.spawn(move || {
             let t = Instant::now();
-            let res = UsbCamera::open(cam_dev);
+            let res = open_for_hunt(cfg.race_recovery, "camera", || UsbCamera::open(cam_dev));
             (res, t.elapsed().as_secs_f64() * 1000.0)
         });
         let tpu_start = Instant::now();
         let model_res = (
-            open_model(&cli.model),
+            open_for_hunt(cfg.race_recovery, "TPU", || open_model(&cli.model)),
             tpu_start.elapsed().as_secs_f64() * 1000.0,
         );
         let cam_res = cam_handle.join().unwrap_or_else(|_| {
@@ -1018,6 +1033,7 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
     }
 
     let robot_config = RobotConfig {
+        camera_device: cli.camera,
         stop_after_deposits: cli.stop_after_deposits,
         inference: InferenceConfig {
             classes_num: cli.classes,

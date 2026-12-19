@@ -479,13 +479,13 @@ impl Spatial {
                 {
                     continue;
                 }
-                if let Some(mut measurement) = cfg.camera.map_measurement(
-                    Kind::Ball,
-                    item.bbox,
-                    width,
-                    height,
-                    item.score * (1. - blurred),
-                ) {
+                let score = item.score * (1. - blurred);
+                let measured = if cfg.planner.carry_guard {
+                    cfg.camera.p3_ball(item.bbox,width,height,score)
+                } else {
+                    cfg.camera.map_measurement(Kind::Ball,item.bbox,width,height,score)
+                };
+                if let Some(mut measurement) = measured {
                     if input.carrying && measurement.local.forward < 260. {
                         continue;
                     }
@@ -991,6 +991,12 @@ impl Spatial {
         self.end_selection();
     }
 
+    pub(crate) fn restart_visual_search(&mut self, kind: Kind) {
+        self.end_selection();
+        self.nav.clear_search();
+        self.visual_search = Some(kind);
+    }
+
     pub fn end_selection(&mut self) {
         self.visual_search = None;
         if let Some(entry) = self.plan.locked.and_then(|id| self.world.change(id)) {
@@ -1114,7 +1120,7 @@ impl Spatial {
         }
         self.end_selection();
         self.exit_target =
-            if cfg.map_control() && cfg.planner.smart_exit && self.quality == Quality::Good {
+            if cfg.map_control() && cfg.planner.smart_exit && !cfg.planner.carry_guard && self.quality == Quality::Good {
                 let pose = self.local.odom.pose();
                 let after_exit = Pose {
                     position: pose.project(Point::polar(-cfg.bucket.deposit_backoff_dist_mm, 0.)),
@@ -1179,7 +1185,8 @@ impl Spatial {
                     .is_some_and(|distance| distance < cfg.planner.clearance_mm.max(150.));
             !edge
                 && !self.world.objects().any(|item| {
-                    if !item.eligible(now, cfg) {
+                    if !(item.eligible(now, cfg) || (cfg.planner.carry_guard
+                        && item.kind == Kind::Ball && matches!(item.state,State::Tentative|State::Cooldown))) {
                         return false;
                     }
                     let (along, gap) =

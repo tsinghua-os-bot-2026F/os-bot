@@ -20,6 +20,7 @@ pub(crate) struct Requested {
     request: std::sync::mpsc::SyncSender<CameraFrame>,
     reply: std::sync::mpsc::Receiver<io::Result<(CameraFrame, Instant)>>,
     failed: bool,
+    outstanding: bool,
 }
 
 impl Requested {
@@ -50,6 +51,7 @@ impl Requested {
             request,
             reply,
             failed: false,
+            outstanding: false,
         })
     }
 
@@ -59,8 +61,7 @@ impl Requested {
         start: Instant,
     ) -> io::Result<Instant> {
         use std::sync::mpsc::RecvTimeoutError;
-        // A deadline failure is terminal. Never consume a delayed reply as the
-        // next request's frame, even if the worker returns after the timeout.
+        // A missed deadline poisons the stream until an explicit stationary drain.
         if self.failed {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -68,9 +69,11 @@ impl Requested {
         self.request
             .try_send(std::mem::take(buffer))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        self.outstanding = true;
         let result = self
             .reply
             .recv_timeout(CONTROL_WAIT.saturating_sub(start.elapsed()));
+        self.outstanding = result.is_err();
         // Check elapsed time as well: a delayed scheduler may wake up with an
         // already populated channel even though the deadline has expired.
         if start.elapsed() >= CONTROL_WAIT {
@@ -84,6 +87,20 @@ impl Requested {
         let (frame, delivered) = reply?;
         *buffer = frame;
         Ok(delivered)
+    }
+
+    /// Called only after braking. Discard the one outstanding reply, even if it
+    /// was a successful frame. Never spawn another reader against a blocked ioctl.
+    pub(crate) fn drain_late(&mut self) -> io::Result<()> {
+        if self.outstanding {
+            match self.reply.recv_timeout(CONTROL_WAIT) {
+                Ok(_) => self.outstanding = false,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+        self.failed = false;
+        Ok(())
     }
 }
 

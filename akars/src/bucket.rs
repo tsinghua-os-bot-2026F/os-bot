@@ -1769,6 +1769,21 @@ impl BucketTrack {
         matches!(self.phase, BucketPhase::Backoff { .. })
     }
 
+    pub(crate) fn pause_backoff(&mut self, pause: Duration) {
+        if let BucketPhase::Backoff { until } = &mut self.phase {
+            *until += pause;
+        }
+    }
+
+    pub(crate) fn retry_exit(&mut self, now: Instant, cfg: &config::BucketConfig) {
+        if self.is_in_backoff() {
+            self.exit_wheels = None;
+            self.phase = BucketPhase::Backoff {
+                until: now + Duration::from_millis(cfg.deposit_backoff_ms),
+            };
+        }
+    }
+
     /// Advance non-vision timed deposit tail phases (`DepositRelease / DepositHome / Backoff`)
     /// without needing a camera frame.
     pub fn step_timed_only(
@@ -3827,6 +3842,31 @@ mod tests {
         assert!(vision
             .detect_with_cfg(&l_shape, W, H, PlanarFormat::I420, 100, None, &cfg)
             .is_none());
+    }
+
+    #[test]
+    fn race_retreat_retry_keeps_arm_raised_and_restarts_only_the_backoff() {
+        let cfg: config::Config = toml::from_str(include_str!("../profiles/08-p2.toml")).unwrap();
+        let now = Instant::now();
+        let mut track = BucketTrack {
+            phase: BucketPhase::Backoff { until: now },
+            exit_wheels: Some((-25, 0)),
+            ..Default::default()
+        };
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let _ = crate::commands::take();
+        for i in 0..4 {
+            let retry = now + Duration::from_secs(i * 3);
+            track.retry_exit(retry, &cfg.bucket);
+            assert_eq!(track.step_timed_with_cfg(&mut motor, &mut arm, retry, &cfg.bucket, Some(35.)), BucketOutcome::Busy);
+            assert!(track.is_in_backoff());
+            assert!(motor.is_commanding_motion());
+            motor.brake();
+        }
+        assert!(!crate::commands::take().iter().any(|e| matches!(e, crate::commands::Event::Servo(_))));
+        assert_eq!(track.step_timed_with_cfg(&mut motor, &mut arm, now + Duration::from_secs(10), &cfg.bucket, Some(220.)), BucketOutcome::Finished);
+        track.retry_exit(now + Duration::from_secs(11), &cfg.bucket);
+        assert!(!track.is_active());
     }
 
     #[test]

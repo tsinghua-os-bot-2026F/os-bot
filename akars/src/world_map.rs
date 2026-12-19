@@ -445,7 +445,18 @@ impl WorldMap {
                 let lateral = wrap_angle(angle - bearing).abs() * range.min(expected);
                 let scale =
                     (obs.width * range / (item.last_width * item.last_range).max(1.)).max(0.001);
-                if distance <= radius && lateral <= radius && (0.32..3.2).contains(&scale) {
+                // Depth noise is anisotropic near the horizon. Extend only
+                // along a tightly matched ray, still using one-to-one assignment.
+                let same_ray = cfg.planner.carry_guard
+                    && kind == Kind::Ball
+                    && item.state != State::Cooldown
+                    && range.min(expected) > 500.
+                    && lateral < (35. + range.min(expected) * 0.028).min(95.)
+                    && distance < (error + 30.).min(380.)
+                    && (0.72..1.4).contains(&scale);
+                if same_ray
+                    || (distance <= radius && lateral <= radius && (0.32..3.2).contains(&scale))
+                {
                     costs[index][slot] = distance + 0.3 * lateral + scale.ln().abs() * 20.;
                 }
             }

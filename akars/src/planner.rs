@@ -134,7 +134,14 @@ impl Planner {
         self.route.choice(self.locked?).map(|choice| choice.bucket)
     }
 
-    fn target(
+    pub(crate) fn force_target(&mut self, id: Id) {
+        self.locked = Some(id);
+        self.challenger = None;
+        self.streak = 0;
+        self.route.invalidate();
+    }
+
+    pub(crate) fn target(
         item: &Object,
         world: &WorldMap,
         pose: Pose,
@@ -247,7 +254,9 @@ impl Planner {
             Kind::Ball => cfg.planner.ball_strategy,
             Kind::Bucket => cfg.planner.bucket_strategy,
         } == Strategy::Global;
+        // A loaded P3 may change destinations only after the guard confirms a stop.
         let freeze = freeze
+            || (cfg.planner.carry_guard && kind == Kind::Bucket && self.locked.is_some())
             || (global
                 && self
                     .locked

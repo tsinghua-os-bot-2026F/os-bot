@@ -688,6 +688,16 @@ impl Localizer {
         self.reset(ResetCause::EncoderLink);
     }
 
+    /// Competition recovery has already braked and observed both raw encoders
+    /// stationary. Rebase before a short escape, discarding the old map frame.
+    pub(crate) fn restart_stalled(&mut self, ticks: (i32, i32), now: Instant, cfg: &Config) -> bool {
+        if self.stalled.iter().all(Option::is_none) { return false; }
+        self.stalled = [None; 2];
+        self.reset(ResetCause::WheelStall);
+        self.sample_wheels(ticks, now, [false; 2], cfg);
+        true
+    }
+
     fn reset(&mut self, cause: ResetCause) {
         *self = Self {
             resets: self.resets.saturating_add(1),
@@ -702,10 +712,16 @@ impl Localizer {
         if self.error_mm >= cfg.localization.max_pose_error_mm
             || self.error_deg >= cfg.localization.max_heading_error_deg
         {
-            let continuous = self.odom;
-            self.reset(ResetCause::Drift);
-            self.odom = continuous;
+            self.rebase_drift();
         }
+    }
+
+    // Keep signed wheel continuity. Spatial discards every world coordinate
+    // and demands fresh pose history before the new epoch may control motion.
+    pub(crate) fn rebase_drift(&mut self) {
+        let continuous = self.odom;
+        self.reset(ResetCause::Drift);
+        self.odom = continuous;
     }
 
     pub fn quality(&self, now: Instant, cfg: &Config) -> Quality {

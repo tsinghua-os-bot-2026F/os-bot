@@ -14,12 +14,14 @@ const W: usize = 384;
 const H: usize = 224;
 const TOP: usize = 80;
 const RIGHT: usize = 640 - W;
+const SURVEY_TRACKS: usize = 24;
 
 #[derive(Clone, Copy)]
 pub(super) enum Window {
     Off,
     Observe,
     Search,
+    Survey(bool),
     Follow(Box2d),
 }
 
@@ -41,7 +43,24 @@ impl Window {
                 }
             }
         }
-        if !motor.is_commanding_motion() && robot.scan.stationary(now, &robot.spatial.local.odom) {
+        if !motor.is_commanding_motion()
+            && cfg.planner.carry_guard
+            && robot.mission.surveying()
+            && robot
+                .spatial
+                .local
+                .odom
+                .is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+            && robot
+                .spatial
+                .local
+                .odom
+                .wheels_stopped(cfg.chassis.stop_v_mm_s)
+        {
+            Self::Survey(robot.mission.survey_right())
+        } else if !motor.is_commanding_motion()
+            && robot.scan.stationary(now, &robot.spatial.local.odom)
+        {
             Self::Search
         } else {
             Self::Off
@@ -55,10 +74,18 @@ pub(super) struct Review {
     boxes: Vec<Detection>,
     pending: Option<(Stamp, Box2d, usize)>,
     right: bool,
+    survey_tracks: Vec<SurveyTrack>,
     attempts: u32,
     accepted: u32,
     #[cfg(feature = "imaging")]
     scenes: Vec<(u64, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SurveyTrack {
+    bounds: Box2d,
+    streak: u8,
+    sequence: u64,
 }
 
 fn center_left(cx: f32) -> usize {
@@ -106,7 +133,74 @@ fn remap(mut d: Detection, left: usize, conf: f32) -> Option<Detection> {
     (145.0..=250.).contains(&b.y).then_some(d)
 }
 
+// The overview and a native crop see the same exposure. A second box on the
+// same pixels is neither another obstacle nor an independent confirmation.
+fn merge_survey(detections: &mut Vec<Detection>, crop: Detection) {
+    if let Some(existing) = detections
+        .iter_mut()
+        .find(|d| d.cls == 0 && crate::detector::cal_iou(d.bbox, crop.bbox) > 0.40)
+    {
+        if crop.score > existing.score {
+            *existing = crop;
+        }
+    } else {
+        detections.push(crop);
+    }
+}
+
 impl Review {
+    fn survey_observations(&mut self, boxes: &mut [Detection], sequence: u64, conf: f32) {
+        self.survey_tracks
+            .retain(|track| sequence.saturating_sub(track.sequence) <= 3);
+        let mut used = vec![false; self.survey_tracks.len()];
+        for detection in boxes {
+            let matched = self
+                .survey_tracks
+                .iter()
+                .enumerate()
+                .position(|(i, track)| {
+                    if used[i] || sequence <= track.sequence || sequence - track.sequence > 3 {
+                        return false;
+                    }
+                    let old = track.bounds;
+                    let new = detection.bbox;
+                    crate::detector::cal_iou(old, new) > 0.25
+                        && (0.60..=1.65).contains(&(new.w / old.w.max(1.)))
+                        && (old.x - new.x).abs() < old.w.max(new.w).max(18.)
+                });
+            let streak = if let Some(index) = matched {
+                used[index] = true;
+                let track = &mut self.survey_tracks[index];
+                track.bounds.x += (detection.bbox.x - track.bounds.x) * 0.35;
+                track.bounds.y += (detection.bbox.y - track.bounds.y) * 0.35;
+                track.bounds.w += (detection.bbox.w - track.bounds.w) * 0.35;
+                track.bounds.h += (detection.bbox.h - track.bounds.h) * 0.35;
+                track.streak = track.streak.saturating_add(1);
+                track.sequence = sequence;
+                track.streak
+            } else {
+                if self.survey_tracks.len() == SURVEY_TRACKS {
+                    self.survey_tracks.remove(0);
+                    used.remove(0);
+                }
+                self.survey_tracks.push(SurveyTrack {
+                    bounds: detection.bbox,
+                    streak: 1,
+                    sequence,
+                });
+                used.push(true);
+                1
+            };
+            if streak >= 3 && detection.score < conf {
+                eprintln!(
+                    "[p3-survey] seq={sequence} promoted cx={:.1} cy={:.1} streak={streak} score={:.3}->{conf:.3}",
+                    detection.bbox.x, detection.bbox.y, detection.score
+                );
+                detection.score = conf;
+            }
+        }
+    }
+
     pub(super) fn new(cfg: &Config, model: &YoloModel) -> Option<Self> {
         let enabled = cfg.assist()
             && cfg.navigation.scan_speed > 0
@@ -166,11 +260,15 @@ impl Review {
     ) -> Result<(), TpuError> {
         let previous = self.previous(stamp);
         self.pending = None;
+        if !matches!(window, Window::Survey(_)) {
+            self.survey_tracks.clear();
+        }
         if matches!(window, Window::Off)
             || (frame.width, frame.height) != (640, 360)
             || frame.pixels.len() < 640 * 360 * 2
             || stamp.delivered.elapsed().as_millis() > 70
-            || detections.iter().any(|d| d.cls == 0 && d.score >= conf)
+            || (!matches!(window, Window::Survey(_))
+                && detections.iter().any(|d| d.cls == 0 && d.score >= conf))
         {
             return Ok(());
         }
@@ -191,6 +289,13 @@ impl Review {
             })
             .max_by(|a, b| a.score.total_cmp(&b.score));
         let left = match (window, previous, weak) {
+            (Window::Survey(right), _, _) => {
+                if right {
+                    RIGHT
+                } else {
+                    0
+                }
+            }
             (Window::Follow(last), _, _) => center_left(last.x),
             (_, Some((_, left)), _) => left, // Keep the grid fixed for confirmation.
             (_, _, Some(d)) => center_left(d.bbox.x),
@@ -203,6 +308,17 @@ impl Review {
                 }
             }
         };
+        if let Window::Survey(right) = window {
+            eprintln!(
+                "[p3-survey] seq={} side={} crop_left={left}",
+                stamp.sequence,
+                if right {
+                    "right"
+                } else {
+                    "left"
+                }
+            );
+        }
         let start = Instant::now();
         extract(frame.pixels, left, &mut self.crop);
         let copy_us = start.elapsed().as_micros() as i64;
@@ -218,6 +334,21 @@ impl Review {
         timing.resize_us += copy_us + extra.resize_us;
         timing.postprocess_us += extra.postprocess_us;
         self.attempts += 1;
+        if matches!(window, Window::Survey(_)) {
+            // Retain all neighbours, even if the full frame already saw the
+            // middle ball. WorldMap requires repeated views before selection.
+            let mut survey = self
+                .boxes
+                .iter()
+                .filter_map(|&d| remap(d, left, super::field::HINT_CONF))
+                .collect::<Vec<_>>();
+            self.survey_observations(&mut survey, stamp.sequence, conf);
+            for d in survey {
+                merge_survey(detections, d);
+                self.accepted += 1;
+            }
+            return Ok(());
+        }
         // Retain a few stopped frames. JPEG encoding and disk writes wait for shutdown.
         #[cfg(feature = "imaging")]
         if matches!(window, Window::Search | Window::Observe)
@@ -264,6 +395,46 @@ impl Review {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn survey_merges_repeat_pixels_but_keeps_both_neighbours() {
+        let obs = |x, w, score| Detection {
+            bbox: Box2d {
+                x,
+                y: 192.,
+                w,
+                h: 18.,
+            },
+            score,
+            ..Default::default()
+        };
+        let mut frame = vec![obs(325.3, 13.4, 0.373), obs(193., 14., 0.261)];
+        merge_survey(&mut frame, obs(324.7, 16.4, 0.627));
+        merge_survey(&mut frame, obs(455., 14., 0.739));
+        assert_eq!(frame.len(), 3);
+        assert_eq!(frame[0].score, 0.627);
+        assert_eq!(frame[1].score, 0.261);
+    }
+
+    #[test]
+    fn survey_promotes_only_three_independent_matching_views() {
+        let mut review = Review::default();
+        let box_at = || Detection {
+            bbox: Box2d {
+                x: 193.,
+                y: 192.,
+                w: 14.,
+                h: 18.,
+            },
+            score: 0.373,
+            ..Default::default()
+        };
+        for sequence in 10..=12 {
+            let mut boxes = [box_at()];
+            review.survey_observations(&mut boxes, sequence, 0.5);
+            assert_eq!(boxes[0].score >= 0.5, sequence == 12);
+        }
+    }
 
     #[test]
     fn native_tiles_keep_i422_planes_and_even_chroma_alignment() {

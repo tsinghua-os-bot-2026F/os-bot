@@ -154,10 +154,16 @@ impl Trial {
                 .into_iter()
                 .find(|t| t.0 == c.chase_speed_far)
                 .ok_or_else(invalid)?;
-            if c.chase_far_area != ball || b.cruise_end_area != bucket || c.brake_lookahead_ms != lead {
+            if c.chase_far_area != ball
+                || b.cruise_end_area != bucket
+                || c.brake_lookahead_ms != lead
+            {
                 return Err(invalid());
             }
-            eprintln!("[p0-speed] speed={} ball_area={ball} bucket_area={bucket} lookahead_ms={lead}", c.chase_speed_far);
+            eprintln!(
+                "[p0-speed] speed={} ball_area={ball} bucket_area={bucket} lookahead_ms={lead}",
+                c.chase_speed_far
+            );
         }
         let path = std::env::var_os("AKARS_P0_MOTION").ok_or_else(invalid)?;
         let file = File::create_new(path)?;

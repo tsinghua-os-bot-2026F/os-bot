@@ -7,12 +7,29 @@ export CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_MUSL_LINKER="$AKARS_CC"
 export CC_riscv64gc_unknown_linux_musl="$AKARS_CC"
 export AR_riscv64gc_unknown_linux_musl="$AKARS_AR"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/akars-race-target}"
-cache=$(mktemp -d)
+if [[ "${AKARS_CACHE_SDK:-0}" == 1 ]]; then
+    # Stage on the same filesystem so concurrent uploads only see a complete SDK.
+    mkdir -p "$CARGO_TARGET_DIR/akars-sdk"
+    cache=$(mktemp -d "$CARGO_TARGET_DIR/akars-sdk/.stage.XXXXXX")
+else
+    cache=$(mktemp -d)
+fi
 trap 'rm -rf -- "$cache"' EXIT
 output="${AKARS_OUTPUT_DIR:-target/race-handoff}"
-mkdir -p "$cache/sdk" "$output"
+mkdir -p "$output"
+sdk_commit=$(git -C toolchains/tpu-sdk-sg200x rev-parse HEAD)
 export AKARS_TPU_SDK_DIR="$cache/sdk"
-git -C toolchains/tpu-sdk-sg200x archive HEAD include lib | tar -xf - -C "$AKARS_TPU_SDK_DIR"
+# build.rs tracks the SDK path. A stable path avoids relinking on profile-only uploads.
+if [[ "${AKARS_CACHE_SDK:-0}" == 1 ]]; then
+    export AKARS_TPU_SDK_DIR="$CARGO_TARGET_DIR/akars-sdk/$sdk_commit"
+fi
+if [[ ! -d "$AKARS_TPU_SDK_DIR" ]]; then
+    mkdir "$cache/sdk"
+    git -C toolchains/tpu-sdk-sg200x archive "$sdk_commit" include lib | tar -xf - -C "$cache/sdk"
+    if [[ "$AKARS_TPU_SDK_DIR" != "$cache/sdk" ]]; then
+        mv -Tn "$cache/sdk" "$AKARS_TPU_SDK_DIR"
+    fi
+fi
 cargo +stable build --release --locked --target "$AKARS_TARGET" --bin akars
 if [[ "${AKARS_BUILD_ROUTE_BENCH:-0}" == 1 ]]; then
     cargo +stable build --release --locked --target "$AKARS_TARGET" --example route_bench --example map_frames --example encoder_latency
@@ -45,7 +62,7 @@ with open(sys.argv[1], encoding='utf-8') as stream:
 if tests:
     raise SystemExit(f'Missing test executables: {tests}')
 PY
-    cp profiles/{01-safe-baseline,04-map-observe,05-map-smart,06-p0,07-p1,08-p2}.toml "$replay/akars/profiles/"
+    cp profiles/{01-safe-baseline,04-map-observe,05-map-smart,06-p0,07-p1,08-p2,09-p3}.toml "$replay/akars/profiles/"
     cp --parents calibration/field-data/map-observe-20261213/field-{86137229,b0b4d4be}/static-samples.csv "$replay/akars/"
     cp ../docs/image-1/K{90,60,30,min}.jpg "$replay/docs/image-1/"
     (cd "$replay" && find akars docs -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)

@@ -216,7 +216,7 @@ pub struct GrabConfig {
     /// “太近了、先后退”的面积阈值,须大于 grab_area;相等时每次抓取起手都会
     /// 先退再复判(退到带内才盲转),实际抓取距离由复判而不是盲退时长决定。
     pub grab_area_max: f32,
-    /// Target width at 640 pixels. Zero keeps area-only pickup.
+    /// Target width at 640 pixels, with a +/- 12 px tolerance. Zero keeps area-only pickup.
     pub settled_width_px: i32,
     /// 抓取前盲转微调的次数(补偿爪子偏心); 0 = 跳过盲转(配合 grab_offset_px 闭环对准)。
     pub grab_offset_px: i32,
@@ -596,6 +596,8 @@ impl Default for MotorFileConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct Config {
+    /// Opt-in continuous recovery for the offline P2 competition profile.
+    pub race_recovery: bool,
     pub chassis: ChassisConfig,
     pub grab: GrabConfig,
     pub arm: ArmConfig,
@@ -747,6 +749,10 @@ pub enum Strategy {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default)]
 pub struct PlannerConfig {
+    /// Guard all loaded motion, including HSV-only final approach.
+    pub carry_guard: bool,
+    /// Separate permission for short, encoder-checked P3 waypoint steps.
+    pub carry_detour: bool,
     pub discount: f32,
     pub bearing_lock: bool,
     pub contact_loop: bool,
@@ -769,6 +775,8 @@ pub struct PlannerConfig {
 impl Default for PlannerConfig {
     fn default() -> Self {
         Self {
+            carry_guard: false,
+            carry_detour: false,
             ball_strategy: Strategy::Nearest,
             discount: 0.95,
             bearing_lock: false,
@@ -880,6 +888,36 @@ impl Config {
         let map = self.world_map;
         let [min_x, min_y, max_x, max_y] = self.planner.arena_bounds_mm;
         self.camera.valid()
+            && (!self.planner.carry_guard
+                || (self.mapping()
+                    && self.navigation.scan_speed > 0
+                    && self.navigation.max_scan_ms > 0
+                    && !self.chassis.latest_frame
+                    && self.dual_bucket()
+                    && self.chassis.multi_ball
+                    && self.grab.settled_pickup
+                    && self.planner.smart_exit
+                    && self.bucket.deposit_backoff_dist_mm > self.planner.exit_straight_mm
+                    && self.bucket.deposit_backoff_ms > 0
+                    && map.ball_confirm_frames >= 3
+                    && map.bucket_confirm_frames >= 3
+                    && self.bucket.transport_verify_ms > 0
+                    && self.bucket.stop_confirm_timeout_ms > 0
+                    && (45..=85).contains(&self.bucket.approach_speed)
+                    && (24..=42).contains(&self.bucket.search_speed)
+                    && self.bucket.predictive_approach
+                    && (50..=300).contains(&self.chassis.brake_lookahead_ms)
+                    && self.planner.clearance_mm >= 180_f32.max(self.chassis.wheel_base_mm * 0.5)
+                    && map.transport_ball_interval == 1))
+            && (!self.planner.carry_detour
+                || (self.planner.carry_guard
+                    && self.planner.tangent_avoidance
+                    && (if self.planner.arena_bounds_mm == [0.; 4] {
+                        map.assist_only && !map.observe_only && !self.chassis.latest_frame
+                    } else {
+                        self.localization.calibrated && self.camera.calibrated
+                    })
+                    && self.motor.min_speed <= 22))
             && (!self.bucket.predictive_approach
                 || (0.01..=0.23).contains(&self.bucket.cruise_end_area))
             && (!self.dual_bucket()
@@ -1039,6 +1077,13 @@ pub fn checked(path: &Path) -> Result<Config, String> {
     if cfg.dual_bucket() && !cfg.assist() {
         return Err("dual_red_buckets requires two red HSV buckets and assisted global planning for balls and buckets".into());
     }
+    if cfg.race_recovery && (!cfg.dual_bucket() || !cfg.chassis.multi_ball
+        || cfg.bucket.stop_after_deposit || cfg.planner.carry_guard || !cfg.grab.settled_pickup
+        || cfg.navigation.scan_speed <= 0 || !cfg.planner.smart_exit || !cfg.arm.verify_after_close
+        || cfg.bucket.stop_confirm_timeout_ms == 0 || cfg.bucket.transport_verify_ms == 0
+        || cfg.chassis.latest_frame || cfg.chassis.stall_timeout_ms != 0) {
+        return Err("race_recovery requires P2 dual buckets, verified pickup/exit and synchronous frames".into());
+    }
     if cfg.bucket.stop_confirm_timeout_ms > 0
         && (!cfg.bucket.instant_stop_release
             || !(cfg.assist() || cfg.smart() || cfg.chassis.use_encoder_odom)
@@ -1048,7 +1093,8 @@ pub fn checked(path: &Path) -> Result<Config, String> {
     {
         return Err("invalid encoder stop confirmation parameters".into());
     }
-    if (cfg.world_map.enabled || cfg.world_map.assist_only || cfg.grab.settled_pickup || cfg.navigation.scan_speed != 0)
+    if (cfg.world_map.enabled || cfg.world_map.assist_only || cfg.grab.settled_pickup || cfg.navigation.scan_speed != 0
+        || cfg.planner.carry_guard || cfg.planner.carry_detour)
         && (!cfg.mapping() || !cfg.mapping_valid())
     {
         return Err("invalid map or localization parameters".into());
@@ -1285,7 +1331,12 @@ mod tests {
             assert!(cfg.mapping_valid(), "profile {index} failed mapping validation");
             assert!(!cfg.chassis.lock_exposure);
             assert_eq!(cfg.chassis.cam_exposure_100us, 0);
-            assert_eq!(cfg.grab.settled_width_px, 316);
+            assert!(cfg.chassis.cam_auto_wb);
+            assert!(cfg.grab.settled_pickup);
+            assert_eq!(cfg.grab.grab_offset_px, 64);
+            assert_eq!(cfg.grab.settled_width_px, 308);
+            assert_eq!(cfg.grab.grab_area, 0.38);
+            assert_eq!(cfg.grab.grab_area_max, 0.43);
             assert!(cfg.chassis.far_ball_review);
             assert_eq!(cfg.chassis.chase_speed_far, 85);
             assert_eq!(cfg.bucket.approach_speed, 85);

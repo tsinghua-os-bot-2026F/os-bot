@@ -459,6 +459,28 @@ impl<'a> Layout<'a> {
     }
 }
 
+/// Expose the same discounted continuation for every first pair, before
+/// reducing by bucket. P3 checks the actual approach and carry corridors.
+pub(crate) fn joint_costs(world: &WorldMap, pose: Pose, now: Instant, cfg: &Config) -> Vec<Choice> {
+    let layout = Layout::new(world, pose, now, cfg);
+    if layout.balls.is_empty() || layout.buckets.is_empty() {
+        return Vec::new();
+    }
+    let future = layout.continuations(pose);
+    let mut pairs = Vec::with_capacity(layout.balls.len() * layout.buckets.len());
+    for (index, ball) in layout.balls.iter().enumerate() {
+        for (slot, bucket) in layout.buckets.iter().enumerate() {
+            let leg = layout.leg(pose, Some(ball), bucket);
+            pairs.push(Choice {
+                ball: Some(ball.id),
+                bucket: bucket.id,
+                cost: leg.seconds + leg.risk + cfg.planner.discount * future[index][slot],
+            });
+        }
+    }
+    pairs
+}
+
 pub fn evaluate(
     world: &WorldMap,
     pose: Pose,
