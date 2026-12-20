@@ -619,6 +619,11 @@ fn guide_ball<'a>(
     prev_offset: &mut Option<i32>,
     cfg: &config::Config,
 ) -> (&'a [Detection], bool) {
+    if !near && far_ball::waiting_for_ball(robot, detections, cfg) {
+        robot.spatial.guidance = Guidance::Hold;
+        robot.spatial.reason = "p2_ball_review";
+        return (&[], false);
+    }
     let command = if cfg.planner.carry_guard {
         let command = p3::ball_command(robot, motor, detections, near, now, cfg);
         if matches!(command, Guidance::Rotate(_) | Guidance::Hold) {
@@ -2515,6 +2520,7 @@ pub fn run_tennis_hunter(
                     || robot.gate.ema >= cfg.grab.grab_area * 0.6
                     || robot.arm_pre_lowered_at.is_some();
                 if (near
+                    || (cfg.p2_race() && robot.track.missed < cfg.grab.lost_grace_frames)
                     || robot
                         .track
                         .last

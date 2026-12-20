@@ -848,6 +848,10 @@ impl Default for NavigationConfig {
 }
 
 impl Config {
+    pub(crate) fn p2_race(&self) -> bool {
+        self.race_recovery && !self.planner.carry_guard && self.dual_bucket()
+    }
+
     pub fn pickup_aim_px(&self, image_width: i32, area: f32) -> i32 {
         let full_at = if self.grab.settled_pickup { 0.68 } else { 1.0 };
         let fraction = (area / (self.grab.grab_area * full_at).max(0.001))

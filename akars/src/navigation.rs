@@ -350,10 +350,13 @@ impl Spatial {
             let mut count = 0;
             for (source, item) in items.iter().enumerate().take(BUCKETS) {
                 let bounds = item.bounds();
-                if let Some(mut measurement) =
-                    cfg.camera
-                        .map_measurement(Kind::Bucket, bounds, width, height, 0.95 - blurred)
-                {
+                let score = 0.95 - blurred;
+                let measured = if cfg.p2_race() {
+                    cfg.camera.p2_bucket(bounds, width, height, score)
+                } else {
+                    cfg.camera.map_measurement(Kind::Bucket, bounds, width, height, score)
+                };
+                if let Some(mut measurement) = measured {
                     measurement.error_mm += blurred * 100.;
                     batch[count] = Observation {
                         measurement,
@@ -480,8 +483,10 @@ impl Spatial {
                     continue;
                 }
                 let score = item.score * (1. - blurred);
-                let measured = if cfg.planner.carry_guard {
-                    cfg.camera.p3_ball(item.bbox,width,height,score)
+                let measured = if cfg.planner.carry_guard
+                    || (cfg.p2_race() && !input.carrying && item.bbox.w <= width as f32 * 0.10)
+                {
+                    cfg.camera.ball_with_size_fallback(item.bbox, width, height, score)
                 } else {
                     cfg.camera.map_measurement(Kind::Ball,item.bbox,width,height,score)
                 };

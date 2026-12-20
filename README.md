@@ -1,67 +1,41 @@
 # os-bot
 
-# 我们是冠军🏆
+**我们是冠军🏆**
 
-2026「AI原点杯」全国高校机器人网球抓取大赛（SG2002 + StarryOS / ChenLongOS + Rust `akars`）代码、内核补丁与全轮次优化文档仓库。
+2026「AI原点杯」全国高校机器人网球抓取大赛。小车基于 SG2002 和 StarryOS，使用 Rust 编写的 AKARS 完成找球、抓取、回桶和投放。
 
-## 仓库目录结构
+## 从哪里开始
 
-- `akars/` — SG2002 RISC-V 网球抓取主控 Rust 程序（工作流 A 运动/抓取控制、工作流 B 视觉/混合追桶、工作流 C 相机控制与零拷贝消费、TPU 异步推理、6 头原生 INT8 DFL 解码、selfcheck 自检）
-  - `akars/profiles/` — 比赛配置档：`01-safe-baseline.toml`、`02-prelim-fast.toml`、`03-finals-10ball.toml`、`race-card.toml`
-  - `akars/models/` — CV181x 模拟器全量验证通过的原生 6 头模型（`tennis384-raw.cvimodel`、`tennis320-raw.cvimodel`、`tennis512-raw.cvimodel`）及 `SHA256SUMS`
-  - `akars/scripts/` — 模型训练/导出/量化/编译、模拟器验证、交叉编译、ext4 rootfs 打包、SD 卡装配与板端切换脚本
-  - `akars/examples/` — 零堆分配热路径微基准（`round2_bench.rs` / `round3_bench.rs` / `round4_bench.rs`）
-  - `akars/tests/` — 红桶抗干扰、工作流 B 流水线及工作流 C 相机内核契约测试
-- [kernel/](kernel/README.md) — SG2002 相机 JPU 恢复实验，含固定版本源码补丁、无人值守 TF 卡测试、实车原始记录与复现命令
-- `workstream-c/` — 路线 C StarryOS 内核 & `sg200x-bsp` 独立测试卡候选交付包（**待真机六项签核，未替换根目录原厂基线 `starryos.uimg`**）
-  - `workstream-c/patches/` — 4 阶段（`phase0`/`c1`/`c2a`/`c2b`）各自相对固定上游提交（`tgoskits@88d98bd`、`sg200x-bsp@222ae7d`）的独立补丁
-  - `workstream-c/out/` — 4 阶段 FIT 内核镜像（`phase0`/`c1`/`c2a`/`c2b`）、最新 SG2002 `out/app/akars` 及完整 `SHA256SUMS`
-  - `workstream-c/verify/` — UVC/JPU 主机驱动模拟单测与 A/B 量化门槛脚本单测
-  - `workstream-c/build.sh`、`verify-fit.sh`、`check_ab.py`、`README.md` — 离线构建、FIT 验签与实车验收脚本
-- `docs/iterations/` — 各轮次深度审计、系统路线图与工作流 A/B/C 详细规格文档
-- 根目录引导与系统基线文件 — 原厂已验证基线 `starryos.uimg`、`fip.bin`、`aka-00-sg2002.dtb`、`boot_cmd.txt`、`aka-00-sg2002.zip`
+| 目录 | 内容 |
+| --- | --- |
+| [akars](akars/) | [控制逻辑](akars/src/robot.rs)、[规划与地图](akars/src/world_map.rs)、[参数](akars/profiles/)、[模型](akars/models/)和[实车标定](akars/calibration/README.md) |
+| [kernel](kernel/BUILD.md) | 板端和 QEMU 内核的构建入口、补丁、驱动验证与[相机实验](kernel/README.md) |
+| [race](race/README.md) | P2-race、P3-race 的构建、写卡、读回和恢复工具 |
+| [tools](tools/README.md) | Windows 双击入口，涵盖读写卡、网线调试、按版本上传和标定 |
+| [card-tools](card-tools/) | 共用卡工具、原厂启动文件和有线服务依赖 |
+| [docs](docs/) | [实机测试](docs/实机测试说明.md)、[有线调试](docs/有线调试说明.md)、[刷卡](docs/刷卡说明.md)、[迭代记录](docs/iterations/)和[历史方案](docs/history/) |
 
-> 注：`aka00-rootfs.img`（100 MiB）超过 GitHub 单文件 100 MB 限制，已由 `.gitignore` 排除；`workstream-c/{tgoskits,sg200x-bsp}` 上游源码整仓克隆与构建缓存亦已排除，可通过固定提交配合 `workstream-c/patches/*.patch` 与 `workstream-c/build.sh` 完整复现。
+有线版上电待机。P0 至 P3 的配置依次为 [06](akars/profiles/06-p0.toml)、[07](akars/profiles/07-p1.toml)、[08](akars/profiles/08-p2.toml)、[09](akars/profiles/09-p3.toml)。双红桶十球比赛使用 [P2 或 P3](race/README.md)。**比赛版插卡上电后会自动启动车轮和机械臂。**
 
-## 全轮次迭代文档索引
+## 本地检查
 
-| 阶段 | 规划与审计文档 | 交付与验证报告 |
-|---|---|---|
-| 系统背景 & 初始规划 | [AGENT.md](AGENT.md)、[DEVELOPMENT.md](DEVELOPMENT.md)、[RACE-PLAN.md](RACE-PLAN.md) | — |
-| Round 1（初版系统分析） | [docs/iterations/round1_optimization_plan.md](docs/iterations/round1_optimization_plan.md)（同步保留根目录 [optimization_plan.md](optimization_plan.md)） | [akars/RACE-HANDOFF.md](akars/RACE-HANDOFF.md) |
-| Round 2（底层提速与 512 混合模型） | — | [akars/RACE-ROUND2.md](akars/RACE-ROUND2.md) |
-| Round 3（原生 6 头 DFL + 异步 TPU + 里程计框架） | [docs/iterations/round2_audit_and_round3_plan.md](docs/iterations/round2_audit_and_round3_plan.md) | [akars/RACE-ROUND3.md](akars/RACE-ROUND3.md) |
-| Round 4（硬件安全修复 + 384/320 极速模型 + 二次对抗审查加固） | [docs/iterations/round3_audit_and_round4_plan.md](docs/iterations/round3_audit_and_round4_plan.md) | [akars/RACE-ROUND4.md](akars/RACE-ROUND4.md) |
-| Round 5 系统路线图（Workstream A–E） | [docs/iterations/round5_system_roadmap.md](docs/iterations/round5_system_roadmap.md) | — |
-| Workstream A（编码器闭环、并发落爪、瞬停投桶） | [docs/iterations/workstream_a_spec.md](docs/iterations/workstream_a_spec.md) | 集成于 `akars/` |
-| Workstream B（双类别融合追桶、轻量模型训练量化流水线） | [docs/iterations/workstream_b_spec.md](docs/iterations/workstream_b_spec.md) | [akars/WORKSTREAM-B.md](akars/WORKSTREAM-B.md) |
-| Workstream C（StarryOS UVC 控曝/白平衡、FID/JPU、只读 mmap） | [docs/iterations/workstream_c_spec.md](docs/iterations/workstream_c_spec.md)、[docs/iterations/sg2002_kernel_race_review.md](docs/iterations/sg2002_kernel_race_review.md) | [workstream-c/README.md](workstream-c/README.md) |
-| 相机内核 v1–v3（独立于应用轮次） | [构建和上车指南](kernel/README.md) | [实验报告](kernel/camera-board-test/README.md) · [实车对照表](kernel/camera-board-test/results/comparison.csv) |
-
-## 相机内核实验
-
-三轮 v2 实车测试共完成 3072 次正式取帧，8 次失败各耗时约 2.055 秒。v3 针对 JPU 持续缺输入加入限时等待、复位确认和一次重取，尚待实车验证。请用备用卡运行 [无人值守测试](kernel/README.md#生成无人值守测试卡)。
-
-`kernel/` 的 v3 整卡镜像运行独立取帧基准。[Workstream C](workstream-c/README.md) 使用另一组内核和 `akars selfcheck`，从 Phase 0 开始验收。两套补丁各自基于固定上游版本，分别构建、测试和归档。根目录的 `starryos.uimg` 保留原厂版本。
-
-**有线联调** 使用[有线调试说明](有线调试说明.md)。`wired-r3` 将线上 `1dc0c71` 的相机恢复、C906 DMA 映射和 JBD2 校验合入有线内核，保留 `akars` 的诊断接口和 SD 单块轮询。`14` 安装基于 R3 的 `wired-hybrid`，启用 ELF 加载优化和内置 384 模型，保留 SSH 和手动抓球，不自动预热。`12` 仍选原 `wired12`，`13` 连接小车。合并版实车性能待测。另见[刷卡与备份](刷卡说明.md)和[实机测试清单](实机测试说明.md)。
-
-从仓库根目录运行以下命令即可复算三轮数据，无需板卡或交叉工具链。
+在仓库根目录用 Linux 或 WSL Ubuntu 执行。主机检查不需要卡或小车。
 
 ```bash
-python3 kernel/camera-board-test/compare-runs.py
+git submodule update --init --recursive
+(cd akars && cargo +stable test --locked --tests -- --test-threads=1)
+(cd akars/models && sha256sum -c SHA256SUMS)
+python3 -IB akars/scripts/check_p01.py
+python3 -IB -m unittest discover -s kernel/verify -p 'test_ab.py'
 ```
 
-## 快速克隆与测试
+地图与相机工具测试还需要 Python 3.11 或更新版本、NumPy 和 OpenCV。安装好依赖后运行 `python3 -B -m unittest discover -s akars/tests -p 'test_*.py'`。
 
-```bash
-git clone --recursive https://github.com/tsinghua-os-bot-2026F/os-bot.git
-cd os-bot/akars
-cargo test --locked
-cargo run --release --locked --example round4_bench
+## 重建与本地数据
 
-# 校验路线 C 补丁、镜像与应用哈希
-cd ../workstream-c
-sha256sum -c out/SHA256SUMS
-python3 -B -m unittest discover -s verify -p test_ab.py
-```
+仓库保留源代码、模型、标定样本和必要的板级输入。编译目录、内核镜像、卡分区和发布包都由本机生成。首次重建请先看[内核构建说明](kernel/BUILD.md)和[比赛版说明](race/README.md)。
+
+- 比赛打包和有线整分区重建需要原车 100 MiB 离线根分区。用 WSL 环境变量 `AKA00_ROOTFS` 指向已有文件，或放到 `card-tools/local/aka00-rootfs.img`。脚本会核对固定摘要，普通读卡快照可能与此基线不同。
+- 应用输出在 `akars/target/`，有线内核在 `kernel/out/`，比赛版在 `race/build/`、`race/release/` 和 `race/release-p3/`。工具链、SDK 子模块和 WSL 用户目录下的缓存独立管理。
+- 本机卡快照和日志在 `card-tools/local/`，比赛读回在 `race/readback/`，实测数据在 `akars/calibration/`。备份路径由 [backup-dir.example.txt](card-tools/backup-dir.example.txt) 对应的本地配置指定。卡备份可能包含主机密钥，请勿提交。
+- 历史方案沿用测试时的命令、路径和摘要。复现当前版本请使用上表中的入口。

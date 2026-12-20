@@ -12,3 +12,4 @@
 /camera-board-test/*.partial
 /camera-board-test/*.zip
 /camera-board-test/records/
+/out/

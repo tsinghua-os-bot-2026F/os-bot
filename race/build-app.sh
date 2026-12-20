@@ -13,7 +13,15 @@ esac
 export CARGO_NET_OFFLINE=true AKARS_CACHE_SDK=1
 export AKARS_BUILD_ROUTE_BENCH=0 AKARS_BUILD_REPLAY_TESTS=0
 bash akars/scripts/race-cross.sh
-# Use the selected profile each time, with a race-only top-level switch.
-{ echo 'race_recovery = true'; cat "akars/profiles/$profile.toml"; } > "$AKARS_OUTPUT_DIR/$name.toml"
+# Apply the P2 competition overrides without changing the wired profile.
+if [[ ${AKA_RACE_MODE:-p2} == p2 ]]; then
+    {
+        echo 'race_recovery = true'
+        sed -e 's/^held_tighten_deg = 2.0$/held_tighten_deg = 2.5/' \
+            -e 's/^min_area_fullres = 1000$/min_area_fullres = 400/' "akars/profiles/$profile.toml"
+    } > "$AKARS_OUTPUT_DIR/$name.toml"
+else
+    { echo 'race_recovery = true'; cat "akars/profiles/$profile.toml"; } > "$AKARS_OUTPUT_DIR/$name.toml"
+fi
 cd "$AKARS_OUTPUT_DIR"
 sha256sum akars $name.toml > SHA256SUMS

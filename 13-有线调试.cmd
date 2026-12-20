@@ -1,9 +1,0 @@
-@echo off
-setlocal
-chcp 65001 >nul
-set "check="
-if /i "%~1"=="-CheckOnly" set "check=-CheckOnly"
-"%ProgramFiles%\PowerShell\7\pwsh.exe" -NoLogo -NoProfile -File "%~dp0card-tools\Wired.ps1" %check%
-set "result=%errorlevel%"
-if not defined check pause
-exit /b %result%

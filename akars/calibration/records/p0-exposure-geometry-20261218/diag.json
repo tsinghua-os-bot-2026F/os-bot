@@ -1,0 +1,18 @@
+{
+  "frames_ok": 911,
+  "sum_uvc_us": 11963996,
+  "sum_jpu_us": 1019938,
+  "sum_copy_us": 421776,
+  "last_uvc_us": 35114,
+  "last_jpu_us": 1150,
+  "last_copy_us": 498,
+  "invalid_frames": 0,
+  "uvc_recoveries": 0,
+  "jpu_resets": 0,
+  "last_wait_uframes": 29,
+  "ctrl_flags": 0,
+  "cur_exposure_100us": 0,
+  "uptime": "6229.71 6229.00",
+  "active_model": "tennis384-raw.cvimodel",
+  "source": "GET_DIAG ioctl 7, cumulative, after P0 sessions; no GET_FRAME or change of controls"
+}

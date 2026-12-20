@@ -13,7 +13,7 @@ from variant import MARKER, MODE, script
 from card import clean_copy, prepare, readback, restore
 from package import BUILD, HERE, RELEASE, ROOT, digest, require, stage, tools, validate
 
-sys.path.insert(0, str(ROOT / "workstream-c/verify"))
+sys.path.insert(0, str(ROOT / "kernel/verify"))
 from hybrid_qemu import put
 from storage_qemu import debugfs
 

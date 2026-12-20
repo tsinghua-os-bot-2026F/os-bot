@@ -55,8 +55,8 @@ def main():
     print(prompt + "确认周围无人、网线留有余量、可从安全位置断电。")
     if input("准备好并启动本轮请输入 RUN：").strip() != "RUN":
         return
-    folder = ROOT / "card-logs" / (time.strftime("perception-field-%Y%m%d-%H%M%S-") + mode)
-    folder.mkdir()
+    folder = ROOT / "card-tools/local/logs" / (time.strftime("perception-field-%Y%m%d-%H%M%S-") + mode)
+    folder.mkdir(parents=True)
     stage = remote("umask 077; mktemp -d /tmp/perf-field-XXXXXX", capture_output=True, text=True, check=True).stdout.strip()
     if not re.fullmatch(r"/tmp/perf-field-[a-zA-Z0-9]+", stage):
         raise ValueError("unexpected staging path")

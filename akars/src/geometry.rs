@@ -164,9 +164,9 @@ impl CameraGeometry {
         })
     }
 
-    /// Size-only cue for P3 when one pixel near the horizon moves the
+    /// Size-only cue when one pixel near the horizon moves the
     /// ground intersection by hundreds of mm. Never range a truncated ball.
-    pub(crate) fn p3_ball(&self,b:Box2d,w:i32,h:i32,score:f32)->Option<Measurement>{
+    pub(crate) fn ball_with_size_fallback(&self,b:Box2d,w:i32,h:i32,score:f32)->Option<Measurement>{
         match self.map_measurement_reason(Kind::Ball,b,w,h,score) {
             Ok(m)=>Some(m),
             Err("horizon"|"ground_width_disagreement")=>{
@@ -183,6 +183,52 @@ impl CameraGeometry {
             }
             Err(_)=>None,
         }
+    }
+
+    /// The P2 camera is just 40 mm above the floor. At 4 m, a bucket's
+    /// foot is only five pixels below the horizon. Use the known diameter
+    /// when that intersection is unstable, with a larger range uncertainty.
+    pub(crate) fn p2_bucket(
+        &self,
+        bounds: Box2d,
+        width: i32,
+        height: i32,
+        score: f32,
+    ) -> Option<Measurement> {
+        match self.map_measurement_reason(Kind::Bucket, bounds, width, height, score) {
+            Ok(measurement) => return Some(measurement),
+            Err("horizon" | "ground_width_disagreement" | "out_of_range") => {}
+            Err(_) => return None,
+        }
+        if bounds.y - bounds.h * 0.5 <= 1. || self.calibrated {
+            return None;
+        }
+        let sx = self.image_width / width as f32;
+        let sy = self.image_height / height as f32;
+        let depth = self.fx * self.bucket_diameter_mm / (bounds.w * sx);
+        let expected_height = self.fy * self.bucket_height_mm / depth;
+        let bottom = (bounds.y + bounds.h * 0.5) * sy;
+        let ground_y = self.cy + self.fy * self.height_mm / depth;
+        let local = Point {
+            forward: depth,
+            left: (self.cx - bounds.x * sx) * depth / self.fx,
+        };
+        let range = local.distance(Point::default());
+        if !(1600.0..=4200.).contains(&range)
+            || !(0.65..=1.4).contains(&(bounds.h * sy / expected_height))
+            || (bottom - ground_y).abs() > 10.
+        {
+            return None;
+        }
+        let camera = Pose {
+            position: Point { forward: self.forward_mm, left: self.left_mm },
+            heading: self.yaw_deg.to_radians(),
+        };
+        Some(Measurement {
+            local: camera.project(local),
+            error_mm: 40. + 0.10 * range,
+            confidence: score.min(0.75),
+        })
     }
 
     pub fn map_measurement(

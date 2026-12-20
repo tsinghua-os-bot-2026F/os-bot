@@ -447,7 +447,7 @@ impl WorldMap {
                     (obs.width * range / (item.last_width * item.last_range).max(1.)).max(0.001);
                 // Depth noise is anisotropic near the horizon. Extend only
                 // along a tightly matched ray, still using one-to-one assignment.
-                let same_ray = cfg.planner.carry_guard
+                let same_ray = (cfg.planner.carry_guard || cfg.p2_race())
                     && kind == Kind::Ball
                     && item.state != State::Cooldown
                     && range.min(expected) > 500.
@@ -501,7 +501,11 @@ impl WorldMap {
                     )
                 {
                     item.missed_count = item.missed_count.saturating_add(1);
-                    if item.missed_count >= 6 {
+                    let keep_track = cfg.p2_race()
+                        && kind == Kind::Ball
+                        && item.state == State::Approaching
+                        && i32::from(item.missed_count) <= cfg.grab.lost_grace_frames;
+                    if item.missed_count >= 6 && !keep_track {
                         item.state = State::Lost;
                         item.cooldown_until = None;
                         item.anchor = None;

@@ -13,6 +13,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 APP = ROOT / 'akars'
+BOOT_INPUTS = ROOT / 'card-tools/boot'
+BASE_SHA = '3cbff0279a1a6bb3a1999dbdeabc44885ebe51a5c8b928d24d1b71e5193b798d'
 MIB = 1024 * 1024
 BOOT = ('starryos.uimg', 'starryos.uimg.orig', 'aka-00-sg2002.dtb', 'boot_cmd.txt', 'fip.bin')
 VENDOR_FIP = '5346919fba5e9ce3fff3b18e1f4246214b8a343bd90833646e2719323577e934'
@@ -56,6 +58,17 @@ def require(ok, message):
 def digest(path):
     with path.open('rb') as source:
         return hashlib.file_digest(source, 'sha256').hexdigest()
+
+
+def local_dir():
+    return ROOT / 'card-tools/local'
+
+
+def verified_base():
+    source = Path(os.environ.get('AKA00_ROOTFS') or local_dir() / 'aka00-rootfs.img').expanduser()
+    require(source.is_file(), f'缺少离线根分区 {source}。请设置 AKA00_ROOTFS 指向原有 100 MiB 底板。预期 SHA-256 {BASE_SHA}')
+    require(digest(source) == BASE_SHA, f'离线根分区不匹配。预期 SHA-256 {BASE_SHA}')
+    return source
 
 
 def copy(source, dest):
@@ -268,19 +281,19 @@ def archive_local(source, dest):
 
 def publish(staged, job):
     previous = staged / 'rollback'
-    targets = [Path(name) for name in (*BOOT, 'boot.sd', 'aka00-rootfs.img', 'card-root', 'card-boot')]
-    targets += [Path('card-logs') / name for name in (*LOGS.values(), 'akars.log')]
+    targets = [Path(name) for name in ('aka00-rootfs.img', 'root', 'boot')]
+    targets += [Path('logs') / name for name in (*LOGS.values(), 'akars.log')]
     archive = job / 'local-before'
     archive.mkdir()
     for relative in targets:
-        dest = ROOT / relative
+        dest = local_dir() / relative
         require(dest.resolve() == dest, f'目标不能是符号链接 {dest}')
         if dest.exists():
             archive_local(dest, archive / relative)
     moved, installed = [], []
     try:
         for relative in targets:
-            dest = ROOT / relative
+            dest = local_dir() / relative
             require(not dest.is_symlink(), f'目标不能是符号链接：{dest}')
             if dest.exists():
                 old = previous / relative
@@ -294,24 +307,22 @@ def publish(staged, job):
                 installed.append(relative)
     except BaseException:
         for relative in reversed(installed):
-            (ROOT / relative).rename(staged / relative)
+            (local_dir() / relative).rename(staged / relative)
         for relative in reversed(moved):
-            (previous / relative).rename(ROOT / relative)
+            (previous / relative).rename(local_dir() / relative)
         raise
 
 
 def pull(fat, rootfs, image, job, staged):
-    boot_files(fat, staged / 'card-boot')
-    for source in (staged / 'card-boot').iterdir():
-        copy(source, staged / source.name)
+    boot_files(fat, staged / 'boot')
     copy(rootfs, staged / 'aka00-rootfs.img')
-    tree = staged / 'card-root'
+    tree = staged / 'root'
     baseline = {}
     for name in EDITABLE:
         if extract(image, name, tree / name):
             baseline[name] = digest(tree / name)
     (tree / 'original.json').write_text(json.dumps(baseline, indent=2) + '\n')
-    shutil.copytree(job / 'logs', staged / 'card-logs')
+    shutil.copytree(job / 'logs', staged / 'logs')
     publish(staged, job)
 
 
@@ -345,9 +356,9 @@ def replace_files(image, changes, work):
 
 
 def snapshot(work, old):
-    tree = ROOT / 'card-root'
+    tree = local_dir() / 'root'
     manifest = tree / 'original.json'
-    require(manifest.is_file(), '请先运行 01-卡到OS，获得可编辑的 card-root 副本。')
+    require(manifest.is_file(), '请先运行 01-卡到OS，获得可编辑的 card-tools/local/root 副本。')
     baseline = json.loads(manifest.read_text())
     require(baseline.keys() <= EDITABLE.keys() and 'root/akars' in baseline, '读卡清单无效，请重新读卡。')
     changes = {}
@@ -356,7 +367,7 @@ def snapshot(work, old):
         require(path.is_file(), f'缺少 {path}；不支持通过删除文件来删卡上内容。')
         if digest(path) != original:
             changes[name] = path
-    source = ROOT / 'aka00-rootfs.img'
+    source = local_dir() / 'aka00-rootfs.img'
     if not changes and digest(source) == digest(old):
         return old
     image = work / 'snapshot.img'
@@ -366,7 +377,7 @@ def snapshot(work, old):
     for name, path in changes.items():
         current = work / 'current'
         require(extract(image, name, current), f'镜像缺少 /{name}')
-        require(digest(current) in (baseline[name], digest(path)), f'镜像和 card-root 同时改动了 /{name}，请先合并。')
+        require(digest(current) in (baseline[name], digest(path)), f'镜像和 card-tools/local/root 同时改动了 /{name}，请先合并。')
     replace_files(image, changes, work)
     return image
 
@@ -378,17 +389,17 @@ def build(work):
     env.setdefault('AKARS_TOOLCHAIN_DIR', str(Path.home() / '.cache/Xuantie-900-gcc-linux-6.6.36-musl64-x86_64-V3.4.0'))
     env['AKARS_OUTPUT_DIR'] = str(work / 'build')
     env['CARGO_NET_OFFLINE'] = 'true'
-    for script in ('race-cross.sh', 'round4-rootfs.sh'):
+    for script in ('race-cross.sh', 'build-rootfs.sh'):
         run('bash', f'scripts/{script}', cwd=APP, env=env)
-    image = work / 'build/aka00-round4-p2.ext4'
-    local = APP / Path(MODEL).name
+    image = work / 'build/aka00-offline.ext4'
+    local = APP / 'models' / Path(MODEL).name
     if local.is_file() and extract(image, MODEL, work / 'model') and digest(local) != digest(work / 'model'):
         replace_files(image, {MODEL: local}, work)
     return image
 
 
 def remove_factory_ap(image, work):
-    stock = ROOT / 'aka00-rootfs.orig.img'
+    stock = Path(os.environ.get('AKA00_FACTORY_ROOTFS') or local_dir() / 'aka00-rootfs.orig.img').expanduser()
     commands = []
     for filename in FACTORY_AP:
         name = 'root/AKA-00/' + filename
@@ -396,7 +407,7 @@ def remove_factory_ap(image, work):
             continue
         if not commands:
             require(stock.is_file() and digest(stock) == '3ae3b80bbebc60388f6ac5fbe9651722036b6b3f7b2c609948dbab172b196026',
-                    '缺少原厂对照镜像，无法确认旧热点组件。')
+                    '需要原厂对照镜像来确认旧热点组件。请设置 AKA00_FACTORY_ROOTFS 或提供 card-tools/local/aka00-rootfs.orig.img。')
         require(extract(stock, name, work / 'factory-file') and extract(image, name, work / 'legacy-file')
                 and digest(work / 'factory-file') == digest(work / 'legacy-file'),
                 f'/{name} 已定制，保留原始备份并停止自动清理。')
@@ -451,10 +462,10 @@ def vendor_boot(work, kernel, tree, *, wired=False):
     return fit
 
 
-def update_boot(fat, work, kernel=ROOT / 'starryos.uimg', boot_dir=ROOT, *, wired=False):
+def update_boot(fat, work, kernel, boot_dir, *, wired=False):
     original = work / 'boot-before'
     boot_files(fat, original)
-    run('bash', ROOT / 'workstream-c/verify-fit.sh', kernel)
+    run('bash', ROOT / 'kernel/verify-fit.sh', kernel)
     payload = kernel.read_bytes()
     markers = (b'AKA00-Debug', b'aka00_wifi_boot', b'SDIO1 HW init', b'wlan0 device registered')
     require(not any(marker in payload for marker in markers), '拒绝写入带热点功能的内核')
@@ -524,7 +535,8 @@ def stage(mode, job):
             with tempfile.TemporaryDirectory(prefix='.card-pull-', dir=ROOT) as staging:
                 pull(fat, baseline if cleaned == readable else cleaned, cleaned, job, Path(staging))
             return
-        update_boot(fat, work)
+        boot = local_dir() / 'boot'
+        update_boot(fat, work, boot / 'starryos.uimg', boot)
         image = build(work) if mode == 'build' else snapshot(work, baseline)
         if image != old:
             check_root(image)
@@ -570,6 +582,10 @@ def main():
         commands += ('mdel', 'fsck.fat', 'mkimage', 'dumpimage', 'fdtget')
     for tool in commands:
         require(shutil.which(tool), f'WSL Ubuntu 缺少 {tool}，请参照刷卡说明准备工具。')
+    if mode == 'check':
+        inputs = [local_dir() / 'aka00-rootfs.img', *(local_dir() / 'boot' / n for n in BOOT if not n.endswith('.orig'))]
+        for path in inputs:
+            require(path.is_file(), f'缺少 {path}，请先用 01 读取本车离线卡。')
     store = backup_store()
     if mode not in ('check', 'check-pull'):
         stage(mode, backup_job(store, stamp))

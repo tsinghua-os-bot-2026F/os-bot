@@ -17,7 +17,6 @@ from wired import environment, TREE_SHA
 sys.path.insert(0, str(HERE))
 from variant import BUILD, MARKER, MODE, P3, PROFILE, RELEASE, VARIANT, script
 MODEL = "tennis384-raw.cvimodel"
-BASE = "3cbff0279a1a6bb3a1999dbdeabc44885ebe51a5c8b928d24d1b71e5193b798d"
 BOOT = ("starryos.uimg", "boot.sd", "fip.bin", "aka-00-sg2002.dtb", "boot_cmd.txt")
 FILES = (*BOOT, "rootfs.img", "akars", "akars.toml", "race.json")
 
@@ -33,10 +32,13 @@ def tools(read_only=False):
 
 def validate_config(path):
     config = tomllib.loads(path.read_text())
-    profile = tomllib.loads((ROOT / "akars/profiles" / PROFILE).read_text())
     race_recovery = config.pop("race_recovery", None)
+    profile = tomllib.loads((ROOT / "akars/profiles" / PROFILE).read_text())
+    if not P3:
+        profile["arm"]["held_tighten_deg"] = 2.5
+        profile["bucket"]["min_area_fullres"] = 400
     require(race_recovery is True and config == profile,
-            f"比赛 {MODE} 配置必须与当前 {PROFILE} 完全一致")
+            f"比赛 {MODE} 配置必须匹配当前 {PROFILE} 及受控比赛参数")
     config["race_recovery"] = race_recovery
     require(config.get("race_recovery") is True and config["chassis"]["multi_ball"]
             and not config["bucket"].get("stop_after_deposit", False) and config["bucket"]["chase_bucket"]
@@ -51,8 +53,8 @@ def validate_config(path):
 
 
 def check_kernel(kernel):
-    run("bash", ROOT / "workstream-c/verify-fit.sh", kernel)
-    run(sys.executable, "-IB", ROOT / "workstream-c/verify/check_hybrid.py", kernel)
+    run("bash", ROOT / "kernel/verify-fit.sh", kernel)
+    run(sys.executable, "-IB", ROOT / "kernel/verify/check_hybrid.py", kernel)
     data = kernel.read_bytes()
     for token in (f"AKA00 RACE {MODE}".encode(), b"mode=poll-single", b"SDHCI FIFO timeout",
                   b"cvi-camera jpu-v3-", script("init.sh").encode()):
@@ -91,9 +93,8 @@ def check_rootfs(image, package):
 
 def package_rootfs(package, work):
     rootfs = package / "rootfs.img"
-    source = ROOT / "aka00-rootfs.img"
-    require(digest(source) == BASE, "本地离线根分区已变化，请先核对基线")
-    copy(source, rootfs)
+    copy(stage.verified_base(), rootfs)
+    require(digest(rootfs) == stage.BASE_SHA, "复制期间离线根分区已变化")
     run("e2fsck", "-fn", rootfs)
     stage.verify_offline(rootfs)
     (work / "save.sh").write_text(script("save.sh"))
@@ -129,13 +130,20 @@ def validate(package=RELEASE):
         for token in (b"[p3-race] court origin lost", b"[p3-race] retry bucket=",
                       b"goal_and_clear_sweep", b"[p3-race] verified short exit"):
             require(token in binary, f"P3-race 程序未包含恢复逻辑 {token!r}")
+    else:
+        binary = (package / "akars").read_bytes()
+        require(b"initial left turn complete" not in binary and b"p2_ball_review" in binary,
+                "P2-race 程序与当前远球复检版本不匹配")
     meta = json.loads((package / "race.json").read_text())
     require(meta["mode"] == MODE and meta["ball_goal"] == 10 and meta["timeout_s"] is None,
             "比赛任务或时限与启动脚本不符")
+    require(meta.get("startup_turn_deg") == 0.0
+            and meta.get("held_tighten_deg") == (2.0 if P3 else 2.5),
+            "比赛起步转角或持球收紧量不匹配")
     require(meta["sha256"] == {name: digest(package / name) for name in (*BOOT, "akars", "akars.toml")},
             "比赛卡版本记录与实际文件不一致")
     check_kernel(package / "starryos.uimg")
-    run(sys.executable, "-IB", ROOT / "workstream-c/verify/check_vector_elf.py",
+    run(sys.executable, "-IB", ROOT / "kernel/verify/check_vector_elf.py",
         package / "starryos.uimg", package / "akars")
     with tempfile.TemporaryDirectory() as directory:
         fit = stage.vendor_boot(Path(directory), package / "starryos.uimg",
@@ -161,7 +169,7 @@ def build():
         work = Path(directory)
         package = work / "release"
         for name in BOOT[2:]:
-            copy(ROOT / name, package / name)
+            copy(stage.BOOT_INPUTS / name, package / name)
         copy(kernel, package / "starryos.uimg")
         copy(stage.vendor_boot(work, kernel, package / "aka-00-sg2002.dtb"), package / "boot.sd")
         for source, name in (("akars", "akars"), (f"{VARIANT}-race.toml", "akars.toml")):
@@ -169,6 +177,8 @@ def build():
             require(digest(package / name) == expected[source], f"{MODE} 应用与配置校验失败 {source}")
         metadata = {"mode": MODE, "frame_delay_ms": 59, "timeout_s": None,
                     "application": "rebuilt", "ball_goal": 10,
+                    "startup_turn_deg": 0.0,
+                    "held_tighten_deg": 2.0 if P3 else 2.5,
                     "sha256": {name: digest(package / name) for name in (*BOOT, "akars", "akars.toml")}}
         (package / "race.json").write_text(json.dumps(metadata, indent=2) + "\n")
         package_rootfs(package, work)
@@ -183,4 +193,12 @@ def build():
 
 
 if __name__ == "__main__":
-    build()
+    if sys.argv[1:] == ["--check-base"]:
+        try:
+            print("离线根分区校验通过", stage.verified_base())
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
+    elif len(sys.argv) == 1:
+        build()
+    else:
+        raise SystemExit("usage: package.py [--check-base]")

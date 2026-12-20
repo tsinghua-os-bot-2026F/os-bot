@@ -1,5 +1,7 @@
 # akars
 
+当前比赛项目从[仓库主页](../README.md)进入。配置在 [profiles](profiles/)，模型与转换说明在 [models](models/README.md)，按版本运行见[实机说明](../docs/实机测试说明.md)。[P0～P2](RACE-P0-P1.md)、[P3](RACE-P3.md) 和[标定数据](calibration/README.md)记录了实车参数与验证过程。下文介绍应用本身。
+
 Rust rewrite entry point for AKA-00 hardware control on SG2002.
 
 Implemented scope:

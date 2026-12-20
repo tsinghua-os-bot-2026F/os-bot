@@ -111,4 +111,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--offline", action="store_true", help="never download missing archives")
     parser.add_argument("--cache", type=Path, default=ROOT / ".build-tools")
-    prepare(parser.parse_args())
+    parser.add_argument("--source", choices=("tgoskits", "sg200x-bsp"),
+                        help="print the verified upstream archive path for the board build")
+    args = parser.parse_args()
+    if args.source:
+        url, filename, digest = SOURCES[args.source][:3]
+        print(archive(args.cache, url, filename, digest, args.offline).resolve())
+    else:
+        prepare(args)

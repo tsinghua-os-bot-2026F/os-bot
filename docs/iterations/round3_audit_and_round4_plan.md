@@ -15,25 +15,25 @@
 > 以下 4 项在离线 mock 单测中不会暴露（因为 `Motor::mock()` / `Arm::mock()` 跳过真实 UART 和硬件对齐），但在真实 SG2002 + ESP32 + ZP10S 硬件上会直接导致丢指令、甩头、桶口误倒车或启动报错。
 
 1. **P0-1：`TCIOFLUSH` 摧毁刚写入 UART TX FIFO 的电机与舵机指令**
-   - **位置**：[serial.rs](file:///c:/Users/HP/Desktop/os/akars/src/serial.rs#L92-L98)、[motor.rs](file:///c:/Users/HP/Desktop/os/akars/src/motor.rs#L124)、[arm.rs](file:///c:/Users/HP/Desktop/os/akars/src/arm.rs#L191)、[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L602-L622)
+   - **位置**：[serial.rs](../../akars/src/serial.rs#L92-L98)、[motor.rs](../../akars/src/motor.rs#L124)、[arm.rs](../../akars/src/arm.rs#L191)、[robot.rs](../../akars/src/robot.rs#L602-L622)
    - **根因**：Round 3 取消了 `cmd_set_speeds()` 与 `send_angles_batch()` 的 `tcdrain()`（16B @ 115200 baud 需约 1.39 ms 走完物理线）。但在追桶阶段，`robot.rs:602` 下发 `motor.drive()` 后仅隔 ~10 µs 就在 `robot.rs:622` 调用 `motor.read_encoder()` → `port.flush()` → **`tcflush(fd, TCIOFLUSH)` 同时清空了 RX 和 TX FIFO**，直接把尚未发出的 `CMD_SET_SPEED` / `CMD_BRAKE` 截断丢弃！`arm.read_pulse()` 同理可能截断刚发的舵机包。
    - **后果**：开启 `use_encoder_odom = true` 后，追桶期间每隔一帧的转向/刹车指令会被硬件静默吃掉。
 
 2. **P0-2：`pre_braking` 与 `turn_inplace_area` 破坏连续 PD，导致居中预刹瞬间突变为 ±30 原地甩头**
-   - **位置**：[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L1423-L1473)、[02-prelim-fast.toml](file:///c:/Users/HP/Desktop/os/akars/profiles/02-prelim-fast.toml#L25-L39)
+   - **位置**：[robot.rs](../../akars/src/robot.rs#L1423-L1473)、[02-prelim-fast.toml](../../akars/profiles/02-prelim-fast.toml#L25-L39)
    - **根因**：
      - 在 `02-prelim-fast.toml` 中 `center_margin = 35`（近处约 39 px）而 `lane_break_px = 14`。当球已 `centered == true`（例如 `offset = 25 px`）且前瞻触发 `pre_braking = true` 时，`servo_step` 收到 `engaged = true`，直接跳过 PD 分支落入离散 `advance_steer_phase`，因 `25 > 14` **反而发起一次 ±30 PWM 的原地甩头脉冲，而不是刹车**！
      - 同样，即使未预刹，球面积一跨过 `turn_inplace_area = 0.24`，控制律也会从丝滑连续 PD 断崖式切回离散 ±30 脉冲 + 70 ms 静置，近端剧烈顿挫。
 
 3. **P0-3：桶口静止确认误触发堵转脱困 + `Backoff` 结束未刷新 `fresh_after` + 编码器无熔断**
-   - **位置**：[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L538-L546)、[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L621-L636)、[motor.rs](file:///c:/Users/HP/Desktop/os/akars/src/motor.rs#L126)
+   - **位置**：[robot.rs](../../akars/src/robot.rs#L538-L546)、[robot.rs](../../akars/src/robot.rs#L621-L636)、[motor.rs](../../akars/src/motor.rs#L126)
    - **根因**：
      - `BucketPhase::Find` 看到桶确认期间与 `Approaching` 桶口对准确认期间都会主动下发 `motor.standby()` / `motor.brake()`，但 `robot.rs:624` 仅按阶段名判 `moving = matches!(phase, Find | Approaching)`，导致主动刹停被误判为堵转，**在桶口直接触发 250 ms 倒车 + 250 ms 甩头**！
      - 放球尾部 `BucketPhase::Backoff` 走纯定时分支结束（`robot.rs:541`）后未执行 `fresh_after = Instant::now()`，回追球首帧可能吃到倒车途中的陈旧帧。
      - `motor.read_encoder()` 超时高达 35 ms 且无连续失败熔断，若固件偶发无应答会把 30 FPS 直接腰斩至 15 FPS。
 
 4. **P0-4：板端启动接口不一致 + `tpu.rs` 缺少步长/对齐守卫 + 死代码**
-   - **位置**：[main.rs](file:///c:/Users/HP/Desktop/os/akars/src/main.rs#L95)、[main.rs](file:///c:/Users/HP/Desktop/os/akars/src/main.rs#L574)、[tpu.rs](file:///c:/Users/HP/Desktop/os/akars/src/tpu.rs#L358-L399)、[tpu.rs](file:///c:/Users/HP/Desktop/os/akars/src/tpu.rs#L605-L669)、[camera.rs](file:///c:/Users/HP/Desktop/os/akars/src/camera.rs#L116)
+   - **位置**：[main.rs](../../akars/src/main.rs#L95)、[main.rs](../../akars/src/main.rs#L574)、[tpu.rs](../../akars/src/tpu.rs#L358-L399)、[tpu.rs](../../akars/src/tpu.rs#L605-L669)、[camera.rs](../../akars/src/camera.rs#L116)
    - **根因**：
      - 实车 `/etc/init.d/chenlongos-akars` 启动格式是 `./akars <model> --motor /dev/ttyS1 --arm /dev/ttyS2`（无 `hunt` 子命令），而 `RACE-ROUND3.md` 写了 `akars hunt ...` 会直接报参数错误；且 `Cli::default()` 仍默认 `--motor /dev/ttyS3`（硬件实际为 `/dev/ttyS1`）。
      - `tpu.rs` 未校验 `input_tensor.aligned` 行步长与输出张量 `count == n*c*h*w`，编译非 128 对齐宽度模型（如 `320×192`）时会静默错位；`AsyncForward` 缺少 `Drop` 守卫（异常路径泄漏未等待 TPU 任务）。
@@ -56,13 +56,13 @@
    - **核心洞察**：`tennis.onnx` 的 P2(stride 4) 头在 `320×192` 上输出 **`80×48` 网格**，横向分辨率等价于标准 `640×384` YOLOv8 的 P3(stride 8)！因此在 160 cm 远球上置信度仍高达 **0.803**，同时 MACs 骤降到 **`512×288` 的 42%（`v4` 的 20%）**，且 `640×360 → 320×180`（上下补 6 px 黑边得 `320×192`）是**精确 2:1 整数盒式降采样**（SWAR 零乘法），彻底锁定 **满帧 30.0 FPS + <15 ms 端到端延迟**！
 
 6. **P1-2：`pre_lower` 预降机械臂实际省下 0 ms，且空合未做防复错后退**
-   - [robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L1380-L1389) 虽提前将臂降到 70% 位置，但进入 `GrabPhase::Turn` 后（[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L1828-L1834)）仍调用完整 `arm.lower()`（420 ms）并等待完整 `grab_settle_pre_close_ms`（480 ms），**净节省时间为 0 ms**！
+   - [robot.rs](../../akars/src/robot.rs#L1380-L1389) 虽提前将臂降到 70% 位置，但进入 `GrabPhase::Turn` 后（[robot.rs](../../akars/src/robot.rs#L1828-L1834)）仍调用完整 `arm.lower()`（420 ms）并等待完整 `grab_settle_pre_close_ms`（480 ms），**净节省时间为 0 ms**！
    - 闭爪早检（`verify_after_close`）发现空合时仅原地张爪回追，车仍在同一死角坐标，极易连续抓空。
 
 7. **P1-3：桶口自适应死区过大（±96 px 易掉桶外）+ 找桶首见滑行 + 双重刹车 + 高光空洞撞桶**
-   - [bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L1095-L1101)：近桶 `w = 580` 时 `r.w / 6 = 96 px`（占全屏 15%），可能导致球落在桶沿外。
-   - [bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L952)：`Find` 阶段首见桶用 `motor.standby()` 滑行，高速找桶（42 PWM）会滑过头丢目标。
-   - [bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L1031-L1039)：`Approaching` 先等 `confirm_frames.max(2)` 帧刹车，随后再启 `Braking { brake_ms }`，重复刹车白浪费 70–100 ms。
+   - [bucket.rs](../../akars/src/bucket.rs#L1095-L1101)：近桶 `w = 580` 时 `r.w / 6 = 96 px`（占全屏 15%），可能导致球落在桶沿外。
+   - [bucket.rs](../../akars/src/bucket.rs#L952)：`Find` 阶段首见桶用 `motor.standby()` 滑行，高速找桶（42 PWM）会滑过头丢目标。
+   - [bucket.rs](../../akars/src/bucket.rs#L1031-L1039)：`Approaching` 先等 `confirm_frames.max(2)` 帧刹车，随后再启 `Braking { brake_ms }`，重复刹车白浪费 70–100 ms。
    - 强光下红/蓝桶高光处掉饱和度产生空洞，仅看前景像素比 `area_ratio` 容易迟迟不到 0.90 而顶翻桶。
 
 8. **P1-4：异步 TPU 未与帧采集/预处理流水化 + 4 处残留热路径堆分配 + 编码器尚未闭环用于制动与多球记忆**
@@ -147,7 +147,7 @@
 
 ### 工作流 R4-5：决赛 10 球空间智能（`ArenaMap` 世界坐标多球地图）
 
-- 在 [odometry.rs](file:///c:/Users/HP/Desktop/os/akars/src/odometry.rs) 中新增零分配 `Copy` 结构体 `ArenaMap`（固定 12 槽，每个槽保存 `(x_mm, y_mm, seen_at, confidence)`，`RobotState` 依然保持 `Copy`！）：
+- 在 [odometry.rs](../../akars/src/odometry.rs) 中新增零分配 `Copy` 结构体 `ArenaMap`（固定 12 槽，每个槽保存 `(x_mm, y_mm, seen_at, confidence)`，`RobotState` 依然保持 `Copy`！）：
   1. **顺手建图**：追球期间每帧将视野中**所有**通过置信度阈值的非当前目标球投影到世界坐标并刷新 `ArenaMap`（TTL 15 s，200 mm 内合并更新）。
   2. **抓完删点**：成功抓取某球后从 `ArenaMap` 移除该坐标附近记录。
   3. **投桶后秒切下一球**：放球倒车完成后，查询 `arena_map.nearest_ball_turn_hint(&odom, now)` —— 直接朝记忆中最近的一颗未抓球方向高速旋转，**无需盲转 180°–360°**，10 球决赛预计再省 **10–15 秒**！
@@ -157,7 +157,7 @@
 
 ### 工作流 R4-6：现场一键自检标定工具与板端一键切档
 
-1. **新增 `akars selfcheck` 子命令**（[main.rs](file:///c:/Users/HP/Desktop/os/akars/src/main.rs)）
+1. **新增 `akars selfcheck` 子命令**（[main.rs](../../akars/src/main.rs)）
    - 5 秒内依次自动验证并输出可读报告：
      1. 相机分辨率 + 30 帧真实 FPS / P95 抖动；
      2. 指定 `.cvimodel` 的输入/输出格式、对齐状态 + 20 帧真实 TPU `pre/fwd/post` P50/P95 耗时；

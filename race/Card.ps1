@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('read','write','restore')][string]$Action,
     [ValidateSet("p2","p3")][string]$Variant = "p2",
+    [string]$WriteConfirmation,
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -38,7 +39,9 @@ try {
     $store = Get-CardBackupStore
     Invoke-RaceStage "check-$Action"
     if ($CheckOnly) { Write-Host "比赛版 $Action 本地预检通过，未访问物理磁盘。"; return }
-    if ([Console]::IsInputRedirected) { throw '请直接双击脚本并手动确认，不接受重定向输入。' }
+    if ([Console]::IsInputRedirected -and !$WriteConfirmation) {
+        throw '请直接双击脚本并手动确认，或传入与磁盘号和 P2-race 版本匹配的写卡确认串。'
+    }
     $card = Get-RobotCard
     Write-Host "目标磁盘 $($card.Number)  $($card.Name)  $($card.Drive) BOOT  $($card.Size) 字节"
     if ($Action -ne 'read' -and $card.ReadOnly) { throw '卡被写保护。' }
@@ -79,7 +82,17 @@ try {
         Write-Host "待写入 SHA-256 为 $readyHash"
         Write-Host "将覆盖磁盘 $($card.Number) $($card.Drive) 的启动文件和根分区。首次上电架空车轮，避开机械臂。" -ForegroundColor Yellow
         $token = "WRITE $($card.Number)"
-        if ((Read-Host "输入 $token 才写卡，其他输入取消") -cne $token) { Write-Host '已取消，卡未写入。'; return }
+        if ($Action -eq 'write' -and $Variant -eq 'p2') {
+            $token = "WRITE $($card.Number) P2-RACE"
+            $confirmation = if ($WriteConfirmation) { $WriteConfirmation } else {
+                Read-Host "输入 $token 确认磁盘号与比赛版本，其他输入取消"
+            }
+            if ($confirmation -cne $token) {
+                throw '确认串不匹配，未写卡。'
+            }
+        } elseif ((Read-Host "输入 $token 才写卡，其他输入取消") -cne $token) {
+            Write-Host '已取消，卡未写入。'; return
+        }
         Invoke-RaceDevice 'Write'
         Write-Host '写卡完成，回读校验通过。'
         if ($Action -eq 'write') { Write-Host "如需恢复本次写入前的系统，请保留备份编号 $stamp。" }

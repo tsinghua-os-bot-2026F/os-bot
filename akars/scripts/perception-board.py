@@ -50,8 +50,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 11))
     parser.add_argument("--modes", choices=MODES, nargs="+", default=["sync", "latest"])
     args = parser.parse_args()
-    folder = ROOT / "card-logs" / time.strftime("perception-%Y%m%d-%H%M%S")
-    folder.mkdir()
+    folder = ROOT / "card-tools/local/logs" / time.strftime("perception-%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True)
     print(folder, flush=True)
     remote = ssh("mktemp -d /tmp/perception-XXXXXX")
     if not re.fullmatch(r"/tmp/perception-[a-zA-Z0-9]+", remote):

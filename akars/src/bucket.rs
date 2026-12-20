@@ -3006,13 +3006,23 @@ mod tests {
         planar: PlanarFormat,
         rects: &[(usize, usize, usize, usize)],
     ) -> Vec<u8> {
+        synthetic_rgb(w, h, planar, rects, TEST_BUCKET_RGB)
+    }
+
+    fn synthetic_rgb(
+        w: usize,
+        h: usize,
+        planar: PlanarFormat,
+        rects: &[(usize, usize, usize, usize)],
+        rgb: (u8, u8, u8),
+    ) -> Vec<u8> {
         let y_size = w * h;
         let c_size = match planar {
             PlanarFormat::I420 => w * h / 4,
             PlanarFormat::I422 => w * h / 2,
         };
         let mut f = vec![128u8; y_size + c_size * 2];
-        let (ry, ru, rv) = rgb_to_yuv601(TEST_BUCKET_RGB.0, TEST_BUCKET_RGB.1, TEST_BUCKET_RGB.2);
+        let (ry, ru, rv) = rgb_to_yuv601(rgb.0, rgb.1, rgb.2);
         for &(x, y, rw, rh) in rects {
             assert!(
                 x % 2 == 0 && y % 2 == 0 && rw % 2 == 0 && rh % 2 == 0,
@@ -3043,6 +3053,58 @@ mod tests {
             }
         }
         f
+    }
+
+    #[test]
+    fn p2_small_red_buckets_map_on_opposite_sides_only_after_confirmation() {
+        use crate::detector::Box2d;
+        use crate::frame_feed::Stamp;
+        use crate::geometry::{Kind, Point};
+        use crate::navigation::{Sightings, Spatial};
+        let mut cfg: config::Config = toml::from_str(include_str!("../profiles/08-p2.toml")).unwrap();
+        cfg.race_recovery = true;
+        // Two 40x40 silhouettes with 400 and 448 red pixels after glare,
+        // plus a solid 360-pixel distractor. Both feet are near the horizon.
+        let pixels = synthetic_rgb(640, 360, PlanarFormat::I422, &[
+            (200, 150, 40, 6), (200, 156, 4, 34), (204, 156, 2, 12),
+            (416, 150, 40, 8), (416, 158, 4, 32), (300, 160, 18, 20),
+        ], (240, 10, 10));
+        let frame = FrameView { pixels: &pixels, width: 640, height: 360, planar: PlanarFormat::I422 };
+        let mut vision = BucketVision::default();
+        let mut buckets = Vec::new();
+        vision.detect_all(frame, &cfg.bucket, &mut buckets);
+        assert!(buckets.is_empty());
+        cfg.bucket.min_area_fullres = 400;
+        vision.detect_all(frame, &cfg.bucket, &mut buckets);
+        assert_eq!(buckets.len(), 2);
+        let mut spatial = Spatial::default();
+        let t = Instant::now();
+        spatial.encoder((0, 0), t, false, &cfg);
+        spatial.encoder((0, 0), t + Duration::from_millis(50), false, &cfg);
+        for sequence in 1..=3 {
+            let now = t + Duration::from_millis(50 * (sequence + 1));
+            spatial.encoder((0, 0), now, false, &cfg);
+            spatial.observe(Sightings {
+                stamp: Stamp { sequence, requested: now, delivered: now },
+                frame, balls: None, buckets: Some(&buckets), ball_conf: 0.5, carrying: true,
+            }, now, &cfg);
+            let landmarks: Vec<_> = spatial.world.objects()
+                .filter(|it| it.kind == Kind::Bucket && it.eligible(now, &cfg)).collect();
+            if sequence < 3 {
+                assert!(landmarks.is_empty());
+            } else {
+                assert_eq!(landmarks.len(), 2);
+                assert!(landmarks[0].position.left * landmarks[1].position.left < 0.);
+                for it in landmarks {
+                    assert!((3900.0..=4200.).contains(&it.position.distance(Point::default())));
+                    assert!(it.confidence < 0.8);
+                }
+            }
+        }
+        let b = buckets[0].bounds();
+        for bad in [Box2d { x: 18., ..b }, Box2d { y: 92., ..b }, Box2d { w: 20., ..b }] {
+            assert!(cfg.camera.p2_bucket(bad, 640, 360, 0.95).is_none());
+        }
     }
 
     // ── 颜色判据 ──────────────────────────────────────────────────────────

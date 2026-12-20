@@ -1,0 +1,513 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -701,6 +701,7 @@ dependencies = [
+  "sdhci-host",
+  "sdio-host-cv1800",
+  "sdmmc-protocol",
++ "sg200x-bsp",
+  "simple-ahci",
+  "some-serial",
+  "spin",
+diff --git a/drivers/ax-driver/Cargo.toml b/drivers/ax-driver/Cargo.toml
+index 39f208b..2844b50 100644
+--- a/drivers/ax-driver/Cargo.toml
++++ b/drivers/ax-driver/Cargo.toml
+@@ -44,6 +44,7 @@ cvsd = [
+     "sdmmc-protocol/rdif",
+ ]
+ fxmac = ["net", "dep:ax-alloc", "dep:ax-crate-interface", "dep:fxmac_rs"]
++cvitek-eth = ["net", "dep:sg200x-bsp", "sg200x-bsp/ethernet", "sg200x-bsp/c906"]
+ intel-net = ["net", "pci", "dep:eth-intel"]
+ realtek-rtl8125 = ["net", "pci", "dep:realtek-rtl8125"]
+ aic8800-wifi = [
+@@ -192,6 +193,7 @@ sdhci-host = { workspace = true, optional = true }
+ sdhci-cv1800 = { workspace = true, optional = true }
+ sdio-host = { workspace = true, optional = true }
+ sdmmc-protocol = { workspace = true, default-features = false, optional = true }
++sg200x-bsp = { workspace = true, optional = true }
+ starfive-jh7110-dwmmc = { workspace = true, optional = true }
+ simple-ahci = { workspace = true, optional = true }
+ some-serial = { workspace = true, optional = true }
+diff --git a/drivers/ax-driver/src/net/mod.rs b/drivers/ax-driver/src/net/mod.rs
+index d607d71..a592c2d 100644
+--- a/drivers/ax-driver/src/net/mod.rs
++++ b/drivers/ax-driver/src/net/mod.rs
+@@ -2,6 +2,8 @@ mod binding;
+ 
+ #[cfg(feature = "aic8800-wifi")]
+ pub mod aic8800;
++#[cfg(feature = "cvitek-eth")]
++pub mod cvitek;
+ #[cfg(feature = "fxmac")]
+ pub mod fxmac;
+ #[cfg(feature = "intel-net")]
+diff --git a/net/ax-net/Cargo.toml b/net/ax-net/Cargo.toml
+index bf82227..65ca31b 100644
+--- a/net/ax-net/Cargo.toml
++++ b/net/ax-net/Cargo.toml
+@@ -8,6 +8,7 @@ description = "Unified network stack for TGOSKits (ArceOS, StarryOS, Axvisor)"
+ license.workspace = true
+ 
+ [features]
++direct-ethernet = []
+ vsock = ["dep:rdif-vsock"]
+ 
+ [dependencies]
+diff --git a/net/ax-net/src/dhcp_server.rs b/net/ax-net/src/dhcp_server.rs
+index c790228..7a7cb51 100644
+--- a/net/ax-net/src/dhcp_server.rs
++++ b/net/ax-net/src/dhcp_server.rs
+@@ -168,7 +168,7 @@ impl DhcpServer {
+             client_ip: Ipv4Address::UNSPECIFIED,
+             your_ip: self.client_ip,
+             server_ip: self.server_ip,
+-            router: Some(self.server_ip),
++            router: (!cfg!(feature = "direct-ethernet")).then_some(self.server_ip),
+             subnet_mask: Some(self.subnet_mask),
+             relay_agent_ip: Ipv4Address::UNSPECIFIED,
+             broadcast: true,
+@@ -215,3 +215,27 @@ impl DhcpServer {
+         buffer
+     }
+ }
++
++#[cfg(all(test, feature = "direct-ethernet"))]
++#[test]
++fn direct_ethernet_replies_keep_the_hosts_default_route_and_dns() {
++    let server = DhcpServer::new(
++        1,
++        InterfaceId::new(2),
++        Ipv4Address::new(192, 168, 50, 1),
++        Ipv4Address::new(192, 168, 50, 2),
++        Ipv4Address::new(255, 255, 255, 0),
++    );
++    let peer = EthernetAddress([2, 0, 0, 0, 0, 2]);
++    for kind in [DhcpMessageType::Offer, DhcpMessageType::Ack] {
++        let packet = server.build_reply(peer, 42, kind);
++        let reply = parse_dhcp_packet(&packet).unwrap();
++        assert_eq!(reply.message_type, kind);
++        assert_eq!(reply.client_hardware_address, peer);
++        assert_eq!(reply.your_ip, server.client_ip);
++        assert_eq!(reply.subnet_mask, Some(server.subnet_mask));
++        assert_eq!(reply.server_identifier, Some(server.server_ip));
++        assert_eq!(reply.router, None);
++        assert!(reply.dns_servers.is_empty());
++    }
++}
+diff --git a/net/ax-net/src/router.rs b/net/ax-net/src/router.rs
+index f5c5bb6..6460838 100644
+--- a/net/ax-net/src/router.rs
++++ b/net/ax-net/src/router.rs
+@@ -74,7 +74,11 @@ use crate::{
+ };
+ 
+ const DEVICE_RX_WORKER_BATCH: usize = 16;
+-const DEVICE_RX_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(10);
++const DEVICE_RX_IDLE_POLL_INTERVAL: Duration = if cfg!(feature = "direct-ethernet") {
++    Duration::from_millis(2)
++} else {
++    Duration::from_millis(10)
++};
+ 
+ /// Per-interface cumulative RX/TX byte and packet counters.
+ ///
+diff --git a/net/ax-net/src/tcp.rs b/net/ax-net/src/tcp.rs
+index ad17f99..e08fd53 100644
+--- a/net/ax-net/src/tcp.rs
++++ b/net/ax-net/src/tcp.rs
+@@ -575,6 +575,7 @@ impl SocketOps for TcpSocket {
+     fn send(&self, mut src: impl Read + IoBuf, options: SendOptions) -> AxResult<usize> {
+         // SAFETY: `self.handle` should be initialized in a connected socket.
+         let extra_nb = options.flags.contains(crate::SendFlags::DONTWAIT);
++        let nonblocking = self.general.nonblocking() || extra_nb;
+         let target_len = src.remaining();
+         if target_len == 0 {
+             return Ok(0);
+@@ -602,7 +603,7 @@ impl SocketOps for TcpSocket {
+             if step.as_ref().is_ok_and(|sent| *sent > 0) {
+                 request_poll();
+             }
+-            finish_tcp_send_step(&mut total_sent, target_len, extra_nb, step)
++            finish_tcp_send_step(&mut total_sent, target_len, nonblocking, step)
+         });
+         if result.is_ok() {
+             request_poll();
+diff --git a/os/StarryOS/kernel/Cargo.toml b/os/StarryOS/kernel/Cargo.toml
+index 1681e0d..c9ec0ec 100644
+--- a/os/StarryOS/kernel/Cargo.toml
++++ b/os/StarryOS/kernel/Cargo.toml
+@@ -14,6 +14,7 @@ repository.workspace = true
+ license.workspace = true
+ 
+ [features]
++aka00-wired = ["ax-driver/cvitek-eth", "ax-runtime/aka00-wired"]
+ default = ["dynamic_debug"]
+ dev-log = []
+ ext4 = ["ax-fs-ng/ext4"]
+diff --git a/os/StarryOS/kernel/src/pseudofs/proc.rs b/os/StarryOS/kernel/src/pseudofs/proc.rs
+index ce76d46..5528ab2 100644
+--- a/os/StarryOS/kernel/src/pseudofs/proc.rs
++++ b/os/StarryOS/kernel/src/pseudofs/proc.rs
+@@ -1439,6 +1439,11 @@ fn builder(fs: Arc<SimpleFs>) -> DirMaker {
+         "cpuinfo",
+         SimpleFile::new_regular(fs.clone(), || Ok(render_cpuinfo())),
+     );
++    #[cfg(feature = "aka00-wired")]
++    root.add(
++        "aka00_eth",
++        SimpleFile::new_regular(fs.clone(), || Ok(ax_driver::net::cvitek::diagnostics())),
++    );
+     root.add(
+         "uptime",
+         SimpleFile::new_regular(fs.clone(), || {
+diff --git a/os/arceos/modules/axruntime/Cargo.toml b/os/arceos/modules/axruntime/Cargo.toml
+index a225273..e99f76d 100644
+--- a/os/arceos/modules/axruntime/Cargo.toml
++++ b/os/arceos/modules/axruntime/Cargo.toml
+@@ -69,6 +69,7 @@ aic8800-wifi = [
+   "dep:aic8800",
+   "dep:sdhci-cv1800",
+ ]
++aka00-wired = ["net", "ax-net/direct-ethernet"]
+ vsock = ["net", "ax-net/vsock", "ax-driver/vsock"]
+ 
+ [dependencies]
+diff --git a/os/arceos/modules/axruntime/src/devices.rs b/os/arceos/modules/axruntime/src/devices.rs
+index 165d250..441b013 100644
+--- a/os/arceos/modules/axruntime/src/devices.rs
++++ b/os/arceos/modules/axruntime/src/devices.rs
+@@ -102,7 +102,28 @@ pub(crate) fn init_net() {
+     register_unix_namespace();
+     let config = parse_network_config();
+     let (nics, wireless) = collect_net_devices();
++    #[cfg(feature = "aka00-wired")]
++    let (nics, direct) = {
++        let mut nics = nics;
++        let direct = (nics.len() == 1 && wireless.is_empty()).then(|| nics.remove(0));
++        (nics, direct)
++    };
+     ax_net::init_network(nics, config);
++    #[cfg(feature = "aka00-wired")]
++    if let Some(driver) = direct {
++        ax_net::register_device_with_config(
++            driver,
++            ax_net::NetConfig {
++                name: "eth0".into(),
++                ip: [192, 168, 50, 1],
++                prefix_len: 24,
++                dhcp_server_client_ip: Some([192, 168, 50, 2]),
++                dedicated_poll: false,
++            },
++        );
++    } else {
++        warn!("[wired12] expected one wired NIC, skipping direct link");
++    }
+     register_wireless_devices(wireless);
+ }
+ 
+diff --git a/drivers/ax-driver/src/net/cvitek.rs b/drivers/ax-driver/src/net/cvitek.rs
+new file mode 100644
+index 0000000..646ed31
+--- /dev/null
++++ b/drivers/ax-driver/src/net/cvitek.rs
+@@ -0,0 +1,284 @@
++use alloc::{boxed::Box, collections::VecDeque, sync::Arc};
++use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++use ax_kspin::SpinNoIrq;
++use rd_net::{DmaBuffer, Event, IRxQueue, ITxQueue, NetError, QueueConfig};
++use rdrive::{DriverGeneric, probe::OnProbeError, register::ProbeFdt};
++use sg200x_bsp::{
++    ethernet::{CvitekEthNic, EthError},
++    soc::{CLKGEN_BASE, ETH_BASE, RSTC_BASE},
++};
++
++use crate::net::PlatformDeviceNet;
++
++const NAME: &str = "cvitek-eth";
++const LINK_INTERVAL_NS: u64 = 250_000_000;
++static LINK: AtomicUsize = AtomicUsize::new(0);
++static MAC: AtomicUsize = AtomicUsize::new(0);
++static DMA_STATUS: AtomicUsize = AtomicUsize::new(0);
++static RX: AtomicUsize = AtomicUsize::new(0);
++static TX: AtomicUsize = AtomicUsize::new(0);
++static RETRIES: AtomicUsize = AtomicUsize::new(0);
++static ERRORS: AtomicUsize = AtomicUsize::new(0);
++static POLLS: AtomicUsize = AtomicUsize::new(0);
++static STATE: AtomicUsize = AtomicUsize::new(0);
++
++pub fn diagnostics() -> alloc::string::String {
++    let state = match STATE.load(Relaxed) {
++        0 => "no-probe",
++        1 => "init-failed",
++        2 => "registered",
++        3 => "mdio-timeout",
++        4 => "invalid-phy",
++        5 => "dma-address",
++        6 => "dma-reset-timeout",
++        7 => "tx-flush-timeout",
++        8 => "invalid-mmio",
++        _ => "unknown",
++    };
++    alloc::format!(
++        "wired12 eth0 state={state} mac={:012x} link_mbps={} dma_status={:#010x} polls={} rx={} \
++         tx={} busy={} errors={}\n",
++        MAC.load(Relaxed),
++        LINK.load(Relaxed),
++        DMA_STATUS.load(Relaxed),
++        POLLS.load(Relaxed),
++        RX.load(Relaxed),
++        TX.load(Relaxed),
++        RETRIES.load(Relaxed),
++        ERRORS.load(Relaxed),
++    )
++}
++
++crate::model_register!(
++    name: "SG2002 DWMAC wired12",
++    level: ProbeLevel::PostKernel,
++    priority: ProbePriority::DEFAULT,
++    probe_kinds: &[ProbeKind::Fdt {
++        compatibles: &["cvitek,ethernet"],
++        on_probe: probe_fdt,
++    }],
++);
++
++fn physical(address: usize) -> usize {
++    axklib::mem::virt_to_phys(axklib::VirtAddr::from_usize(address)).as_usize()
++}
++
++fn map(address: usize, size: usize) -> Result<usize, OnProbeError> {
++    Ok(crate::mmio::iomap(address, size)?.as_ptr() as usize)
++}
++
++fn probe_fdt(probe: ProbeFdt<'_>) -> Result<(), OnProbeError> {
++    STATE.store(8, Relaxed);
++    let (info, platform) = probe.into_parts();
++    let reg = info
++        .node
++        .regs()
++        .into_iter()
++        .next()
++        .ok_or_else(|| OnProbeError::other(alloc::format!("{NAME}: missing MMIO")))?;
++    if reg.address != ETH_BASE as u64 || reg.size.unwrap_or(0) < 0x2000 {
++        return Err(OnProbeError::other(alloc::format!("{NAME}: invalid MMIO")));
++    }
++    let base = map(ETH_BASE, 0x2000)?;
++    let clock = map(CLKGEN_BASE, 0x1000)?;
++    let reset = map(RSTC_BASE, 0x1000)?;
++    STATE.store(1, Relaxed);
++    let result = unsafe { CvitekEthNic::init_mapped(base, clock, reset, physical) };
++    let nic = match result {
++        Ok(nic) => nic,
++        Err(error) => {
++            STATE.store(
++                match error {
++                    EthError::MdioTimeout => 3,
++                    EthError::InvalidPhy => 4,
++                    EthError::BadParam => 5,
++                    EthError::DmaResetTimeout => 6,
++                    EthError::TxFlushTimeout => 7,
++                    _ => 1,
++                },
++                Relaxed,
++            );
++            log::error!("[wired12] {NAME} initialization failed: {error:?}");
++            return Ok(());
++        }
++    };
++    let mac = nic.mac_address();
++    MAC.store(
++        mac.into_iter()
++            .fold(0, |value, byte| (value << 8) | usize::from(byte)),
++        Relaxed,
++    );
++    let hardware = Arc::new(SpinNoIrq::new(nic));
++    platform.register_net(
++        NAME,
++        Wired {
++            mac,
++            tx: Some(Tx {
++                hardware: hardware.clone(),
++                done: VecDeque::with_capacity(CvitekEthNic::TX_QUEUE_SIZE),
++            }),
++            rx: Some(Rx {
++                hardware,
++                buffers: VecDeque::with_capacity(CvitekEthNic::RX_QUEUE_SIZE),
++                next_link: 0,
++            }),
++        },
++    );
++    STATE.store(2, Relaxed);
++    log::info!("[wired12] eth0 registered mac={mac:02x?} mode=poll");
++    Ok(())
++}
++
++type Hardware = Arc<SpinNoIrq<CvitekEthNic>>;
++
++struct Wired {
++    mac: [u8; 6],
++    tx: Option<Tx>,
++    rx: Option<Rx>,
++}
++
++impl DriverGeneric for Wired {
++    fn name(&self) -> &str {
++        NAME
++    }
++}
++
++impl rd_net::Interface for Wired {
++    fn mac_address(&self) -> [u8; 6] {
++        self.mac
++    }
++    fn create_tx_queue(&mut self) -> Option<Box<dyn ITxQueue>> {
++        Some(Box::new(self.tx.take()?))
++    }
++    fn create_rx_queue(&mut self) -> Option<Box<dyn IRxQueue>> {
++        Some(Box::new(self.rx.take()?))
++    }
++    fn enable_irq(&mut self) {}
++    fn disable_irq(&mut self) {}
++    fn is_irq_enabled(&self) -> bool {
++        false
++    }
++    fn handle_irq(&mut self) -> Event {
++        Event::none()
++    }
++}
++
++fn config(ring_size: usize) -> QueueConfig {
++    QueueConfig {
++        dma_mask: u32::MAX.into(),
++        align: 64,
++        buf_size: 2048,
++        ring_size,
++    }
++}
++
++struct Tx {
++    hardware: Hardware,
++    done: VecDeque<u64>,
++}
++
++impl ITxQueue for Tx {
++    fn id(&self) -> usize {
++        0
++    }
++    fn config(&self) -> QueueConfig {
++        config(CvitekEthNic::TX_QUEUE_SIZE)
++    }
++    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), NetError> {
++        if !(14..=CvitekEthNic::MAX_FRAME_LEN).contains(&buffer.len) {
++            return Err(NetError::NotSupported);
++        }
++        if self.done.len() >= CvitekEthNic::TX_QUEUE_SIZE {
++            return Err(NetError::Retry);
++        }
++        let packet = unsafe { core::slice::from_raw_parts(buffer.virt.as_ptr(), buffer.len) };
++        match self.hardware.lock().transmit(packet) {
++            Ok(()) => {
++                self.done.push_back(buffer.bus_addr);
++                TX.fetch_add(1, Relaxed);
++                Ok(())
++            }
++            Err(EthError::Again) => {
++                RETRIES.fetch_add(1, Relaxed);
++                Err(NetError::Retry)
++            }
++            Err(_) => {
++                ERRORS.fetch_add(1, Relaxed);
++                Err(NetError::LinkDown)
++            }
++        }
++    }
++    fn reclaim(&mut self) -> Option<u64> {
++        self.done.pop_front()
++    }
++}
++
++struct RxBuffer {
++    address: usize,
++    bus: u64,
++    capacity: usize,
++}
++
++struct Rx {
++    hardware: Hardware,
++    buffers: VecDeque<RxBuffer>,
++    next_link: u64,
++}
++
++impl IRxQueue for Rx {
++    fn id(&self) -> usize {
++        0
++    }
++    fn config(&self) -> QueueConfig {
++        config(CvitekEthNic::RX_QUEUE_SIZE)
++    }
++    fn submit(&mut self, buffer: DmaBuffer) -> Result<(), NetError> {
++        if self.buffers.len() >= CvitekEthNic::RX_QUEUE_SIZE {
++            return Err(NetError::Retry);
++        }
++        self.buffers.push_back(RxBuffer {
++            address: buffer.virt.as_ptr() as usize,
++            bus: buffer.bus_addr,
++            capacity: buffer.len,
++        });
++        Ok(())
++    }
++    fn reclaim(&mut self) -> Option<(u64, usize)> {
++        let target = self.buffers.front()?;
++        let mut nic = self.hardware.lock();
++        let now = axklib::time::monotonic_nanos();
++        POLLS.fetch_add(1, Relaxed);
++        if now >= self.next_link {
++            self.next_link = now.saturating_add(LINK_INTERVAL_NS);
++            DMA_STATUS.store(nic.dma_status() as usize, Relaxed);
++            let speed = match nic.refresh_link() {
++                Ok(mode) => {
++                    STATE.store(2, Relaxed);
++                    mode.map_or(0, |(fast, _)| if fast { 100 } else { 10 })
++                }
++                Err(error) => {
++                    STATE.store(if error == EthError::InvalidPhy { 4 } else { 3 }, Relaxed);
++                    ERRORS.fetch_add(1, Relaxed);
++                    0
++                }
++            };
++            LINK.store(speed, Relaxed);
++        }
++        let token = nic.receive().ok()?;
++        let length = token.len();
++        if length > target.capacity {
++            ERRORS.fetch_add(1, Relaxed);
++            return None;
++        }
++        unsafe {
++            core::ptr::copy_nonoverlapping(
++                token.frame().as_ptr(),
++                target.address as *mut u8,
++                length,
++            );
++        }
++        RX.fetch_add(1, Relaxed);
++        Some((self.buffers.pop_front()?.bus, length))
++    }
++}
+diff --git a/os/StarryOS/configs/board/aka-00-sg2002-wired.toml b/os/StarryOS/configs/board/aka-00-sg2002-wired.toml
+new file mode 100644
+index 0000000..ce51ad5
+--- /dev/null
++++ b/os/StarryOS/configs/board/aka-00-sg2002-wired.toml
+@@ -0,0 +1,9 @@
++features = [
++  "starry-kernel/sg2002",
++  "axplat-dyn/thead-mae",
++  "ax-driver/cvsd",
++  "ax-driver/serial",
++  "starry-kernel/aka00-wired",
++]
++log = "Info"
++target = "riscv64gc-unknown-none-elf"

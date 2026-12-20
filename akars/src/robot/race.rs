@@ -112,13 +112,20 @@ impl Progress {
     }
 
     // Wheels may spin freely against a wall. An approaching target must grow.
-    fn spinning(&mut self, now: Instant, area: Option<f32>) -> bool {
+    fn spinning(&mut self, now: Instant, area: Option<f32>, p2: bool) -> bool {
         let Some(area) = area.filter(|a| a.is_finite() && *a > 0.) else {
             self.approach = None;
             return false;
         };
         let (start, initial) = *self.approach.get_or_insert((now, area));
-        if area > initial * 1.10 + 0.0004 {
+        // 0.0004 is 92 pixels at 640x360, nearly the entire area of a
+        // distant 10 px ball. Scale that margin down for small P2 targets.
+        let margin = if p2 {
+            (initial * 0.03).min(0.0004)
+        } else {
+            0.0004
+        };
+        if area > initial * 1.10 + margin {
             self.approach = Some((now, area));
             return false;
         }
@@ -219,7 +226,7 @@ impl Progress {
         } else {
             Some(robot.area_ratio)
         };
-        if self.spinning(now, area.filter(|_| pwm.0 > 0 && pwm.1 > 0)) {
+        if self.spinning(now, area.filter(|_| pwm.0 > 0 && pwm.1 > 0), cfg.p2_race()) {
             return Some("no_visual_progress");
         }
         None
@@ -1135,6 +1142,146 @@ mod tests {
     }
 
     #[test]
+    fn small_ball_growth_counts_as_progress_but_a_frozen_box_still_times_out() {
+        let mut progress = Progress::default();
+        let t = Instant::now();
+        let area = |w: f32| Some(w * w / (640. * 360.));
+        assert!(!progress.spinning(t, area(12.), true));
+        assert!(!progress.spinning(t + Duration::from_millis(960), area(14.), true));
+        assert!(progress.spinning(t + Duration::from_millis(1920), area(14.), true));
+    }
+
+    #[test]
+    fn p2_brakes_on_dropout_then_reacquires_the_same_map_target() {
+        use crate::bucket::FrameView;
+        use crate::camera::PlanarFormat;
+        use crate::detector::{Box2d, Detection};
+        use crate::navigation::Sightings;
+        let cfg = profile();
+        config::with_test_config(cfg, || {
+            let mut robot = RobotState {
+                ball_conf: 0.5,
+                ..Default::default()
+            };
+            let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+            let t = Instant::now();
+            let ball = Detection {
+                bbox: Box2d {
+                    x: 329.,
+                    y: 194.,
+                    w: 18.,
+                    h: 18.,
+                },
+                score: 0.88,
+                ..Default::default()
+            };
+            let other = Detection {
+                bbox: Box2d {
+                    x: 530.,
+                    ..ball.bbox
+                },
+                ..ball
+            };
+            let mut lock = None;
+            robot.spatial.encoder((0, 0), t, false, &cfg);
+            robot
+                .spatial
+                .encoder((0, 0), t + Duration::from_millis(50), false, &cfg);
+            for seq in 1..=13 {
+                let now = t + Duration::from_millis(50 * (seq + 1));
+                robot.spatial.encoder((0, 0), now, false, &cfg);
+                let detections: &[Detection] = match seq {
+                    5..=10 => &[],
+                    11..=12 => &[other],
+                    13 => &[other, ball],
+                    _ => &[ball],
+                };
+                robot.spatial.observe(
+                    Sightings {
+                        stamp: Stamp {
+                            sequence: seq,
+                            requested: now,
+                            delivered: now,
+                        },
+                        frame: FrameView {
+                            pixels: &[],
+                            width: 640,
+                            height: 360,
+                            planar: PlanarFormat::I422,
+                        },
+                        balls: Some(detections),
+                        buckets: Some(&[]),
+                        ball_conf: 0.5,
+                        carrying: false,
+                    },
+                    now,
+                    &cfg,
+                );
+                let (chosen, guided) = super::super::guide_ball(
+                    &mut robot, &mut motor, &mut arm, detections, 640, 360, false, now, &mut None,
+                    &cfg,
+                );
+                assert!(!guided);
+                super::super::handle_at(
+                    chosen,
+                    (640, 360),
+                    None,
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    now,
+                );
+                if seq == 4 {
+                    lock = robot.spatial.plan.locked;
+                    assert!(lock.is_some());
+                    motor.drive(50, 50);
+                } else if (5..=12).contains(&seq) {
+                    assert_eq!(robot.spatial.reason, "p2_ball_review");
+                    assert_eq!(robot.track.missed, seq as i32 - 4);
+                    assert!(!motor.is_commanding_motion() && !robot.scan.active());
+                    assert!(robot.track.last.is_some());
+                }
+            }
+            assert_eq!(robot.spatial.plan.locked, lock);
+            assert_eq!(robot.track.missed, 0);
+            assert_eq!(robot.track.last.unwrap().x, ball.bbox.x);
+            assert!(!robot.scan.active());
+
+            // If the ball really disappears the brake must give way to
+            // ordinary bounded search, even without a current map target.
+            robot.spatial.world.reset_coordinates();
+            robot.spatial.plan.clear();
+            for seq in 14..=22 {
+                let now = t + Duration::from_millis(50 * (seq + 1));
+                robot.spatial.encoder((0, 0), now, false, &cfg);
+                let (chosen, guided) = super::super::guide_ball(
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    &[],
+                    640,
+                    360,
+                    false,
+                    now,
+                    &mut None,
+                    &cfg,
+                );
+                assert!(!guided);
+                super::super::handle_at(
+                    chosen,
+                    (640, 360),
+                    None,
+                    &mut robot,
+                    &mut motor,
+                    &mut arm,
+                    now,
+                );
+                assert_eq!(robot.scan.active(), seq == 22);
+            }
+        });
+    }
+
+    #[test]
     fn rolling_turn_is_not_a_jam_but_one_frozen_wheel_is() {
         let mut p = Progress::default();
         let t = Instant::now();
@@ -1193,10 +1340,10 @@ mod tests {
             Some("repeated_miss")
         );
         robot.consecutive_misses = 0;
-        assert!(!race.progress.spinning(t, Some(0.04)));
+        assert!(!race.progress.spinning(t, Some(0.04), true));
         assert!(race
             .progress
-            .spinning(t + Duration::from_secs(1), Some(0.041)));
+            .spinning(t + Duration::from_secs(1), Some(0.041), true));
         race.progress.watch(&robot, &motor, t, &cfg);
         race.vision_error(&mut robot);
         assert_eq!(
@@ -1206,7 +1353,7 @@ mod tests {
         );
         assert!(!race
             .progress
-            .spinning(t + Duration::from_secs(45), Some(0.041)));
+            .spinning(t + Duration::from_secs(45), Some(0.041), true));
     }
 
     #[test]

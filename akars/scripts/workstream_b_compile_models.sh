@@ -8,7 +8,7 @@ output="$repo/target/workstream-b/model"
 count=$(find "$dataset/calib" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l)
 (( count >= 100 )) || { echo "Expected at least 100 real calibration JPEGs, found $count" >&2; exit 1; }
 source "${VIRTUAL_ENV:-$HOME/.cache/akars-tpu-venv}/bin/activate"
-source scripts/round2-mlir-env.sh
+source scripts/mlir-env.sh
 run_tool() {
   python - "$@" <<'PY'
 import os, runpy, sys

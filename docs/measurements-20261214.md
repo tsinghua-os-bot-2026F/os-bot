@@ -137,4 +137,4 @@
 1. **机械臂动态时序与夹爪 PRAD 反馈（初赛 P0 提速关键）**：四段最短稳态时间（`lower`/`close`/`lift`/`release`）、夹爪有球 vs 空合 `PRAD` 脉宽及堵转耗时、70% 预降姿态间隙与补降耗时、`lift_turn_delay_ms`。
 2. **桶口最佳投放姿态**：补测 `deposit_rim_mm` 与实际落球点红桶 `area_ratio`（用于精准设置 `area_deposit` / `area_brake`，杜绝卡桶沿）。
 3. **相机内参畸变与地面单应性 `ground_h`**：9 点以上地面标定 + 棋盘格内参（解锁完整 `smart` 模式与视觉地标校正）。
-4. **独立运动与转向验收**：按 `akars/RACE-ROUND6.md` 完成独立直行/转向/矩形回原点及正反转 `frame_delay_ms` 标定。
+4. **独立运动与转向验收**：按 `docs/history/RACE-ROUND6.md` 完成独立直行/转向/矩形回原点及正反转 `frame_delay_ms` 标定。

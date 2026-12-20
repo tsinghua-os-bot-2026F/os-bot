@@ -1,0 +1,363 @@
+warning: `/home/ljc/.cargo/config` is deprecated in favor of `config.toml`
+  |
+  = help: if you need to support cargo 1.38 or earlier, you can symlink `config` to `config.toml`
+   Compiling akars v0.1.0 (/mnt/c/Users/HP/Desktop/os/akars)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.83s
+     Running unittests src/lib.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/akars-ed82ee302c6c5d87)
+
+running 248 tests
+test arm::tests::converts_angles_to_pulses ... ok
+test arm::tests::claw_verdict_reads_the_closed_angle ... ok
+test arm::tests::missing_feedback_retries_once_without_repeating_the_grab ... ok
+test arm::tests::servo_time_is_zero_padded_to_four_digits_for_zp10s ... ok
+test arm::tests::parses_only_real_position_replies ... ok
+test bucket::tests::adaptive_deadzone_and_parallel_deposit_home_work ... ok
+test bucket::tests::approach_creeps_once_in_the_brake_zone ... ok
+test arm::tests::pulse_to_angle_inverts_the_mapping ... ok
+test bucket::tests::approach_holds_a_dead_zone_and_clamps_the_bias ... ok
+test bucket::tests::approach_mirrors_only_the_bias_with_turn_polarity ... ok
+test bucket::tests::approach_speeds_clamp_to_the_moving_threshold ... ok
+test bucket::tests::blue_window_boundaries_match ... ok
+test arm::tests::board_profile_requires_real_closure_before_carrying ... ok
+test bucket::tests::bucket_color_stats_ignores_gray ... ok
+test bucket::tests::bucket_prior_fast_turn_handles_pi_wrap_and_decelerates ... ok
+test bucket::tests::bucket_braking_instant_stop_respects_min_brake_ms_and_ready ... ok
+test bucket::tests::bucket_color_stats_reads_the_hue_off_a_full_blue_frame ... ok
+test bucket::tests::chroma_guard_never_hides_the_target_colour ... ok
+test bucket::tests::bucket_color_stats_reports_a_hue_that_detection_rejects ... ok
+test bucket::tests::calibrated_returns_use_the_same_far_command_and_brake_on_overspeed ... ok
+test bucket::tests::converts_rgb_to_hsv_like_the_reference ... ok
+test bucket::tests::converts_yuv_back_to_rgb ... ok
+test bucket::tests::deposit_backoff_phase_is_skipped_when_zero ... ok
+test bucket::tests::connectivity_is_four_connected ... ok
+test bucket::tests::approach_holds_then_gives_up_after_the_lost_grace ... ok
+test bucket::tests::deposit_runs_to_completion_after_the_bucket_leaves_view ... ok
+test bucket::tests::fast_confirm_instant_brake_specular_fill_and_distance_backoff_work ... ok
+test bucket::tests::finds_a_blue_rect_and_reports_full_resolution_coords ... ok
+test bucket::tests::geometric_filters_reject_high_and_sparse_distractors ... ok
+test bucket::tests::hue_window_covers_realistic_blue_objects ... ok
+test bucket::tests::find_needs_three_consecutive_sightings ... ok
+test bucket::tests::deposit_sequence_advances_on_timestamps ... ok
+test bucket::tests::hybrid_degrades_to_hsv_when_single_class_model ... ok
+test bucket::tests::hybrid_deposit_without_hsv_lock_aligns_and_expires_instead_of_livelocking ... ok
+test bucket::tests::hybrid_find_ignores_red_distractor_and_locks_only_on_yolo_bucket ... ok
+test bucket::tests::hybrid_handoff_respects_anchor_width_and_one_third_drop_tolerance ... ok
+test bucket::tests::hybrid_ultra_close_yolo_drop_falls_back_to_hsv_without_losing_bucket ... ok
+test bucket::tests::hybrid_handoff_latches_hsv_with_hysteresis_and_stops_needing_yolo ... ok
+test bucket::tests::hybrid_verify_components_adds_yolo_buckets_missed_by_hsv_and_dedups ... ok
+test bucket::tests::idle_until_started ... ok
+test bucket::tests::map_confirmed_bucket_handoff_enters_approaching_on_first_frame ... ok
+test bucket::tests::mapped_bucket_brakes_on_first_frame_and_resets_after_each_trip ... ok
+test bucket::tests::mapped_hsv_handoff_requires_fresh_confirmation_before_release ... ok
+test bucket::tests::min_area_scales_with_the_chroma_grid ... ok
+test bucket::tests::no_preset_takes_the_tennis_ball_for_a_bucket ... ok
+test bucket::tests::near_side_blob_turns_without_releasing_and_expires ... ok
+test bucket::tests::picks_the_largest_blob ... ok
+test bucket::tests::p0_release_waits_for_stop_past_nominal_brake_or_aborts_without_opening ... ok
+test bucket::tests::prior_speed_stays_above_static_friction_and_below_cap ... ok
+test bucket::tests::red_window_wraps_across_the_hue_seam ... ok
+test bucket::tests::rejects_short_and_gray_frames ... ok
+test bucket::tests::near_frames_must_be_consecutive_and_release_follows_stop ... ok
+test bucket::tests::stale_wheels_or_frame_disable_fast_return ... ok
+test bucket::tests::same_rect_gives_same_ratio_in_i422 ... ok
+test bucket::tests::swar_chroma_guard_matches_scalar_for_all_byte_boundaries ... ok
+test camera::tests::checks_jpeg_markers ... ok
+test bucket::tests::yolo_bbox_color_verify_rejects_wrong_color_bucket ... ok
+test camera::tests::diagnostics_and_tuning_are_scoped_to_the_run ... ok
+test camera::tests::legacy_ioctl_fallback_does_not_hide_io_errors ... ok
+test bucket::tests::union_find_matches_brute_force_on_random_masks ... ok
+test camera::tests::mmap_requires_current_complete_i422_frame ... ok
+test camera::tests::prepare_falls_back_cleanly_when_mmap_unsupported ... ok
+test camera::tests::prepare_skips_warmup_frames_for_explicit_manual_exposure ... ok
+test command_trace::tests::writes_use_the_current_frame_and_keep_untagged_commands ... ok
+test config::tests::bucket_colour_parses_and_defaults ... ok
+test config::tests::all_round3_profiles_parse_with_zero_unknown_keys ... ok
+test config::tests::bucket_section_overrides_defaults ... ok
+test config::tests::bucket_vision_mode_parses_and_rejects_invalid ... ok
+test config::tests::chase_bucket_parses_and_defaults ... ok
+test config::tests::example_toml_parses_and_keeps_bucket_values ... ok
+test config::tests::get_returns_default_before_init ... ok
+test config::tests::grab_turn_direction_parses_and_defaults ... ok
+test config::tests::identifies_legacy_card_keys_and_loads_migrated_card ... ok
+test config::tests::partial_override_keeps_defaults ... ok
+test config::tests::unknown_bucket_colour_is_rejected ... ok
+test config::tests::workstream_a_defaults_are_safe_off ... ok
+test config::tests::workstream_b_defaults_are_safe_off ... ok
+test config::tests::workstream_a_profiles_match_spec ... ok
+test detector::tests::corrects_letterbox_coordinates ... ok
+test detector::tests::iou_identical_boxes_is_one ... ok
+test detector::tests::nms_removes_lower_duplicate ... ok
+test config::tests::workstream_b_profiles_match_spec ... ok
+test detector::tests::nms_suppresses_within_class_but_keeps_overlapping_ball_and_bucket ... ok
+test detector::tests::parses_yolov8_channel_first_output ... ok
+test detector::tests::quantized_single_tensor_matches_fp32_reference ... ok
+test detector::tests::raw_six_head_dfl_decodes_exact_box_and_score ... ok
+test detector::tests::raw_six_head_p345_dual_class_int8_decodes_both_classes_on_same_anchor ... ok
+test detector::tests::single_output_preserves_both_classes_in_float_and_int8 ... ok
+test detector::tests::sparse_path_matches_multi_class_reference ... ok
+test frame_feed::tests::capture_overwrites_old_frames_and_has_a_deadline ... ok
+test image_bridge::tests::converts_i422_to_yuv420_layouts ... ok
+test image_bridge::tests::draws_green_detection_box_and_label_background ... ok
+test image_bridge::tests::cached_i422_preprocess_preserves_static_pad_and_matches_uncached ... ok
+test frame_feed::tests::unread_failure_survives_a_later_success ... ok
+test image_bridge::tests::identity_path_packs_without_interpolation ... ok
+test image_bridge::tests::five_to_four_fast_path_matches_generic_bilinear_bit_for_bit ... ok
+test image_bridge::tests::letterboxes_and_packs_rgb_planes ... ok
+test frame_feed::tests::stale_failure_before_after_or_superseded_by_two_frames_is_cleared ... ok
+test image_bridge::tests::offline_red_png_matches_live_i422_for_every_model_format ... ok
+test image_bridge::tests::i422_rgb_matches_reference_for_short_and_partial_vectors ... ok
+test image_bridge::tests::plain_repack_rejects_undersized_capture_for_model_dims ... ok
+test image_bridge::tests::packed_chroma_matches_every_byte_pair_and_tail ... ok
+test image_bridge::tests::rejects_small_destination_buffer ... ok
+test image_bridge::tests::rounded_letterbox_inverse_recovers_original_box ... ok
+test image_bridge::tests::scaled_identity_matches_plain_repack ... ok
+test bucket::tests::tri_state_lut_is_bit_exact_for_all_presets ... ok
+test image_bridge::tests::scaling_smaller_capture_letterboxes_into_tensor ... ok
+test image_bridge::tests::vertical_pad_blit_lands_each_row_verbatim ... ok
+test lag_cal::tests::bounded_sweeps_with_measured_speed_and_coast ... ok
+test image_bridge::tests::two_to_one_and_five_to_three_kernels_are_bit_exact_including_cv181x_alignment ... ok
+test lag_cal::tests::manual_reset_only_accepts_moderate_drift_at_end_of_sweep ... ok
+test lag_cal::tests::missing_link_and_capture_stop_the_motor_worker ... ok
+test lag_cal::tests::require_one_valid_uncropped_target ... ok
+test lag_cal::tests::stalls_reverse_jumps_translation_and_stale_samples_abort ... ok
+test lag_cal::tests::supervisor_requires_fresh_pulses_and_open_channel ... ok
+test motor::frame::tests::every_split_inside_a_reply_preserves_counts_and_embedded_sync ... ok
+test motor::frame::tests::resyncs_after_overlap_bad_length_bad_checksum_and_truncation ... ok
+test motor::tests::ack_only_nack_and_malformed_encoder_frames_never_supply_ticks ... ok
+test motor::tests::checksum_matches_protocol ... ok
+test motor::tests::assist_search_and_turn_use_field_pwm_levels ... ok
+test image_bridge::tests::race_384_planes_match_generic_scaler ... ok
+test motor::tests::handshake_accepts_only_matching_single_byte_echoes ... ok
+test motor::tests::handshake_skips_only_complete_encoder_frames_and_requires_ack ... ok
+test motor::tests::maps_deadzone_like_cpp_driver ... ok
+test motor::tests::maps_speed_to_pwm ... ok
+test motor::tests::encoder_traffic_does_not_extend_ack_deadline ... ok
+test motor::tests::motor_open_settle_remaining_saturates_to_zero ... ok
+test motor::tests::one_missed_reply_brakes_and_requires_a_new_sample_before_motion ... ok
+test motor::tests::tracks_commanding_motion_and_encoder_circuit_breaker ... ok
+test odometry::tests::encoder_discontinuity_invalidates_velocity_until_next_valid_pair ... ok
+test odometry::tests::integrates_straight_and_turn_and_remembers_bucket_direction ... ok
+test motor::tests::late_reply_is_drained_after_braking_and_does_not_replace_fresh_counts ... ok
+test odometry::tests::stall_and_cooldown_behave_deterministically ... ok
+test odometry::tests::velocity_braking_distance_and_arena_map_guide_turns ... ok
+test odometry::tests::velocity_pi_boosts_on_low_battery_and_clamps_anti_windup ... ok
+test odometry::tests::velocity_pi_rejects_disabled_gain_and_nonfinite_input ... ok
+test odometry::tests::velocity_pi_unwinds_and_skips_sub_ten_ms_updates ... ok
+test race_trace::tests::empty_scene_keeps_encoder_readings_and_sample_columns ... ok
+test race_trace::tests::map_writer_keeps_distinct_ids_and_flushes_on_exit ... ok
+test race_trace::tests::trace_flushes_and_preserves_previous_run ... ok
+test robot::far_ball::tests::confirmation_needs_a_fresh_consecutive_image ... ok
+test robot::far_ball::tests::right_tile_keeps_global_coordinates_and_rejects_weak_or_cut_boxes ... ok
+test robot::field::review_tests::early_correction_still_needs_three_frames_and_never_advances_grip ... ok
+test robot::far_ball::tests::native_tiles_keep_i422_planes_and_even_chroma_alignment ... ok
+test robot::field::review_tests::short_turn_anticipation_only_changes_final_sample_of_a_moving_turn ... ok
+test robot::p0::tests::p0_bucket_cap_replays_entry_and_disables_after_threshold ... ok
+test robot::p0::tests::p0_brake_on_lost_ball_and_stale_bucket_is_retained ... ok
+test robot::p0::tests::p0_arbitration_never_forwards_map_brakes_or_swallows_live_frames ... ok
+test robot::p0::tests::p0_passes_five_rejected_ball_boxes_to_live_track_without_brake ... ok
+test robot::p0::tests::p0_trim_is_symmetric_and_inactive_near_stop ... ok
+test robot::tests::approach_speed_grades_with_distance ... ok
+test robot::tests::arena_map_sets_next_search_hint_after_bucket_deposit ... ok
+test robot::tests::assist_actuator_rejects_translation_and_hands_visual_control_back ... ok
+test robot::tests::assist_bucket_requires_fresh_visual_confirmation_across_turns ... ok
+test robot::tests::assist_guide_ball_resets_stale_track_on_visual_close_and_hold ... ok
+test robot::tests::assist_guide_bucket_brakes_on_frame_rejected_when_near_and_preserves_turn_hint ... ok
+test robot::tests::backoff_lifts_arm_if_lower_finish_was_triggered ... ok
+test robot::tests::backoff_next_decision_table ... ok
+test robot::tests::backoff_settle_waits_for_fresh_frames_then_rejudges ... ok
+test robot::tests::ball_bottom_clipped_boundary ... ok
+test robot::tests::ball_clipped_by_aspect_distortion ... ok
+test robot::tests::blind_turn_plan_uses_fixed_duration_segments ... ok
+test robot::tests::board_grabs_in_the_logged_range_instead_of_reversing ... ok
+test robot::tests::board_search_sweeps_without_frame_count_reversals_and_bounds_blind_travel ... ok
+test robot::tests::brake_engages_earlier_when_turning_faster ... ok
+test robot::tests::brake_lower_finish_skips_duplicate_command_and_trims_settle ... ok
+test robot::tests::brake_scale_eases_off_as_the_ball_arrives ... ok
+test robot::tests::brake_scale_needs_two_consecutive_sightings ... ok
+test lag_cal::tests::brake_and_stop_both_wheels_on_shutdown ... ok
+test robot::tests::bucket_stop_requires_a_fresh_sample_after_braking_and_a_healthy_encoder ... ok
+test robot::tests::clamp_early_exit_held_on_two_stationary_pulses ... ok
+test robot::tests::clamp_early_exit_missed_aborts_when_verify_after_close_enabled ... ok
+test robot::tests::clip_width_ranging_reconstructs_bottom_clipped_ball_area ... ok
+test robot::tests::cold_start_empty_frame_starts_search_immediately ... ok
+test robot::tests::continuous_pd_is_smooth_across_deadzone_and_keeps_inner_wheel_rolling ... ok
+test robot::tests::continuous_pd_stays_smooth_through_turn_inplace_and_pre_brake_brakes_directly ... ok
+test robot::tests::differential_turn_is_gentler_than_in_place ... ok
+test robot::tests::differential_turn_keeps_both_wheels_rolling_forward ... ok
+test robot::tests::distance_based_smooth_approach_and_predictive_braking ... ok
+test robot::tests::drifting_out_starts_a_pulse_towards_the_ball ... ok
+test robot::tests::dual_class_chase_updates_bucket_hint_without_hsv_and_respects_ball_conf ... ok
+test robot::tests::empty_claw_skips_the_bucket_and_rechases ... ok
+test robot::tests::empty_frames_hold_then_command_opposite_wheels_until_vision_error ... ok
+test robot::tests::engaged_straight_holds_forward ... ok
+test robot::tests::exhausted_backoff_can_switch_to_an_unclipped_ball ... ok
+test robot::tests::exhausted_backoff_stops_reversing_and_keeps_the_only_ball_visible ... ok
+test robot::tests::field_clamp_traces_do_not_signal_a_grip_on_empty_closures ... ok
+test robot::tests::finish_grab_hands_off_to_bucket_when_enabled ... ok
+test robot::tests::field_pre_lower_cannot_skip_the_measured_minimum_travel ... ok
+test robot::tests::grab_gate_disengages_below_hysteresis_band ... ok
+test robot::tests::grab_gate_dwell_is_time_not_frame_based ... ok
+test robot::tests::grab_gate_hysteresis_survives_area_jitter ... ok
+test robot::tests::grab_gate_steady_state_fires_early_when_ball_is_still ... ok
+test robot::tests::grab_release_tail_resumes_chase ... ok
+test robot::tests::grab_tail_goes_home_then_releases ... ok
+test robot::tests::grab_turn_direction_mirrors_wheels ... ok
+test robot::tests::in_place_turn_does_not_slow_the_rotation ... ok
+test robot::tests::lowered_arm_creep_and_engaged_clip_do_not_thrash_and_pi_trims_downward ... ok
+test robot::tests::margin_widens_with_proximity ... ok
+test robot::tests::near_ball_stiction_boost_ramps_forward_and_align_then_resets_on_progress ... ok
+test robot::tests::non_vision_arm_phases_are_decoupled_from_vision_loop ... ok
+test robot::tests::observer_skips_transient_errors_and_bounds_recovery ... ok
+test robot::tests::old_and_squashed_samples_do_not_dominate_settle_window ... ok
+test robot::tests::p0_camera_late_success_brakes_even_if_just_delivered ... ok
+test robot::tests::p0_camera_requests_one_frame_per_control_step ... ok
+test robot::tests::p0_control_sample_separates_commands_feedback_and_brakes ... ok
+test robot::tests::p0_moving_wheel_blocks_release_even_with_low_average_velocity ... ok
+test robot::tests::p1_field_limit_preserves_single_and_unlimited_modes ... ok
+test robot::tests::p0_visual_grab_verify_deposit_and_stop ... ok
+test robot::tests::parallel_lift_turn_starts_bucket_and_recovers_on_dropped_ball ... ok
+test robot::tests::p2_ambiguous_rim_cannot_release_even_when_stopped ... ok
+test robot::tests::pd_damps_return_motion_and_rejects_old_derivative ... ok
+test robot::tests::pending_lift_cannot_approach_or_release_even_with_visible_bucket ... ok
+test robot::tests::blocked_vision_wait_only_brakes_after_error_returns ... ok
+test robot::tests::pose_trusted_survives_stationary_arm_gap_but_rejects_unhealthy_encoder ... ok
+test robot::tests::pending_lift_turns_only_on_recent_memory_after_clamp_confirmation ... ok
+test robot::tests::pulse_ends_early_when_braked_or_overshot ... ok
+test robot::tests::pulse_ends_then_settles_then_straightens ... ok
+test robot::tests::pulse_ms_is_proportional_and_clamped ... ok
+test robot::tests::field_clamp_replays_all_trigger_trials_against_post_lift_verdicts ... ok
+test robot::tests::pulse_shrinks_near_the_ball ... ok
+test robot::tests::replay_cold_empty_centered_and_clipped_ball_commands ... ok
+test robot::tests::replay_failure_brakes_both_wheels_and_invalidates_pending_actions ... ok
+test robot::tests::replay_lock_survives_size_swaps_and_short_occlusion ... ok
+test robot::tests::reverse_pulse_brake_clamps_duration_and_speed ... ok
+test robot::tests::reverse_pulse_brake_fires_once_and_never_oscillates ... ok
+test robot::tests::robot_state_stays_copy ... ok
+test robot::tests::backoff_pulse_runs_whole_duration_in_one_call ... ok
+test robot::tests::pre_lower_uses_fast_lower_finish_and_miss_backoff_reverses ... ok
+test robot::tests::scales_center_margin ... ok
+test robot::tests::scales_pixel_thresholds_with_frame_width ... ok
+test robot::tests::scan_waits_for_feedback_without_consuming_search_on_a_single_miss ... ok
+test robot::tests::single_consistent_ball_survives_a_fast_pan ... ok
+test robot::tests::small_drift_never_starts_a_correction ... ok
+test robot::tests::target_velocity_curve_is_bounded_and_monotone ... ok
+test robot::tests::tournament_reacquisition_prefers_center_and_spacing_at_equal_range ... ok
+test robot::tests::transport_verify_ignores_unknown_and_aborts_on_double_missed_without_cooldown ... ok
+test robot::tests::turn_pulse_keeps_forward_bias_far_away ... ok
+test robot::tests::turn_pulse_turns_in_place_from_the_threshold_on ... ok
+test robot::tests::turn_reverse_mirrors_closed_loops_not_blind_grab ... ok
+test robot::tests::velocity_pi_degrades_to_feedforward_when_encoder_unhealthy_or_stale ... ok
+test robot::tests::vision_error_and_reacquisition_cancel_search_travel ... ok
+test robot::tests::width_ranging_rejects_oversize_side_cut_and_sliver_even_during_dwell ... ok
+test tpu::class_tests::bundled_async_wait_uses_boolean_success_not_submit_status ... ok
+test tpu::class_tests::shapes_override_cli_and_reject_ambiguous_heads ... ok
+test route::tests::discounted_route_matches_enumeration_empty_and_loaded ... ok
+test robot::tests::p0_blocked_camera_brakes_before_late_frame_and_rejects_reuse ... ok
+test robot::tests::blind_turn_sequence_runs_whole_plan_in_one_call ... ok
+
+test result: ok. 248 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+
+     Running unittests src/main.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/akars-0315c423aadb54eb)
+
+running 5 tests
+test tests::field_deposit_limit_is_optional_bounded_and_hunt_only ... ok
+test tests::capture_burst_validates_count_and_interval ... ok
+test tests::parses_bare_hunt_explicit_hunt_and_selfcheck_with_tty_s1_default ... ok
+test tests::camera_soak_and_nearest_rank_percentile ... ok
+test tests::lag_turn_needs_fixed_mode_and_drive_flag ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/red_bucket.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/red_bucket-69704aa1cb7e80d4)
+
+running 1 test
+test red_buckets_keep_identity_when_a_larger_red_distractor_arrives ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/round6.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/round6-5b2158bcdffb23d6)
+
+running 67 tests
+test assist_uses_five_retained_turns_and_preserves_body_coordinates ... ok
+test assist_ends_a_turn_without_reversing_or_driving_toward_missing_targets ... ok
+test assist_visual_close_marks_grabbed_ball_carried_and_deposited ... ok
+test assist_lost_pose_and_final_alignment_never_turn_to_memory ... ok
+test assist_turn_resumes_same_direction_after_premature_brake_and_clamps_speeds ... ok
+test balls_inside_a_bucket_do_not_reappear_as_loose_targets ... ok
+test assist_prefers_nearest_visible_then_turns_to_memory_until_visual_handoff ... ok
+test assist_differentiates_encoder_gap_from_old_image_and_disables_blind_travel ... ok
+test alignment_reports_bad_clock_missing_history_and_long_gaps_then_recovers ... ok
+test assist_near_clipped_target_wins_with_second_background_candidate ... ok
+test assist_freeze_with_near_clipped_bucket_stays_visual_instead_of_blinding ... ok
+test assist_fast_spin_does_not_lose_confirmed_target_before_brake_settle ... ok
+test a_jump_requires_repeated_evidence_and_lost_targets_wait_for_reconfirmation ... ok
+test assist_uncalibrated_camera_never_runs_vision_correction ... ok
+test arc_approach_uses_clear_path_avoids_obstacles_and_formats_csv_safely ... ok
+test assist_real_geometry_selects_ball_then_bucket_and_accepts_clipped_visual ... ok
+test bucket_with_visible_base_and_mild_top_crop_needs_matching_width_and_ground ... ok
+test challengers_must_persist_and_final_alignment_cannot_switch ... ok
+test clipped_visual_never_updates_world_coordinates_or_overrides_cooldown ... ok
+test crowded_targets_keep_both_ids_when_the_closest_pair_is_ambiguous ... ok
+test distant_bucket_jitter_and_limited_freeze_grace_do_not_drop_lock ... ok
+test distant_cooldown_does_not_block_front_visual_only_and_blocked_clip_cools_down ... ok
+test distant_unprojectable_detection_needs_consistent_frames_and_stays_out_of_map ... ok
+test freeze_is_latched_per_commanded_wheel_and_recovers_only_after_motion ... ok
+test full_scan_preserves_covered_sectors_across_transient_lost_frame_and_rolled_ball_reassociates ... ok
+test ground_projection_scale_offset_clipping_and_mismatched_estimates ... ok
+test missed_visible_frame_breaks_initial_confirmation_streak ... ok
+test near_field_continuity_does_not_steal_a_different_ball_or_make_ghosts ... ok
+test hsv_separates_two_red_buckets_and_ignores_empty_pixels ... ok
+test nearest_remembered_behind_and_limited_pose_only_uses_current_frame ... ok
+test observed_sectors_resist_oscillation_and_shift_requires_clear_space ... ok
+test odometry_straight_reverse_rotation_rectangle_and_discontinuities ... ok
+test off_center_angular_width_projection_eliminates_edge_foreshortening_and_guards_singularities ... ok
+test one_and_two_landmarks_correct_only_bounded_consistent_residuals ... ok
+test p1_arc_requires_clearance_distance_time_and_recent_reverse_encoder ... ok
+test p1_assist_retargets_a_blocked_lane_without_forgetting_the_ball ... ok
+test p1_contact_requires_repeated_stopped_verified_delivery_and_fresh_identity ... ok
+test p1_cross_angle_contact_requires_reobserved_anchor_and_consistent_centers ... ok
+test p1_exit_rejects_obstacles_inside_braking_distance_and_short_retreat ... ok
+test p1_heading_only_needs_a_unique_anchor_clear_edges_and_slow_motion ... ok
+test p1_reset_diagnostics_distinguish_sample_gap_jump_and_link_failure ... ok
+test p1_route_cache_invalidates_on_motion_new_target_and_cooldown ... ok
+test p1_tangent_stays_outside_and_requires_calibration_for_translation ... ok
+test p2_falls_back_after_a_single_memory_turn_then_uses_one_visible_bucket ... ok
+test p2_differs_from_p1_only_in_dual_red_bucket_settings ... ok
+test p2_loaded_choice_accounts_for_the_next_ball_and_replans_when_it_is_gone ... ok
+test p2_needs_consistent_advantage_and_holds_the_bucket_at_the_rim ... ok
+test p2_picks_the_farther_ball_first_and_can_reuse_a_bucket ... ok
+test p2_red_camera_frame_selects_nearer_bucket_in_either_detection_order ... ok
+test p1_ten_ball_benchmark_with_replanning_and_single_multi_bucket_layouts ... ok
+test p2_reordered_landmarks_remain_distinct_and_ignore_a_transient_third_return ... ok
+test p2_waits_for_new_near_bucket_before_turning_to_the_far_one ... ok
+test p01_replay_stationary_board_detections_keep_visual_control ... ok
+test p2_smart_exit_uses_p1_global_pick_at_the_predicted_reverse_position ... ok
+test pose_transform_and_time_alignment_across_pi ... ok
+test real_frame_path_masks_claw_and_rejects_stale_frames_in_shadow_mode ... ok
+test ranking_over_rotated_layouts_and_moving_robot ... ok
+test retries_pending_hold_transport_drop_and_delivery_are_id_scoped ... ok
+test roundtrip_and_time_costs_prefer_shorter_delivery_route ... ok
+test p2_ten_ball_sequence_matches_p1_global_planning_for_both_legs ... ok
+test shadow_uses_actual_pick_and_drop_has_priority_over_far_targets ... ok
+test single_bucket_and_deposit_anchor_bound_pose_error_and_defer_renew_protects_approach ... ok
+test six_layouts_replan_after_pick_and_release_and_never_reselect_delivered_ids ... ok
+test three_balls_two_buckets_keep_ids_after_spin_move_and_reorder ... ok
+test three_buckets_pick_longest_baseline_and_consistent_clamped_step ... ok
+test uncertain_pose_discards_targets_preserves_path_and_recovers ... ok
+test profiles_fail_closed_without_calibration_and_preserve_base_controller ... ok
+
+test result: ok. 67 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running tests/workstream_c.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/workstream_c-8991ec1ec6939a8b)
+
+running 1 test
+test camera_kernel_contract ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests akars
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

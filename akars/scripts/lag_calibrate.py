@@ -218,7 +218,9 @@ def pair(paths):
 
 def automatic(path, sweep):
     rows, cfg = read_record(path)
-    log = (path / "run.log").read_text(encoding="utf8")
+    log_path = path / "run.log"
+    require(log_path.is_file(), f"{path.name} 缺少 run.log")
+    log = log_path.read_text(encoding="utf8")
     blocks = frames(rows)
     require(
         100 <= len(blocks) <= 600 and list(range(1, len(blocks) + 1)) == [int(b[0]["sequence"]) for b in blocks],

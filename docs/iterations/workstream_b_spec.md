@@ -103,7 +103,7 @@ akars capture --burst 80 --interval-ms 250 /tmp/ds/arena_run1
 
 ### 2.6 `pyruntime_cvi` 双类别离线验收脚本（`akars/scripts/workstream_b_smoke.py`）
 
-升级 [round4-raw-smoke.py](file:///c:/Users/HP/Desktop/os/akars/scripts/round4-raw-smoke.py) 以支持多类别与真场验证集：
+升级 [round4-raw-smoke.py](../../akars/scripts/raw-smoke.py) 以支持多类别与真场验证集：
 - 解码所有 `cls_arr.shape[1] in (1, 2)` 的分类头，按类别独立解码 + 分类 NMS（与 Rust `detector::parse_yolov8_raw_heads_into` 算法逐行等价）；
 - 统计并断言 4 项硬指标：
   1. 验证集 `tennis_ball` 召回率 `>= 98%`，最低正样本分数 `>= 0.55`；
@@ -149,7 +149,7 @@ pub enum BucketVisionMode {
 2. 补写配置单测：验证新字段默认全部 safe-off、`"hsv"` / `"hybrid"` 正常解析、非法值报错，且三档 profile 保持 0 未知键。
 
 #### Step 2：`akars/src/detector.rs`（双类别零分配 INT8 快扫 + 独立门限）
-当前 [detector.rs:373-399](file:///c:/Users/HP/Desktop/os/akars/src/detector.rs#L373-L399) 在 `classes_num > 1` 时退化为逐锚点浮点循环且只输出 `best_cls` 单类。
+当前 [detector.rs:373-399](../../akars/src/detector.rs#L373-L399) 在 `classes_num > 1` 时退化为逐锚点浮点循环且只输出 `best_cls` 单类。
 1. **将 `parse_yolov8_raw_heads_into` 的多类分支改为逐类调用 `scan_raw_threshold`**：
    ```rust
    for c in 0..(classes_num as usize) {

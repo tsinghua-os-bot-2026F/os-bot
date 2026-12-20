@@ -102,7 +102,7 @@ python -X utf8 .\kernel\camera-board-test\compare-runs.py --pool baseline-v2-RUN
 
 每组用正式请求总数计算首次和最终成功率，用合并后的成功帧原始耗时重算 P50、P95、P99。均值和最大值包含失败请求。最长连续失败按单轮取最大值。输出逐条列出超过 250 ms 的请求，以及含 `reset_pending=true` 的内核日志（包括预热）。
 
-v3 的 `timeouts_per_jpeg` 分别计算长度对齐和未对齐 256 字节的超时数与 JPEG 输入数之比。分子和分母都排除预热，包含重取时实际收到的 JPEG。同一请求两次解码超时记两次事件、一次失败。没有该组输入时显示 `n/a`。请将 [Workstream C](../../workstream-c/README.md) 的 `selfcheck` 数据单独验收。
+v3 的 `timeouts_per_jpeg` 分别计算长度对齐和未对齐 256 字节的超时数与 JPEG 输入数之比。分子和分母都排除预热，包含重取时实际收到的 JPEG。同一请求两次解码超时记两次事件、一次失败。没有该组输入时显示 `n/a`。请将 [Workstream C](../BUILD.md) 的 `selfcheck` 数据单独验收。
 
 ## 数据与验证
 
@@ -114,8 +114,8 @@ v3 的 `timeouts_per_jpeg` 分别计算长度对齐和未对齐 256 字节的超
 
 | 本地检查 | 结果与适用范围 |
 |---|---|
-| [编译与 FIT 核验](../validation/v3-final-build.log) | 两个 RISC-V 内核均编译通过，加载和入口地址均为 `0x80200000`。从最终整卡镜像读回的内核 SHA-256 与自动测试内核一致 |
-| [Clippy](../validation/lint-camera-v3.log) | BSP、内核和板端程序检查通过。旧 UVC、缓存、驱动、文件系统和 BPF 文件仍有告警 |
+| 编译与 FIT 核验 | 两个 RISC-V 内核均编译通过，加载和入口地址均为 `0x80200000`。从最终整卡镜像读回的内核 SHA-256 与自动测试内核一致 |
+| Clippy | BSP、内核和板端程序检查通过。旧 UVC、缓存、驱动、文件系统和 BPF 文件仍有告警 |
 | [轮询对照](../validation/wait.log) | 持续 `0x4`、每次轮询假定 4 µs 的虚拟时钟下，旧路径 2000 ms，v3 16 ms。这是策略的确定性测试，不能换算为实车提速 |
 | [相机回归](../validation/camera.log) · [归档回归](../validation/archive.log) | 13 个等待、恢复与分段统计测试，既有基线和优化配置各 3 个用例，另有 4 个归档测试通过 |
 | [QEMU 模拟采集](../validation/qemu-csv.log) · [两次无摄像头启动](../validation/qemu-reboot.log) | 模拟采集输出 1024 行及正确版本标记。无摄像头时两次失败都留下独立目录，FAT 检查通过。QEMU 使用 virtio 测试内核，仅验证脚本、导出和文件系统，不执行 SG2002 的 JPU 硬件路径 |

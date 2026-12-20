@@ -20,9 +20,9 @@ ps
 
 ## 为什么先测近场对准
 
-- 旧取帧 `card-logs/camera-wired-20261213-165842/{baseline,diag}.csv` 共 4,096 次正式取帧，10 次 `errno=5`，这 10 次均超过 1 秒，最长 4,027.440 ms。`diag.log` 的 JPU 重置计数从 5 增到 11。预热另计。
+- 旧取帧 `card-tools/local/logs/camera-wired-20261213-165842/{baseline,diag}.csv` 共 4,096 次正式取帧，10 次 `errno=5`，这 10 次均超过 1 秒，最长 4,027.440 ms。`diag.log` 的 JPU 重置计数从 5 增到 11。预热另计。
 - `camera-r3-0.csv`、`camera-r3-32.csv` 共 4,096 次正式取帧，全部返回 460,800 字节且 `errno=0`。两组 P95 分别为 60.433、60.434 ms，最长 60.705、97.990 ms。合并 P95 60.433 ms，旧组 60.440 ms。这批样本没再出现秒级卡顿，常规取帧耗时基本持平。文件名不能证明运行的内核，也无法从这些 CSV 确认内部重试次数、带载稳定性或整车速度。
-- `card-logs/akars-boot.log` 有 9 行 `sweep`、2 行 `shift`，没有 `[detect] area=`，现场是否有球待确认。`akars-boot.prev.log` 有 38 行目标记录、15 行 `unsafe range`，没有 `[grab] confirmed`。第 364 行 `ema=0.383 off=-39`、第 442 行 `ema=0.360 off=-200`，两次都是 `centered=false`。日志按条件抽样，不能把这些行数当识别率。
+- `card-tools/local/logs/akars-boot.log` 有 9 行 `sweep`、2 行 `shift`，没有 `[detect] area=`，现场是否有球待确认。`akars-boot.prev.log` 有 38 行目标记录、15 行 `unsafe range`，没有 `[grab] confirmed`。第 364 行 `ema=0.383 off=-39`、第 442 行 `ema=0.360 off=-200`，两次都是 `centered=false`。日志按条件抽样，不能把这些行数当识别率。
 
 先查真球能否被选中、偏差能否收敛、刹停点能否落在爪下。再检查持球确认和真实入桶。每次围绕最早失败的环节复测。
 
@@ -48,13 +48,13 @@ df -h /tmp /root
 
 应有 `state=registered` 和非零 `link_mbps`。重复查看时 `rx/tx` 增长，错误数无持续增加。确认待机、没有其他程序占用设备、`run.sh` 调用同一服务。模型应指向球 v4。若链接不存在，核对服务的回退模型，后续测试使用相同模型的实际路径。
 
-本地 `card-root` 的 SHA-256 前 12 位分别是程序 `c3749b3c8cad`、配置 `bf0bcd243d45`、球 v4 `72d72d258675`。归档 FIT 的 `wired` 为 `c6a3932b680f`，`wired-r3` 为 `5001279a8227`。两版都显示 `wired12`，内核请核对实际写卡记录。无法确认就注明待核实。
+本地离线快照（原 `card-root`，现位于 `card-tools/local/root`）的 SHA-256 前 12 位分别是程序 `c3749b3c8cad`、配置 `bf0bcd243d45`、球 v4 `72d72d258675`。归档 FIT 的 `wired` 为 `c6a3932b680f`，`wired-r3` 为 `5001279a8227`。两版都显示 `wired12`，内核请核对实际写卡记录。无法确认就注明待核实。
 
 **B · 电脑 PowerShell 7**。本次开场执行一次，保留窗口。断电前先下载 `/tmp` 中的结果。
 
 ```powershell
 $cfg = 'C:\Users\HP\Desktop\os\card-tools\wired\ssh_config'
-$out = Join-Path 'C:\Users\HP\Desktop\os\card-logs' ('field-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+$out = Join-Path 'C:\Users\HP\Desktop\os\card-tools\local\logs' ('field-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
 ssh.exe -F $cfg aka00-wired 'cat /proc/aka00_eth /proc/uptime; ls -l /root/active.cvimodel; sha256sum /root/akars /root/akars.toml /root/active.cvimodel; ps' | Tee-Object -FilePath (Join-Path $out 'start.txt')
 scp.exe -F $cfg 'aka00-wired:/root/akars.toml' $out
@@ -303,7 +303,7 @@ scp.exe -F $cfg 'aka00-wired:/tmp/soak600.log' $out
 
 **建议稳定性通过线**为 3/3 冷启动能登录并待机、3/3 自检通过，10 分钟内无读帧失败、无异常断联、无秒级取帧阻塞，能观测到的无效帧、恢复和 JPU 重置增量均为 0。250 ms 以上逐次定位。记录不完整时标为未验证。若 `uvc_p95_us` 升高，先看采集等待和 USB 链路。若 `jpu_p95_us` 或重置数升高，优先留解码日志。若前两项稳定、`age_us` 变大，再分解预处理、TPU、控制与日志开销。各阶段 P95 不可直接相加。
 
-仓库 `workstream-c/check_ab.py` 另有专项门槛，要求指定目录、曝光条件、原始日志以及自检和追踪两组 P95 均改善至少 20%。如要验证该专项，按 `workstream-c/README.md` 单独采集。现有 4 份取帧 CSV 只参与取帧可靠性对照。
+仓库 `kernel/check_ab.py` 另有专项门槛，要求指定目录、曝光条件、原始日志以及自检和追踪两组 P95 均改善至少 20%。如要验证该专项，按 `kernel/BUILD.md` 单独采集。现有 4 份取帧 CSV 只参与取帧可靠性对照。
 
 ### 按实际耗时决定先提速哪一段
 

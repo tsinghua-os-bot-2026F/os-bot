@@ -1,6 +1,8 @@
 # SG2002 相机内核实验
 
-这里维护 AKA-00 的 StarryOS 相机驱动改动和板端测试。`akars`、比赛模型、根目录的 `starryos.uimg` 和引导文件继续使用仓库原版。内核实验版本与应用的 Round 1–4 分开编号。
+> 比赛版和有线版请使用[内核构建入口](BUILD.md)。下文保留独立相机实验的复现方法和实测结果。
+
+这里维护 AKA-00 的 StarryOS 相机驱动实验和实测结果。独立实验使用外部提供的原厂底图。镜像和编译缓存不随仓库分发。
 
 **当前版本**　[v3-r3](validation/v3-r3.md) 修复 DMA 页属性切换、页面回收和 ext4 日志读写。两张镜像已生成，待实车验证。无参数运行 `bash scripts/build.sh` 会构建两份 r3 内核。测试卡请显式指定 `--autotest jpu-v3-r3`，完整命令见 [r3 复核步骤](validation/v3-r3.md#离线复核)。
 
@@ -93,7 +95,7 @@ python3 scripts/make-akars-image.py --kernel sg2002-camera-builds/starryos-sd-ex
   --output chenlongos-baseline-akars.img         # -> chenlongos-baseline-akars.img
 python3 scripts/make-akars-image.py              # -> chenlongos-jpu-v3-akars.img
 python3 scripts/verify-akars-image.py chenlongos-original-0.1.0.img \
-  --kernel ../starryos.uimg --base .build-tools/chenlongos-0.1.0.img
+  --kernel .build-tools/starryos-orig.uimg --base .build-tools/chenlongos-0.1.0.img
 python3 scripts/verify-akars-image.py chenlongos-baseline-akars.img \
   --kernel sg2002-camera-builds/starryos-sd-export.uimg \
   --base .build-tools/chenlongos-0.1.0.img

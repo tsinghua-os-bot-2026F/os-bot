@@ -1,0 +1,132 @@
+[
+  {
+    "id": "run-20261218-105936-base-adbfea",
+    "profile_sha256": "5de8790fc206e5453f0f722596a24762188ba08bd5b66f57cfaa771ccccad782",
+    "frames": 280,
+    "frames_with_candidates": 3,
+    "below_conf": 3,
+    "in_bucket": 0,
+    "frames_with_balls": 0,
+    "run_settings": "[run] mode=hunt pid=217 config=/tmp/aka00-p0-oDBLMl/run-20261218-105936-base-adbfea/profile.toml model=/tmp/aka00-384-20411c19.cvimodel camera=/dev/cvi-usb-camera0 motor=/dev/ttyS1 conf=0.500 iou=0.500 mapping=true assist=true smart=false frame_delay_ms=59",
+    "first_three_candidates": [
+      [
+        "162",
+        "0.261",
+        "576.3",
+        "195.3",
+        "22.5",
+        "21.5",
+        "below_conf"
+      ],
+      [
+        "196",
+        "0.261",
+        "226.1",
+        "192.6",
+        "21.2",
+        "20.3",
+        "below_conf"
+      ],
+      [
+        "234",
+        "0.261",
+        "533.6",
+        "196.6",
+        "20.6",
+        "21.7",
+        "below_conf"
+      ]
+    ],
+    "first_frame_action": "scan_watch",
+    "first_frame_alignment": "OutOfHistory",
+    "first_map_ball": null
+  },
+  {
+    "id": "run-20261218-110145-base-7fdbe7",
+    "profile_sha256": "5de8790fc206e5453f0f722596a24762188ba08bd5b66f57cfaa771ccccad782",
+    "frames": 298,
+    "frames_with_candidates": 0,
+    "below_conf": 0,
+    "in_bucket": 0,
+    "frames_with_balls": 0,
+    "run_settings": "[run] mode=hunt pid=299 config=/tmp/aka00-p0-oDBLMl/run-20261218-110145-base-7fdbe7/profile.toml model=/tmp/aka00-384-20411c19.cvimodel camera=/dev/cvi-usb-camera0 motor=/dev/ttyS1 conf=0.500 iou=0.500 mapping=true assist=true smart=false frame_delay_ms=59",
+    "first_three_candidates": [],
+    "first_frame_action": "scan_watch",
+    "first_frame_alignment": "OutOfHistory",
+    "first_map_ball": null
+  },
+  {
+    "id": "run-20261218-110331-base-dabf2c",
+    "profile_sha256": "5de8790fc206e5453f0f722596a24762188ba08bd5b66f57cfaa771ccccad782",
+    "frames": 297,
+    "frames_with_candidates": 120,
+    "below_conf": 1,
+    "in_bucket": 0,
+    "frames_with_balls": 119,
+    "run_settings": "[run] mode=hunt pid=381 config=/tmp/aka00-p0-oDBLMl/run-20261218-110331-base-dabf2c/profile.toml model=/tmp/aka00-384-20411c19.cvimodel camera=/dev/cvi-usb-camera0 motor=/dev/ttyS1 conf=0.500 iou=0.500 mapping=true assist=true smart=false frame_delay_ms=59",
+    "first_three_candidates": [
+      [
+        "1",
+        "0.627",
+        "343.6",
+        "192.8",
+        "23.5",
+        "21.6",
+        "valid"
+      ],
+      [
+        "2",
+        "0.627",
+        "342.6",
+        "193.0",
+        "21.4",
+        "19.9",
+        "valid"
+      ],
+      [
+        "3",
+        "0.500",
+        "342.0",
+        "194.6",
+        "20.0",
+        "18.9",
+        "valid"
+      ]
+    ],
+    "first_frame_action": "drive",
+    "first_frame_alignment": "OutOfHistory",
+    "first_map_ball": {
+      "ms": "165",
+      "phase": "chase",
+      "x": "5.2",
+      "y": "0.0",
+      "heading": "0.08",
+      "quality": "Good",
+      "path_mm": "5.2",
+      "epoch": "0",
+      "target": "0",
+      "reason": "p0_visual",
+      "bearing": "0.00",
+      "fov": "66.51",
+      "yaw": "0.00",
+      "error_mm": "0.1",
+      "switches": "0",
+      "misses": "0",
+      "drops": "0",
+      "releases": "0",
+      "sectors": "8388611",
+      "guidance": "Legacy",
+      "lost": "0",
+      "frames": "2",
+      "corrections": "0",
+      "pending": "0",
+      "carried": "0",
+      "alignment": "Ok",
+      "objects": "1:Ball:1413.2:-38.0:0.63:Tentative:1408.5:-1.6:1:67.0|",
+      "reset_cause": "Startup",
+      "heading_locks": "0",
+      "contact_loops": "0",
+      "route_solves": "0"
+    }
+  }
+]

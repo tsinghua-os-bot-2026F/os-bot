@@ -3,12 +3,13 @@
 *.py text eol=lf
 *.rs text eol=lf
 akars/src/*.S text eol=lf
-workstream-c/verify/*.S text eol=lf
-workstream-c/out/wired-feedback/vector-check binary
+kernel/verify/*.S text eol=lf
 *.toml text eol=lf
 *.md text eol=lf
 *.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 *.cvimodel binary
+*.onnx binary
+card-tools/boot/boot_cmd.txt -text
 *.dtb binary
 *.bin binary
 *.uimg binary
@@ -16,7 +17,6 @@ workstream-c/out/wired-feedback/vector-check binary
 kernel/**/*.c text eol=lf
 kernel/camera-board-test/results/** -text
 kernel/validation/* text eol=lf
-workstream-c/out/app/akars binary
 *.cmd text eol=crlf
 *.ps1 text eol=lf
 *.cs text eol=lf
@@ -26,6 +26,4 @@ card-tools/boot.its text eol=lf
 card-tools/wired/* text eol=lf
 card-tools/wired/assets/** -text
 card-tools/wired/assets/usr/libexec/*.LICENSE whitespace=-blank-at-eol
-akars/scripts/round4-*-init text eol=lf
-workstream-c/out/**/SHA256SUMS text eol=lf
-workstream-c/out/**/*.txt text eol=lf
+akars/scripts/*-init text eol=lf

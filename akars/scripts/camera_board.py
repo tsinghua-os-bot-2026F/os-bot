@@ -15,7 +15,7 @@ import numpy as np
 import board_fit as fit
 from board_camera import Camera
 
-LOGS = fit.ROOT.parent / "card-logs"
+LOGS = fit.ROOT.parent / "card-tools/local/logs"
 BG, INK, NAVY, BLUE, GREEN, AMBER = "#edf2f7", "#142b41", "#10263b", "#1463c1", "#007559", "#ae5206"
 FONT = "Microsoft YaHei UI"
 

@@ -1,0 +1,20 @@
+[package]
+name = "aka00-kernel-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["wired-feedback"]
+wired-feedback = ["uvc-soi-resync", "jpu-stream-guard"]
+uvc-soi-resync = []
+uvc-eoi-on-boundary = []
+jpu-stream-guard = []
+
+[dependencies]
+log = "0.4"
+
+[lib]
+path = "camera.rs"

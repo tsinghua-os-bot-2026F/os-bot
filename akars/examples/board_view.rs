@@ -20,7 +20,7 @@ fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut request = [0u8];
-    while input.read(&mut request)? == 1 && request == [b'F'] {
+    while input.read(&mut request)? == 1 && request == *b"F" {
         camera.get_frame_into(&mut frame)?;
         output.write_all(b"Y640x360\n")?;
         output.write_all(&frame.pixels[..640 * 360])?;

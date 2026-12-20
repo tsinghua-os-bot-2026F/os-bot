@@ -1,6 +1,6 @@
 # 2026「AI原点杯」SG2002 + StarryOS + `akars` 全栈深度优化方案
 
-本方案基于对工作区系统固件（[AGENT.md](file:///c:/Users/HP/Desktop/os/AGENT.md)、[DEVELOPMENT.md](file:///c:/Users/HP/Desktop/os/DEVELOPMENT.md)、[RACE-PLAN.md](file:///c:/Users/HP/Desktop/os/RACE-PLAN.md)、`starryos.uimg`、`aka-00-sg2002.dtb`）、原卡根文件系统（`aka00-rootfs.img` 中的 `/root/akars.toml`、`/root/log-crawl1.txt`、`/run/akars.log`、`/usr/bin/chenlongos-init`、原车 `/root/akars` 二进制、`tt_pid_test`、样图 `target/race-samples/*.jpg`）以及当前 `akars/`（2026-12-11 离线候选版，见 [RACE-HANDOFF.md](file:///c:/Users/HP/Desktop/os/akars/RACE-HANDOFF.md)）全部源码的逐行审阅。
+本方案基于对工作区系统固件（[AGENT.md](../history/AGENT.md)、[DEVELOPMENT.md](../history/DEVELOPMENT.md)、[RACE-PLAN.md](../history/RACE-PLAN.md)、`starryos.uimg`、`aka-00-sg2002.dtb`）、原卡根文件系统（`aka00-rootfs.img` 中的 `/root/akars.toml`、`/root/log-crawl1.txt`、`/run/akars.log`、`/usr/bin/chenlongos-init`、原车 `/root/akars` 二进制、`tt_pid_test`、样图 `target/race-samples/*.jpg`）以及当前 `akars/`（2026-12-11 离线候选版，见 [RACE-HANDOFF.md](../history/RACE-HANDOFF.md)）全部源码的逐行审阅。
 
 > [!IMPORTANT]
 > **当前候选版已完成的基础工作**（本方案不重复）：修复 `detect` 的 YUV420 离线预处理、I422 直接写入 TPU 张量、复用相机和桶检测工作区缓冲区、`BallTrack` 基础跟踪、冷启动静默与近端裁切二次确认、断帧双轮刹车、`Unknown` 夹爪回读重试、近桶原地对准。
@@ -45,14 +45,14 @@ frame=6  capture=39.4  pre=5.6  fwd=30.7  post=5.2  control=3.1  -> 83.9 ms (11.
 在审阅原卡镜像与当前候选版代码时，发现了 4 个**当前未暴露但上车后会直接导致失败或参数失效的 bug**：
 
 ### 1. 原卡 `/root/akars.toml` 字段错位 + `serde` 静默忽略
-- **证据**：原卡 `/root/akars.toml` 将 `grab_verify = true` 和 `grab_close_tolerance_deg = 15.0` 写在 `[grab]` 段下，并包含 `chassis.crawl_speed`、`bucket.lift_area`、`bucket.lift_turn_ms`。但在 [config.rs](file:///c:/Users/HP/Desktop/os/akars/src/config.rs#L132-L318) 中，`grab_verify` 与 `grab_close_tolerance_deg` 属于 **`[arm]` (`ArmConfig`)**。由于未校验未知键，`toml::from_str` 会**静默丢弃错段参数**，导致赛场改 `[grab].grab_verify` 或容差完全不生效。
+- **证据**：原卡 `/root/akars.toml` 将 `grab_verify = true` 和 `grab_close_tolerance_deg = 15.0` 写在 `[grab]` 段下，并包含 `chassis.crawl_speed`、`bucket.lift_area`、`bucket.lift_turn_ms`。但在 [config.rs](../../akars/src/config.rs#L132-L318) 中，`grab_verify` 与 `grab_close_tolerance_deg` 属于 **`[arm]` (`ArmConfig`)**。由于未校验未知键，`toml::from_str` 会**静默丢弃错段参数**，导致赛场改 `[grab].grab_verify` 或容差完全不生效。
 - **额外发现**：检查原卡 11 月 10 日预编译 `/root/akars` 二进制的字符串，证实原车固件与 `race` 分支 `20822289` 存在差异——原车固件包含防卡死踢车（`crawl_speed`）和近桶侧转抬臂（`lift_area` / `lift_turn_ms`）。上车替换候选版前，必须实测机械臂在 `servo0_lift=150, servo1_lift=95` 姿态下是否能无干涉越过比赛桶沿。
 - **修复方案**：
-  1. 在 [config.rs](file:///c:/Users/HP/Desktop/os/akars/src/config.rs#L401-L433) 的 `config::load()` 中先解析为 `toml::Value`，与合法字段白名单比对，对任何未知/错段键输出醒目 `[config] WARN: ignored unknown key ...`（不中断启动）。
+  1. 在 [config.rs](../../akars/src/config.rs#L401-L433) 的 `config::load()` 中先解析为 `toml::Value`，与合法字段白名单比对，对任何未知/错段键输出醒目 `[config] WARN: ignored unknown key ...`（不中断启动）。
   2. 立即把测试卡 `/root/akars.toml` 中的 `grab_verify`、`grab_close_tolerance_deg` 挪回 `[arm]`。
 
 ### 2. 候选版 `BallTrack::select` 存在“高速转向自盲 8 帧”陷阱
-- **代码定位**：[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L517-L530)
+- **代码定位**：[robot.rs](../../akars/src/robot.rs#L517-L530)
   ```rust
   let selected = if let Some(last) = self.last.filter(|_| self.missed <= grace) {
       valid.filter_map(|item| {
@@ -64,14 +64,14 @@ frame=6  capture=39.4  pre=5.6  fwd=30.7  post=5.2  control=3.1  -> 83.9 ms (11.
       })...
   ```
 - **问题分析**：$\sqrt{0.025} \times 640 \approx 101\text{ px}$。当小车快速转向或遇 1 帧 83 ms 采集卡顿时，画面中**唯一的一颗真球**横向位移完全可能超过 101 px（且小框 `overlap == 0`）。此时由于 `missed <= 8`，`select` 会连续 8 帧（近 0.5 秒）把真球过滤为 `None`，强行触发 `motor.standby()` 甚至进入盲搜！
-- **同类问题**：[bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L236-L241) 的 `(cx - last.cx).abs() <= width / 4`（160 px）在快速转向时同样会滤掉唯一可见真桶。
+- **同类问题**：[bucket.rs](../../akars/src/bucket.rs#L236-L241) 的 `(cx - last.cx).abs() <= width / 4`（160 px）在快速转向时同样会滤掉唯一可见真桶。
 - **修复方案**：
   1. 当有效检测只有 **1 个**（或处于单球初赛模式）且与前一帧尺度连续时，直接放宽门限（例如允许位移至 `0.35 * width`），绝不因门限过死把唯一真目标扔掉。
   2. 多球场景引入**角速度运动预测**：按上一帧轮速差估算球在像面上的预期偏移 $\hat{x}_t = x_{t-1} - k_\omega \cdot (L - R) \cdot \Delta t$，以预测位置为中心做关联匹配。
 
 ### 3. `EMA 滞后 + 裁切抢触发 + 陈旧帧污染` 导致的 `Backoff` 死循环
 - **证据**：原卡 `root/log-crawl1.txt` 第 837–2310 行清楚记录了小车陷入长达 **42 秒**的 `squashed -> Backoff -> BackoffSettle -> backoff gave up -> squashed` 死循环：
-  1. 迫近阶段 `raw_area` 迅速超过抓距并触底裁切，但 `ema`（$\alpha=0.4$）滞后 2–3 帧仍小于 `grab_area`，导致 `engaged == false`，触发 [robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L679-L689) 的 `ball_bottom_clipped && !engaged` 强行进入 `Backoff`。
+  1. 迫近阶段 `raw_area` 迅速超过抓距并触底裁切，但 `ema`（$\alpha=0.4$）滞后 2–3 帧仍小于 `grab_area`，导致 `engaged == false`，触发 [robot.rs](../../akars/src/robot.rs#L679-L689) 的 `ball_bottom_clipped && !engaged` 强行进入 `Backoff`。
   2. `backoff_pulse()` 阻塞 200 ms 后，第一帧取到的是**退车前积压在驱动中的陈旧帧**（`L840: raw=0.863`，下一帧才骤降为 `0.441`），直接把清零后的 `ema` 种子污染成 `0.863`，随后 200 ms（仅 3 帧）内 EMA 衰减不到阈值以下，被迫无限续退或放弃。
 - **修复方案**：
   1. 任何阻塞式动作（`backoff_pulse`、`blind_turn_sequence`、`arm.grab`）结束后，若仍为同步取图，**丢弃 1–2 帧陈旧帧**（更好是用方向三的异步最新帧线程，按时间戳 `frame.ts > action_end` 强约束新帧）。
@@ -79,7 +79,7 @@ frame=6  capture=39.4  pre=5.6  fwd=30.7  post=5.2  control=3.1  -> 83.9 ms (11.
   3. 距离估计算法升级为**抗底部裁切的水平宽度代理**（见方向四 §3），避免球刚擦到底边（如图 `grab_pos.jpg` 距底边仅 ~20 px）就误判贴脸。
 
 ### 4. `BucketPhase::Braking` 严苛复位导致的“桶口前功尽弃”
-- **代码定位**：[bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L820-L838)。在 350 ms 刹车期间，只要任意一帧因反光/惯性点头导致 `area_ratio < area_deposit` 或 `|cx - W/2| > 15 px`，就会调用 `self.start()` **彻底清空状态并退回 `BucketPhase::Find` 原地旋转重搜**！
+- **代码定位**：[bucket.rs](../../akars/src/bucket.rs#L820-L838)。在 350 ms 刹车期间，只要任意一帧因反光/惯性点头导致 `area_ratio < area_deposit` 或 `|cx - W/2| > 15 px`，就会调用 `self.start()` **彻底清空状态并退回 `BucketPhase::Find` 原地旋转重搜**！
 - **修复方案**：刹车复核加入**滞回容差**（如 `area >= area_deposit * 0.85` 且 `|off| <= dead_zone * 2`）以及 2 帧宽限；仅在连续丢失或严重偏离时回退到 `Approaching` 微调，绝不轻易重置到 `Find`。
 
 ---
@@ -88,7 +88,7 @@ frame=6  capture=39.4  pre=5.6  fwd=30.7  post=5.2  control=3.1  -> 83.9 ms (11.
 
 ### 1. 架构升级：采集-CPU-TPU 三级流水线（核心系统优化）
 
-观察 `starryos.uimg` 与 [cviruntime.h](file:///c:/Users/HP/Desktop/os/akars/toolchains/tpu-sdk-sg200x/include/cviruntime.h#L198-L203) 可知，SG2002 的 TPU 通过 `tpu-worker` + TDMA IRQ 异步执行，且 `libcviruntime.so` 原生支持 `CVI_NN_ForwardAsync` / `CVI_NN_ForwardWait`。当前串行循环白白浪费了 TPU 运行期间的 **30.7 ms** CPU 时间：
+观察 `starryos.uimg` 与 [cviruntime.h](../../akars/toolchains/tpu-sdk-sg200x/include/cviruntime.h#L198-L203) 可知，SG2002 的 TPU 通过 `tpu-worker` + TDMA IRQ 异步执行，且 `libcviruntime.so` 原生支持 `CVI_NN_ForwardAsync` / `CVI_NN_ForwardWait`。当前串行循环白白浪费了 TPU 运行期间的 **30.7 ms** CPU 时间：
 
 ```mermaid
 flowchart LR
@@ -114,10 +114,10 @@ flowchart LR
 
 | 模块 | 当前实现与实测耗时 | 优化手段 | 预期耗时 |
 |---|---|---|---:|
-| **YOLO 后处理** ([tpu.rs](file:///c:/Users/HP/Desktop/os/akars/src/tpu.rs#L464-L532)) | 每帧 `src.to_vec()` 分配+拷贝 126 KB FP32 张量，扫描全部 5×6,300 元素；板上 **5.1 ms** | ① `CVI_FMT_FP32` 直接零拷贝借用 `&[f32]` 切片；② 单类特化：只顺序扫 `score` 行（25 KB，L1 友好），仅对超过 `conf` 的 0–15 个锚框读 `cx/cy/w/h`；③ 复用 `Vec<Detection>`；④ 若换 INT8/BF16 输出模型，先将阈值换算到量化域整数再扫 | **< 0.2 ms** |
-| **I422→I420 预处理** ([image_bridge.rs](file:///c:/Users/HP/Desktop/os/akars/src/image_bridge.rs#L426-L465)) | 每帧重填 115 KB 黑边 + 360 次逐行 copy Y + 逐字节均值下采样 UV；板上 **5.6 ms** | ① 静态黑边仅初始化一次（验证 `CVI_NN_Forward` 不改写输入张量后）；② `src_w==dst_w` 时 Y 平面单次连续 `copy_from_slice`；③ UV 垂直下采样改用 **64 位 SWAR 无进位平均** `((a \| b) - (((a ^ b) & 0xFEFE_FEFE_FEFE_FEFE) >> 1))`（一次算 8 字节，与 `(a+b+1)/2` 逐比特等价） | **< 1.5 ms** |
-| **桶色检测** ([bucket.rs](file:///c:/Users/HP/Desktop/os/akars/src/bucket.rs#L349-L413)) | 320×360 色度点逐点 `yuv_to_rgb` + 浮点 `rgb2hsv` 除法；x86 1.56 ms，SG2002 约 **8–12 ms** | ① I422 下纵向 2× 跳行采样（等效 320×180，面积比不变）；② 预计算紧凑 `(Y>>3, U>>2, V>>2)` 32 KB 位表 LUT（整表驻留 L1 Cache），彻底消除浮点与除法；③ 合并掩膜与行游程连通域扫描为单遍 | **< 0.5 ms** |
-| **电机串口与日志** ([motor.rs](file:///c:/Users/HP/Desktop/os/akars/src/motor.rs#L133-L171), [serial.rs](file:///c:/Users/HP/Desktop/os/akars/src/serial.rs#L30-L37)) | 左右轮分两次 `write` + 两次阻塞 `tcdrain()` + 同步 `eprintln!`；板上 **2.8–3.1 ms** | ① 左右轮合并为 16 字节单次 `write_all()`（消除双轮指令时间差导致的起步偏航），热路径去掉 `tcdrain()`；② 同值命令去重（仅变化或超 100 ms 保活才重发）；③ `Cargo.toml` 启用 `opt-level = 3, lto = "fat", codegen-units = 1, panic = "abort"`；④ 比赛模式关闭逐帧串口日志，改为内存缓冲落盘 `/run` | **< 0.3 ms** |
+| **YOLO 后处理** ([tpu.rs](../../akars/src/tpu.rs#L464-L532)) | 每帧 `src.to_vec()` 分配+拷贝 126 KB FP32 张量，扫描全部 5×6,300 元素；板上 **5.1 ms** | ① `CVI_FMT_FP32` 直接零拷贝借用 `&[f32]` 切片；② 单类特化：只顺序扫 `score` 行（25 KB，L1 友好），仅对超过 `conf` 的 0–15 个锚框读 `cx/cy/w/h`；③ 复用 `Vec<Detection>`；④ 若换 INT8/BF16 输出模型，先将阈值换算到量化域整数再扫 | **< 0.2 ms** |
+| **I422→I420 预处理** ([image_bridge.rs](../../akars/src/image_bridge.rs#L426-L465)) | 每帧重填 115 KB 黑边 + 360 次逐行 copy Y + 逐字节均值下采样 UV；板上 **5.6 ms** | ① 静态黑边仅初始化一次（验证 `CVI_NN_Forward` 不改写输入张量后）；② `src_w==dst_w` 时 Y 平面单次连续 `copy_from_slice`；③ UV 垂直下采样改用 **64 位 SWAR 无进位平均** `((a \| b) - (((a ^ b) & 0xFEFE_FEFE_FEFE_FEFE) >> 1))`（一次算 8 字节，与 `(a+b+1)/2` 逐比特等价） | **< 1.5 ms** |
+| **桶色检测** ([bucket.rs](../../akars/src/bucket.rs#L349-L413)) | 320×360 色度点逐点 `yuv_to_rgb` + 浮点 `rgb2hsv` 除法；x86 1.56 ms，SG2002 约 **8–12 ms** | ① I422 下纵向 2× 跳行采样（等效 320×180，面积比不变）；② 预计算紧凑 `(Y>>3, U>>2, V>>2)` 32 KB 位表 LUT（整表驻留 L1 Cache），彻底消除浮点与除法；③ 合并掩膜与行游程连通域扫描为单遍 | **< 0.5 ms** |
+| **电机串口与日志** ([motor.rs](../../akars/src/motor.rs#L133-L171), [serial.rs](../../akars/src/serial.rs#L30-L37)) | 左右轮分两次 `write` + 两次阻塞 `tcdrain()` + 同步 `eprintln!`；板上 **2.8–3.1 ms** | ① 左右轮合并为 16 字节单次 `write_all()`（消除双轮指令时间差导致的起步偏航），热路径去掉 `tcdrain()`；② 同值命令去重（仅变化或超 100 ms 保活才重发）；③ `Cargo.toml` 启用 `opt-level = 3, lto = "fat", codegen-units = 1, panic = "abort"`；④ 比赛模式关闭逐帧串口日志，改为内存缓冲落盘 `/run` | **< 0.3 ms** |
 
 ### 3. StarryOS 内核与驱动级专项优化（仅在独立测试卡 A/B 验证后合入）
 
@@ -125,7 +125,7 @@ flowchart LR
 
 1. **锁定 UVC 曝光与白平衡（强烈推荐）**：`starryos.uimg` 内部已有 `UVC: CT.AeMode` 与 `UVC: PU.WB` 控制代码，且 `root/AKA-00/config.toml` 明确指出廉价 UVC 自动曝光/AWB 会周期性抖动。新增 `ioctl` 在赛前固定**较短手动曝光**（消除高速追球时的运动模糊拖影！）和**固定白平衡**（防止红/蓝桶色相漂移！）。
 2. **驱动内静默重试坏帧 + 帧序号返回**：`log-crawl1.txt` 中多次出现 `I/O error (os error 5)`，应用层被迫 `sleep(100 ms)` 并清空全部跟踪态。在 `cvi_usb_camera.rs` 内对单帧 USB/JPU 偶发错误立刻在内核丢弃并等下一帧（仅连续 3 帧失败才返回 `EIO`），避免把短暂干扰放大成 100 ms 失控。
-3. **JPU 直接输出 I420 + `mmap` / ION 零拷贝**：当前 `ioctl(cmd=4)` 每次把 460 KB I422 帧从内核 DMA 缓冲 `copy_to_user` 到用户态，用户态再转 I420 写到 TPU ION 内存。若内核 JPU 改为直接输出 I420（或将 DMA 缓冲通过 `mmap` / 物理地址导出，配合 [cviruntime.h](file:///c:/Users/HP/Desktop/os/akars/toolchains/tpu-sdk-sg200x/include/cviruntime.h#L265) 的 `CVI_NN_SetTensorPhysicalAddr`），可彻底消灭 `capture` 复制与 `pre` 转换，单帧再省 **5–7 ms**。
+3. **JPU 直接输出 I420 + `mmap` / ION 零拷贝**：当前 `ioctl(cmd=4)` 每次把 460 KB I422 帧从内核 DMA 缓冲 `copy_to_user` 到用户态，用户态再转 I420 写到 TPU ION 内存。若内核 JPU 改为直接输出 I420（或将 DMA 缓冲通过 `mmap` / 物理地址导出，配合 [cviruntime.h](../../akars/toolchains/tpu-sdk-sg200x/include/cviruntime.h#L265) 的 `CVI_NN_SetTensorPhysicalAddr`），可彻底消灭 `capture` 复制与 `pre` 转换，单帧再省 **5–7 ms**。
 4. **运行环境确定性**：比赛卡确认停用 `/etc/init.d/chenlongos-sync`（避免运行中途全局 `sync` 阻塞 TF 卡）、不启 SPI 屏；必要时用 `sched_setscheduler(SCHED_FIFO)` 提升 `akars` 控制线程实时优先级。
 
 ---
@@ -175,14 +175,14 @@ flowchart LR
     $$v(z) = \mathrm{clamp}\!\left(v_{\min} + k_v \cdot (z - z_{\text{brake}}),\; v_{\min},\; v_{\max}\right)$$
     远处满速冲刺（`65–80`），距球 30–35 cm 起平滑减速，利用面积增长率 $\dot{a}$ 预测制动提前量，在 `grab_area` 甜区精准一次性刹停（`CMD_BRAKE`），**消灭“冲过头→退车→再追”**。
 - **中期升级（接入编码器协议）**：
-  - 核实 ESP32 `GET_STATUS` / `CMD_MOVE_DISTANCE` 协议帧并在 [motor.rs](file:///c:/Users/HP/Desktop/os/akars/src/motor.rs) 封装：
+  - 核实 ESP32 `GET_STATUS` / `CMD_MOVE_DISTANCE` 协议帧并在 [motor.rs](../../akars/src/motor.rs) 封装：
     1. **实时 2D 里程计 $(x, y, \theta)$**：用于决赛桶位航向记忆、有界探索、精确转角；
     2. **防卡死/防打滑检测**：下发驱动但连续 300–500 ms 编码器增量为 0 时，立即递增起步助力或触发脱困，取代原车盲目的 `crawl` 高速猛踢；
     3. **电池电压无关的精准定位**：即使电量从满电降到 70%，减速距离与转向角保持一致。
 
 ### 2. 消灭 700 ms 开环盲转：偏心目标点闭环视觉伺服
 
-- **现状缺陷**：[robot.rs](file:///c:/Users/HP/Desktop/os/akars/src/robot.rs#L1172-L1213) 追球瞄准图像中心 $W/2 = 320$，停稳后再做 `2 × (250 + 100) = 700 ms` 开环盲转补偿夹爪相对相机的横向安装偏距 $\Delta X$。这既每球白亏 **0.7 秒**，又受地面摩擦与电量波动影响。
+- **现状缺陷**：[robot.rs](../../akars/src/robot.rs#L1172-L1213) 追球瞄准图像中心 $W/2 = 320$，停稳后再做 `2 × (250 + 100) = 700 ms` 开环盲转补偿夹爪相对相机的横向安装偏距 $\Delta X$。这既每球白亏 **0.7 秒**，又受地面摩擦与电量波动影响。
 - **闭环替代方案**：
   - 按小孔成像原理，夹爪正前方距离 $z$ 处的球在像面中的目标横坐标随距离（面积比 $a$）单调平滑偏移：
     $$u_{\text{target}}(a) = \frac{W}{2} + u_{\text{grab\_offset}} \cdot \sqrt{\frac{a}{a_{\text{grab}}}}$$
@@ -201,7 +201,7 @@ flowchart LR
 
 ## 六、方向四：机械臂提速与“手-车并行”重叠（最大单项收益：3.7 s → ~1.1 s）
 
-[arm.rs](file:///c:/Users/HP/Desktop/os/akars/src/arm.rs#L89-L107) 的阻塞抓取序列是初赛耗时第一大户。将阻塞 `arm.grab()` 改造为**非阻塞状态机 + 分轴独立时间 + 手车并行**：
+[arm.rs](../../akars/src/arm.rs#L89-L107) 的阻塞抓取序列是初赛耗时第一大户。将阻塞 `arm.grab()` 改造为**非阻塞状态机 + 分轴独立时间 + 手车并行**：
 
 ```mermaid
 sequenceDiagram
@@ -235,7 +235,7 @@ sequenceDiagram
    - 对应的等待时间仅比运动时间多留 `30–60 ms` 机械余量（而非当前 `T=1000` 却 `sleep=1500` 白等 500 ms），总纯抓取机械耗时可从 **3,700 ms 压到 ~1,100–1,300 ms**。
 2. **多舵机同步发包 & 非阻塞串口回读**：
    - 同一动作的 `servo0/1/2` 合并为一次串口写入（验证 ZP10S 是否支持 `{#000P...T...!#001P...T...!}` 组指令，即使拆包也只做一次写缓冲，不逐条 `tcdrain`）。
-   - [serial.rs](file:///c:/Users/HP/Desktop/os/akars/src/serial.rs#L39-L55) 的 `read_byte` 改为 `poll()` + 32 字节块读（消除 2 ms 轮询睡眠抖动），缩短 `PRAD` 查询耗时。
+   - [serial.rs](../../akars/src/serial.rs#L39-L55) 的 `read_byte` 改为 `poll()` + 32 字节块读（消除 2 ms 轮询睡眠抖动），缩短 `PRAD` 查询耗时。
 3. **预下探（Pre-Lower）与边抬边转（Lift-While-Turning）**：
    - **合规核对**：初赛仅限制“开始时机械臂处于规定初始姿态”，任务启动后全程自主。需现场拍一帧验证悬停预降位是否遮挡摄像头底部或擦地；只要不遮镜头，即可与末段减速完全并行，把“下探”时间几乎归零。
    - **两段式 `PRAD` 校验**：闭爪后 25 ms 初验（空爪秒放弃，不白抬臂），抬臂到位后二次非阻塞复验（防抬臂途中掉球）。球离地 ~180 ms 后底盘即可启动转向找桶，把抬臂后半段与找桶旋转完全重叠！

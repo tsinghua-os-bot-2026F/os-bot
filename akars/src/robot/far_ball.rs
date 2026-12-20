@@ -1,6 +1,5 @@
-//! Second look at distant balls for the wired field profiles. Keep the
-//! 640x360 coordinate system and the same score threshold as full-frame
-//! tracking.
+//! Second look at distant balls in the original 640x360 coordinate system.
+//! P2-race also accepts weak native crops after three matching camera frames.
 use super::{GrabPhase, InferTiming, InferenceConfig, Instant, Motor, RobotState, YoloModel};
 use crate::{
     camera::CameraFrame,
@@ -15,6 +14,7 @@ const H: usize = 224;
 const TOP: usize = 80;
 const RIGHT: usize = 640 - W;
 const SURVEY_TRACKS: usize = 24;
+const P2_FOLLOW_WIDTH: f32 = 96.;
 
 #[derive(Clone, Copy)]
 pub(super) enum Window {
@@ -26,6 +26,19 @@ pub(super) enum Window {
 }
 
 impl Window {
+    fn needs_crop(self, detections: &[Detection], conf: f32, p2: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Survey(_) => true,
+            _ => !detections.iter().any(|d| {
+                d.cls == 0
+                    && d.score.is_finite()
+                    && d.score >= conf
+                    && !matches!(self, Self::Follow(last) if p2 && !similar(last, d.bbox))
+            }),
+        }
+    }
+
     pub(super) fn for_hunt(robot: &RobotState, motor: &Motor, cfg: &Config, now: Instant) -> Self {
         if !matches!(robot.grab_phase, GrabPhase::Idle)
             || robot.bucket.is_active()
@@ -38,7 +51,8 @@ impl Window {
         }
         if !robot.scan.active() {
             if let Some(last) = robot.track.last {
-                if last.w <= 56. && robot.track.missed < cfg.grab.lost_grace_frames {
+                let limit = if cfg.p2_race() { P2_FOLLOW_WIDTH } else { 56. };
+                if last.w <= limit && robot.track.missed < cfg.grab.lost_grace_frames {
                     return Self::Follow(last);
                 }
             }
@@ -68,8 +82,37 @@ impl Window {
     }
 }
 
+// Give a short dropout to the visual track before the planner starts a memory
+// turn. The ordinary miss path brakes and counts each frame, including frames
+// where a different ball is the only full-frame detection.
+pub(super) fn waiting_for_ball(robot: &RobotState, detections: &[Detection], cfg: &Config) -> bool {
+    if !cfg.p2_race()
+        || !cfg.chassis.far_ball_review
+        || robot.scan.active()
+        || robot.track.missed >= cfg.grab.lost_grace_frames
+        || robot.spatial.alignment != crate::odometry::Alignment::Ok
+        || robot.spatial.quality == crate::odometry::Quality::Lost
+    {
+        return false;
+    }
+    let Some(last) = robot.track.last.filter(|b| b.w <= P2_FOLLOW_WIDTH) else {
+        return false;
+    };
+    // A turn can move a ball farther than the pixel gate in a single frame.
+    // An odometry-aligned observation of the same ID still counts.
+    let mapped = robot
+        .spatial
+        .plan
+        .locked
+        .and_then(|id| robot.spatial.world.get(id))
+        .is_some_and(|item| item.visible());
+    !mapped && Window::Follow(last).needs_crop(detections, robot.ball_conf, true)
+}
+
 #[derive(Default)]
 pub(super) struct Review {
+    p2_race: bool,
+    streak: u8,
     crop: CameraFrame,
     boxes: Vec<Detection>,
     pending: Option<(Stamp, Box2d, usize)>,
@@ -114,13 +157,13 @@ fn similar(a: Box2d, b: Box2d) -> bool {
         && (0.60..=1.65).contains(&(a.w / b.w))
 }
 
-fn remap(mut d: Detection, left: usize, conf: f32) -> Option<Detection> {
+fn remap(mut d: Detection, left: usize, conf: f32, max_side: f32) -> Option<Detection> {
     let b = &mut d.bbox;
     if d.cls != 0
         || !d.score.is_finite()
         || d.score < conf
-        || !(8.0..=64.).contains(&b.w)
-        || !(8.0..=64.).contains(&b.h)
+        || !(8.0..=max_side).contains(&b.w)
+        || !(8.0..=max_side).contains(&b.h)
         || !(0.65..=1.5).contains(&(b.w / b.h))
         || !(b.x > b.w * 0.5 + 1. && b.x < W as f32 - b.w * 0.5 - 1.)
         || !(b.y > b.h * 0.5 + 1. && b.y < H as f32 - b.h * 0.5 - 1.)
@@ -135,7 +178,7 @@ fn remap(mut d: Detection, left: usize, conf: f32) -> Option<Detection> {
 
 // The overview and a native crop see the same exposure. A second box on the
 // same pixels is neither another obstacle nor an independent confirmation.
-fn merge_survey(detections: &mut Vec<Detection>, crop: Detection) {
+fn merge_crop(detections: &mut Vec<Detection>, crop: Detection) {
     if let Some(existing) = detections
         .iter_mut()
         .find(|d| d.cls == 0 && crate::detector::cal_iou(d.bbox, crop.bbox) > 0.40)
@@ -209,9 +252,15 @@ impl Review {
             && (cfg.chassis.far_ball_review
                 || std::env::var("AKARS_P0_REVIEW").as_deref() == Ok("1"));
         if enabled {
-            eprintln!("[far-ball] native=384x224 top={TOP} confirm=2 short_turn=true");
+            eprintln!(
+                "[far-ball] native=384x224 top={TOP} confirm=2 p2_race={} short_turn=true",
+                cfg.p2_race()
+            );
         }
-        enabled.then(Self::default)
+        enabled.then(|| Self {
+            p2_race: cfg.p2_race(),
+            ..Self::default()
+        })
     }
 
     fn previous(&self, stamp: Stamp) -> Option<(Box2d, usize)> {
@@ -225,6 +274,37 @@ impl Review {
 
     pub(super) fn verifying(&self) -> bool {
         self.pending.is_some()
+    }
+
+    fn confirm_crop(
+        &mut self,
+        stamp: Stamp,
+        left: usize,
+        previous: Option<(Box2d, usize)>,
+        window: Window,
+        candidate: &mut Detection,
+        conf: f32,
+    ) -> bool {
+        let bounds = candidate.bbox;
+        let matched = previous.is_some_and(|(old, _)| similar(old, bounds));
+        self.streak = if matched
+            && previous.is_some_and(|(old, _)| crate::detector::cal_iou(old, bounds) > 0.25)
+        {
+            self.streak.saturating_add(1)
+        } else {
+            1
+        };
+        self.pending = Some((stamp, bounds, left));
+        if candidate.score < conf {
+            if !self.p2_race || self.streak < 3 {
+                return false;
+            }
+            candidate.score = conf;
+        }
+        match window {
+            Window::Follow(last) => similar(last, bounds),
+            _ => matched,
+        }
     }
 
     pub(super) fn finish(self) {
@@ -263,22 +343,15 @@ impl Review {
         if !matches!(window, Window::Survey(_)) {
             self.survey_tracks.clear();
         }
-        if matches!(window, Window::Off)
-            || (frame.width, frame.height) != (640, 360)
+        if (frame.width, frame.height) != (640, 360)
             || frame.pixels.len() < 640 * 360 * 2
             || stamp.delivered.elapsed().as_millis() > 70
-            || (!matches!(window, Window::Survey(_))
-                && detections.iter().any(|d| d.cls == 0 && d.score >= conf))
+            || !window.needs_crop(detections, conf, self.p2_race)
         {
             return Ok(());
         }
         // At most one extra pass per frame. Alternate overlapping windows when
         // the full-frame detector is completely silent, even below HINT_CONF.
-        let anchor = if let Window::Follow(last) = window {
-            Some(last)
-        } else {
-            previous.map(|p| p.0)
-        };
         let weak = detections
             .iter()
             .filter(|d| {
@@ -336,11 +409,11 @@ impl Review {
             let mut survey = self
                 .boxes
                 .iter()
-                .filter_map(|&d| remap(d, left, super::field::HINT_CONF))
+                .filter_map(|&d| remap(d, left, super::field::HINT_CONF, 64.))
                 .collect::<Vec<_>>();
             self.survey_observations(&mut survey, stamp.sequence, conf);
             for d in survey {
-                merge_survey(detections, d);
+                merge_crop(detections, d);
                 self.accepted += 1;
             }
             return Ok(());
@@ -353,23 +426,32 @@ impl Review {
             self.scenes
                 .push((stamp.sequence, frame.pixels[..640 * 360 * 2].to_vec()));
         }
+        // Allow growth as the robot passes from far to mid range. A new
+        // acquisition still has the original 64 px and two-frame gates.
+        let max_side = match window {
+            Window::Follow(last) if self.p2_race => (last.w * 1.3).clamp(64., 112.),
+            _ => 64.,
+        };
+        let floor = if self.p2_race && matches!(window, Window::Search | Window::Follow(_)) {
+            conf.min(0.35)
+        } else {
+            conf
+        };
         let best = self
             .boxes
             .iter()
-            .filter_map(|&d| remap(d, left, conf))
+            .filter_map(|&d| remap(d, left, floor, max_side))
             .filter(|d| !matches!(window, Window::Follow(last) if !similar(last,d.bbox)))
             .max_by(|a, b| a.score.total_cmp(&b.score));
-        if let Some(d) = best {
-            // New targets require agreement on independent camera frames.
-            // A recent track still requires an actual high-score box now.
-            let accepted = anchor.is_some_and(|b| similar(b, d.bbox));
-            self.pending = Some((stamp, d.bbox, left));
+        if let Some(mut d) = best {
+            let raw = d.score;
+            let accepted = self.confirm_crop(stamp, left, previous, window, &mut d, conf);
             if accepted {
                 self.accepted += 1;
-                detections.push(d);
+                merge_crop(detections, d);
             }
             eprintln!("[far-ball] seq={} left={left} score={:.3} cx={:.1} cy={:.1} w={:.1} accepted={accepted} extra_us={}",
-                stamp.sequence, d.score, d.bbox.x, d.bbox.y, d.bbox.w, start.elapsed().as_micros());
+                stamp.sequence, raw, d.bbox.x, d.bbox.y, d.bbox.w, start.elapsed().as_micros());
         } else if self.attempts <= 2 || self.attempts.is_multiple_of(10) {
             let peak = self
                 .boxes
@@ -393,6 +475,89 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn p2_follows_the_original_ball_past_56px_despite_another_strong_box() {
+        let mut cfg: Config = toml::from_str(include_str!("../../profiles/08-p2.toml")).unwrap();
+        cfg.race_recovery = true;
+        let mut robot = RobotState::default();
+        let last = Box2d {
+            x: 310.,
+            y: 205.,
+            w: 74.,
+            h: 72.,
+        };
+        robot.track.last = Some(last);
+        let window = Window::for_hunt(&robot, &Motor::mock(), &cfg, Instant::now());
+        assert!(matches!(window, Window::Follow(_)));
+        let other = Detection {
+            bbox: Box2d { x: 540., ..last },
+            score: 0.95,
+            ..Default::default()
+        };
+        let mut frame = vec![other];
+        assert!(window.needs_crop(&frame, 0.5, true));
+        let crop = Detection {
+            bbox: Box2d {
+                x: 194.,
+                y: 128.,
+                w: 80.,
+                h: 78.,
+            },
+            score: 0.72,
+            ..Default::default()
+        };
+        let left = center_left(last.x);
+        assert!(remap(crop, left, 0.5, 64.).is_none());
+        merge_crop(&mut frame, remap(crop, left, 0.5, 96.).unwrap());
+        assert!(!window.needs_crop(&frame, 0.5, true));
+        assert_eq!(
+            robot
+                .track
+                .select(&frame, 640, 360, 8, None)
+                .unwrap()
+                .bbox
+                .x,
+            312.
+        );
+    }
+
+    #[test]
+    fn weak_p2_crops_need_three_fresh_overlapping_views() {
+        let mut review = Review {
+            p2_race: true,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut check = |sequence, x| {
+            let delivered = start + Duration::from_millis(sequence * 50);
+            let stamp = Stamp {
+                sequence,
+                requested: delivered,
+                delivered,
+            };
+            let mut d = Detection {
+                bbox: Box2d {
+                    x,
+                    y: 195.,
+                    w: 16.,
+                    h: 16.,
+                },
+                score: 0.38,
+                ..Default::default()
+            };
+            let previous = review.previous(stamp);
+            let ok = review.confirm_crop(stamp, 0, previous, Window::Search, &mut d, 0.5);
+            assert_eq!(d.score >= 0.5, ok);
+            ok
+        };
+        assert!(!check(1, 160.));
+        assert!(!check(2, 161.));
+        assert!(!check(4, 160.));
+        assert!(!check(5, 221.));
+        assert!(!check(6, 220.));
+        assert!(check(7, 222.));
+    }
+
+    #[test]
     fn survey_merges_repeat_pixels_but_keeps_both_neighbours() {
         let obs = |x, w, score| Detection {
             bbox: Box2d {
@@ -405,8 +570,8 @@ mod tests {
             ..Default::default()
         };
         let mut frame = vec![obs(325.3, 13.4, 0.373), obs(193., 14., 0.261)];
-        merge_survey(&mut frame, obs(324.7, 16.4, 0.627));
-        merge_survey(&mut frame, obs(455., 14., 0.739));
+        merge_crop(&mut frame, obs(324.7, 16.4, 0.627));
+        merge_crop(&mut frame, obs(455., 14., 0.739));
         assert_eq!(frame.len(), 3);
         assert_eq!(frame[0].score, 0.627);
         assert_eq!(frame[1].score, 0.261);
@@ -466,14 +631,14 @@ mod tests {
             score: 0.261,
             ..Default::default()
         };
-        assert!(remap(d, RIGHT, 0.5).is_none());
+        assert!(remap(d, RIGHT, 0.5, 64.).is_none());
         d.score = 0.627;
-        let b = remap(d, RIGHT, 0.5).unwrap().bbox;
+        let b = remap(d, RIGHT, 0.5, 64.).unwrap().bbox;
         assert_eq!((b.x, b.y, b.w, b.h), (576., 195., 22., 21.));
         assert!(similar(b, Box2d { x: 578., ..b }));
         assert!(!similar(b, Box2d { x: 226., ..b }));
         d.bbox.x = 378.;
-        assert!(remap(d, RIGHT, 0.5).is_none());
+        assert!(remap(d, RIGHT, 0.5, 64.).is_none());
     }
 
     #[test]

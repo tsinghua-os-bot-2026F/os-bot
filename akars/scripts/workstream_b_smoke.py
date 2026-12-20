@@ -109,7 +109,7 @@ def gates(data, model_path, reference_path, report, final=False):
     import onnxruntime as ort
     import pyruntime_cvi
 
-    legacy = runpy.run_path(str(Path(__file__).with_name("round4-raw-smoke.py")))
+    legacy = runpy.run_path(str(Path(__file__).with_name("raw-smoke.py")))
     reference = ort.InferenceSession(
         str(reference_path), providers=["CPUExecutionProvider"]
     )

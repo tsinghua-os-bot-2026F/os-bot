@@ -51,8 +51,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=30, choices=range(2, 301), metavar="2..300")
     parser.add_argument("--rounds", type=int, default=3, choices=range(1, 11))
     args = parser.parse_args()
-    folder = bench.ROOT / "card-logs" / time.strftime("camera-feedback-%Y%m%d-%H%M%S")
-    folder.mkdir()
+    folder = bench.ROOT / "card-tools/local/logs" / time.strftime("camera-feedback-%Y%m%d-%H%M%S")
+    folder.mkdir(parents=True)
     print(folder, flush=True)
     stage = bench.ssh("mktemp -d /tmp/feedback-XXXXXX")
     if not re.fullmatch(r"/tmp/feedback-[a-zA-Z0-9]+", stage):

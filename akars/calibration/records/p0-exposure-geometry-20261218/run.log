@@ -1,0 +1,228 @@
+warning: `/home/ljc/.cargo/config` is deprecated in favor of `config.toml`
+  |
+  = help: if you need to support cargo 1.38 or earlier, you can symlink `config` to `config.toml`
+   Compiling akars v0.1.0 (/tmp/tmp.pfFuStAICS)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 11.57s
+     Running unittests src/lib.rs (/home/ljc/.cache/akars-scalar-host-final/debug/deps/akars-ed82ee302c6c5d87)
+
+running 1 test
+[ball-candidate] seq=4 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[detect] area=0.002 ema=0.002 cx=314 off=-11 w=20 h=20 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+ROW,P0,d180,191.000,0.00410,false,0.0,6,6,6,0,6,p0_visual
+[ball-candidate] seq=4 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[detect] area=0.001 ema=0.001 cx=308 off=-16 w=14 h=14 conf=0.715 centered=false
+[ball-candidate] seq=5 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+ROW,P0,d240,188.000,-0.00205,false,0.0,6,6,6,0,6,p0_visual
+[ball-candidate] seq=4 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+ROW,P0,S1_162,206.050,0.03494,true,1319.3,0,6,0,0,0,p0_visual
+[ball-candidate] seq=4 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+ROW,P0,S1_196,202.750,0.02818,true,1445.9,0,6,0,0,0,p0_visual
+[ball-candidate] seq=4 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+ROW,P0,S1_234,207.450,0.03781,false,0.0,0,6,0,0,0,p0_visual
+[ball-candidate] seq=4 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[detect] area=0.002 ema=0.002 cx=343 off=17 w=24 h=22 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=nearest quality=Good
+[ball-candidate] seq=7 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+ROW,P0,S3_1,203.600,0.02992,true,1325.4,6,6,6,1,6,p0_visual
+[ball-candidate] seq=4 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[detect] area=0.002 ema=0.002 cx=342 off=17 w=21 h=20 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=nearest quality=Good
+[ball-candidate] seq=7 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+ROW,P0,S3_2,202.950,0.02859,true,1415.2,6,6,6,1,6,p0_visual
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[detect] area=0.001 ema=0.001 cx=329 off=6 w=12 h=12 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=nearest quality=Good
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+ROW,P0,ideal240,197.133,0.01667,true,2430.0,6,6,6,1,6,p0_visual
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[detect] area=0.000 ema=0.000 cx=329 off=6 w=10 h=10 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+ROW,P0,ideal280,195.971,0.01429,false,0.0,6,6,6,0,6,p0_visual
+[ball-candidate] seq=4 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[detect] area=0.002 ema=0.002 cx=314 off=-11 w=20 h=20 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+ROW,P1,d180,191.000,0.00410,false,0.0,6,6,6,0,6,vision_only
+[ball-candidate] seq=4 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[detect] area=0.001 ema=0.001 cx=308 off=-16 w=14 h=14 conf=0.715 centered=false
+[ball-candidate] seq=5 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+ROW,P1,d240,188.000,-0.00205,false,0.0,6,6,6,0,6,vision_only
+[ball-candidate] seq=4 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+ROW,P1,S1_162,206.050,0.03494,true,1319.3,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+ROW,P1,S1_196,202.750,0.02818,true,1445.9,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+ROW,P1,S1_234,207.450,0.03781,false,0.0,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[detect] area=0.002 ema=0.002 cx=343 off=17 w=24 h=22 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+ROW,P1,S3_1,203.600,0.02992,true,1325.4,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[detect] area=0.002 ema=0.002 cx=342 off=17 w=21 h=20 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+ROW,P1,S3_2,202.950,0.02859,true,1415.2,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[detect] area=0.001 ema=0.001 cx=329 off=6 w=12 h=12 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+ROW,P1,ideal240,197.133,0.01667,true,2430.0,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[detect] area=0.000 ema=0.000 cx=329 off=6 w=10 h=10 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+ROW,P1,ideal280,195.971,0.01429,false,0.0,6,6,6,0,6,vision_only
+[ball-candidate] seq=4 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[detect] area=0.002 ema=0.002 cx=314 off=-11 w=20 h=20 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=314.0 cy=181.0 w=20.0 h=20.0 reason=valid
+ROW,P2,d180,191.000,0.00410,false,0.0,6,6,6,0,6,vision_only
+[ball-candidate] seq=4 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[detect] area=0.001 ema=0.001 cx=308 off=-16 w=14 h=14 conf=0.715 centered=false
+[ball-candidate] seq=5 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=308.0 cy=181.0 w=14.0 h=14.0 reason=valid
+ROW,P2,d240,188.000,-0.00205,false,0.0,6,6,6,0,6,vision_only
+[ball-candidate] seq=4 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=576.3 cy=195.3 w=22.5 h=21.5 reason=below_conf
+ROW,P2,S1_162,206.050,0.03494,true,1319.3,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=226.1 cy=192.6 w=21.2 h=20.3 reason=below_conf
+ROW,P2,S1_196,202.750,0.02818,true,1445.9,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=5 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=6 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=7 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=8 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+[ball-candidate] seq=9 score=0.261 cx=533.6 cy=196.6 w=20.6 h=21.7 reason=below_conf
+ROW,P2,S1_234,207.450,0.03781,false,0.0,0,6,0,0,0,vision_only
+[ball-candidate] seq=4 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[detect] area=0.002 ema=0.002 cx=343 off=17 w=24 h=22 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=343.6 cy=192.8 w=23.5 h=21.6 reason=valid
+ROW,P2,S3_1,203.600,0.02992,true,1325.4,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[detect] area=0.002 ema=0.002 cx=342 off=17 w=21 h=20 conf=0.627 centered=false
+[ball-candidate] seq=5 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=6 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=8 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+[ball-candidate] seq=9 score=0.627 cx=342.6 cy=193.0 w=21.4 h=19.9 reason=valid
+ROW,P2,S3_2,202.950,0.02859,true,1415.2,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[detect] area=0.001 ema=0.001 cx=329 off=6 w=12 h=12 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[planner] kind=Ball previous=None target=Some(1) reason=global quality=Good
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=191.0 w=12.2 h=12.2 reason=valid
+ROW,P2,ideal240,197.133,0.01667,true,2430.0,6,6,6,1,6,tracking
+[ball-candidate] seq=4 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[detect] area=0.000 ema=0.000 cx=329 off=6 w=10 h=10 conf=0.715 centered=true
+[ball-candidate] seq=5 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=6 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=7 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=8 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+[ball-candidate] seq=9 score=0.715 cx=329.0 cy=190.7 w=10.5 h=10.5 reason=valid
+ROW,P2,ideal280,195.971,0.01429,false,0.0,6,6,6,0,6,vision_only
+test robot::exposure_geometry_diagnostic::replay_screenshot_and_vehicle_boxes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 248 filtered out; finished in 6.13s
+

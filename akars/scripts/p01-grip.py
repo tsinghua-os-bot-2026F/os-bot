@@ -1,4 +1,4 @@
-"""Wired, operator-confirmed AKARS grip calibration. See 16-夹爪标定.cmd."""
+"""Wired, operator-confirmed AKARS grip calibration. See tools/16-夹爪标定.cmd."""
 import argparse
 import csv
 import hashlib
