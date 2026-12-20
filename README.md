@@ -1,5 +1,7 @@
 # os-bot
 
+# 我们是冠军🏆
+
 2026「AI原点杯」全国高校机器人网球抓取大赛（SG2002 + StarryOS / ChenLongOS + Rust `akars`）代码、内核补丁与全轮次优化文档仓库。
 
 ## 仓库目录结构
