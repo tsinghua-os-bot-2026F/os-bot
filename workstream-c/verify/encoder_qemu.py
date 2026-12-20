@@ -32,8 +32,11 @@ def compare(source, bench, report, *kernels):
             shutil.copyfile(source, image)
             put(image, scratch, "/lib/libc.so", (sysroot / "usr/lib64/lp64d/libc.so").read_bytes())
             put(image, scratch, "/root/enc-test", bench.read_bytes())
-            if b"[race] p0 start_uptime=" in kernel.read_bytes():
-                put(image, scratch, "/root/aka00-race-p0", b"P0\n")
+            payload = kernel.read_bytes()
+            marker = next((mode for mode in ("P3-race", "P2-race", "p0")
+                           if f"[race] {mode} start_uptime=".encode() in payload), None)
+            if marker:
+                put(image, scratch, "/root/aka00-race-" + marker[:2].lower(), b"probe\n")
                 put(image, scratch, "/root/akars", PROBE.split(b"echo STORAGE_PROBE_OK")[0])
                 put(image, scratch, "/usr/bin/chenlongos-init",
                     b"#!/bin/sh\ncat /tmp/race.log\necho STORAGE_PROBE_OK\n")

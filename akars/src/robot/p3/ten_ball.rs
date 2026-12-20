@@ -296,8 +296,9 @@ fn fixture(field: usize, error: f32, now: Instant) -> (Spatial, Mission) {
     (s, m)
 }
 
-fn round(field: usize, error: f32) -> usize {
-    let cfg = config();
+fn round(field: usize, error: f32, race: bool) -> usize {
+    let mut cfg = config();
+    cfg.race_recovery = race;
     let now = Instant::now();
     let (mut s, mut m) = fixture(field, error, now);
     let mut group = plan::Group::default();
@@ -357,7 +358,13 @@ fn round(field: usize, error: f32) -> usize {
 fn both_235_courts_complete_ten_distinct_planned_deliveries() {
     for field in [1, 2] {
         for error in [25., 85.] {
-            assert_eq!(round(field, error), 10, "field={field} error={error}");
+            for race in [false, true] {
+                assert_eq!(
+                    round(field, error, race),
+                    10,
+                    "field={field} error={error} race={race}"
+                );
+            }
         }
     }
 }

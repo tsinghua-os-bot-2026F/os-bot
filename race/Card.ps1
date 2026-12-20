@@ -1,6 +1,7 @@
 #requires -Version 7.2
 param(
     [Parameter(Mandatory)][ValidateSet('read','write','restore')][string]$Action,
+    [ValidateSet("p2","p3")][string]$Variant = "p2",
     [switch]$CheckOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -13,7 +14,7 @@ $guard = $null
 function Invoke-RaceStage([string]$Mode, [string]$SourceStamp) {
     $params = @($Mode, $stamp)
     if ($SourceStamp) { $params += $SourceStamp }
-    & wsl.exe -d Ubuntu --cd $root --exec python3 -IBu race/card.py @params
+    & wsl.exe -d Ubuntu --cd $root --exec env "AKA_RACE_MODE=$($Variant.ToLowerInvariant())" python3 -IBu race/card.py @params
     if ($LASTEXITCODE -ne 0) { throw "处理镜像失败 $Mode，已停止后续操作。" }
 }
 
@@ -33,6 +34,7 @@ function Invoke-RaceDevice([string]$Task) {
 
 try {
     $Action = $Action.ToLowerInvariant()
+    if ($Action -eq "write") { Write-Host "已选择 $($Variant.ToUpperInvariant())-race，双桶十球，上电启动，无整轮时限。" }
     $store = Get-CardBackupStore
     Invoke-RaceStage "check-$Action"
     if ($CheckOnly) { Write-Host "比赛版 $Action 本地预检通过，未访问物理磁盘。"; return }

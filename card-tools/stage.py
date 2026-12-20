@@ -36,6 +36,7 @@ EDITABLE = {
     **{f'root/tennis{width}-raw.cvimodel': '0644' for width in (320, 384, 512)},
     **{f'root/profiles/{name}.toml': '0644' for name in (
         '01-safe-baseline', '02-prelim-fast', '03-finals-10ball', 'race-card')},
+    'root/akars-p2.toml': '0644',
 }
 LOGS = {
     'root/wired.log': 'wired.log', 'root/wired.prev.log': 'wired.prev.log',
@@ -502,11 +503,13 @@ def stage(mode, job):
         fat, old = split_card(backup, work)
         readable, repaired = checked_root(old, work, job)
         baseline = readable if repaired else old
-        if mode == 'pull' and extract(readable, 'root/aka00-race-p0', job / 'logs/race.json'):
+        race_mode = next((v for v in ('p3', 'p2', 'p0') if mode == 'pull'
+                          and extract(readable, 'root/aka00-race-' + v, job / 'logs/race.json')), None)
+        if race_mode:
             for name in ('race.log', 'control.csv', 'map.csv', 'race.log.prev', 'control.csv.prev',
                          'map.csv.prev', 'akars.toml'):
                 extract(readable, 'root/' + name, job / 'logs' / name)
-            (job / 'race-only').write_text('P0\n')
+            (job / 'race-only').write_text('P0\n' if race_mode == 'p0' else race_mode.upper() + '-race\n')
             print('已识别比赛版，保留本机离线镜像。')
             return
         export_logs(readable, job / 'logs')

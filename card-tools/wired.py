@@ -5,6 +5,7 @@ import secrets
 import shutil
 import sys
 import tempfile
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stage import (BOOT, EDITABLE, LOGS, ROOT, VENDOR_FIP, assemble, backup_job, backup_store, boot_files,
@@ -18,6 +19,9 @@ FEEDBACK_PROBE = OUT.with_name('wired-feedback') / 'vector-check'
 REBUILD_BASE = ROOT / 'aka00-rootfs.img'
 REBUILD_SHA = '3cbff0279a1a6bb3a1999dbdeabc44885ebe51a5c8b928d24d1b71e5193b798d'
 P0 = ROOT / 'akars/profiles/06-p0.toml'
+P0_PACKAGE = ROOT / 'out/p0-2-20261218/profiles/06-p0.toml'
+P3 = ROOT / 'akars/profiles/09-p3.toml'
+P2_FALLBACK = ROOT / 'akars/profiles/08-p2.toml'
 HOST = Path.home() / '.local/share/aka00-wired'
 CLIENT = ROOT.parents[1] / '.ssh'
 INIT = 'usr/bin/chenlongos-init'
@@ -88,8 +92,10 @@ def package_boot(hybrid=False, feedback=False):
         print(output.name, 'boot.sd', digest(boot))
 
 
-def check(r3=False, hybrid=False, feedback=False, rebuild=False):
+def check(r3=False, hybrid=False, feedback=False, rebuild=False, profile=False, p3_profile=False):
     require(not rebuild or (feedback and hybrid), '重建只支持有线向量修复版')
+    require(not profile or (feedback and not rebuild), 'P0 配置更新只支持有线向量保留更新')
+    require(not p3_profile or (feedback and not rebuild and not profile), 'P3 配置更新只支持有线向量保留更新')
     kernel = kernel_image(r3, hybrid, feedback)
     if feedback:
         run(sys.executable, '-IB', ROOT / 'workstream-c/verify/check_vector_elf.py', kernel, FEEDBACK_APP)
@@ -103,6 +109,41 @@ def check(r3=False, hybrid=False, feedback=False, rebuild=False):
                 and b'XTHEAD_PROBE_PASS' in FEEDBACK_PROBE.read_bytes(),
                 '向量自检程序缺失或摘要不匹配，请重新运行 workstream-c/verify/check_xthead.py')
         print('配套 /root/vector-check SHA-256', digest(FEEDBACK_PROBE))
+    if profile:
+        require(P0.is_file() and P0_PACKAGE.is_file() and digest(P0) == digest(P0_PACKAGE),
+                '最新 P0 配置与已验证的 P0-2 交付包不一致')
+        config = tomllib.loads(P0.read_text(encoding='utf-8'))
+        chassis, bucket, motor, camera = (config[key] for key in ('chassis', 'bucket', 'motor', 'camera'))
+        require(chassis['lock_exposure'] and chassis['cam_exposure_100us'] == 80
+                and chassis['far_ball_review'] and chassis['chase_speed_far'] == 85
+                and chassis['brake_lookahead_ms'] == 100 and bucket['approach_speed'] == 85
+                and bucket['predictive_approach'] and motor['speed_scale'] == 80
+                and motor['min_speed'] == 18 and camera['ground_min_down'] == 0.010,
+                'P0 配置不含预期的实测迭代设置')
+        print('最新 06-P0 配置 SHA-256', digest(P0))
+    if p3_profile:
+        require(P3.is_file() and P2_FALLBACK.is_file(), 'P3 源配置或 P2 回退配置缺失')
+        config = tomllib.loads(P3.read_text(encoding='utf-8'))
+        require(config['planner']['carry_guard'] is True and config['planner']['carry_detour'] is True
+                and config['world_map']['dual_red_buckets'] is True
+                and config['world_map']['transport_ball_interval'] == 1
+                and config['chassis']['lock_exposure'] is False
+                and config['chassis']['cam_exposure_100us'] == 0
+                and config['grab']['settled_width_px'] == 308
+                and config['grab']['grab_area_max'] == 0.43
+                and config['camera']['claw_mask'] == [0.28, 0.0, 0.72, 1.0]
+                and config['arm']['lift_turn_delay_ms'] == 350
+                and config['bucket']['approach_speed'] == 85 and config['bucket']['search_speed'] == 42
+                and config['planner']['exit_straight_mm'] == 110.0,
+                'P3 配置不满足携球守卫、搜索速度或退桶距离要求')
+        p2 = tomllib.loads(P2_FALLBACK.read_text(encoding='utf-8'))
+        require(p2['chassis']['lock_exposure'] is False and p2['grab']['settled_width_px'] == 308
+                and p2['grab']['grab_area_max'] == 0.43
+                and p2['camera']['claw_mask'] == config['camera']['claw_mask'],
+                '随卡保留的 P2 回退配置与当前 P2 不一致')
+        run('cargo', '+stable', 'run', '--offline', '--locked', '--bin', 'akars', '--',
+            'map-check', P3, cwd=ROOT / 'akars')
+        print('P3 09-p3 配置检查通过', digest(P3))
     if rebuild:
         require(digest(REBUILD_BASE) == REBUILD_SHA, '本地根分区基线不匹配，已停止重建')
         run('e2fsck', '-fn', REBUILD_BASE)
@@ -142,10 +183,12 @@ def contents(work):
     return files
 
 
-def install(image, work, hybrid=False, feedback=False):
+def install(image, work, hybrid=False, feedback=False, profile=False, p3_profile=False):
     files = contents(work)
     if feedback:
         files['root/vector-check'] = (FEEDBACK_PROBE, '0755')
+    if p3_profile:
+        files['root/akars-p2.toml'] = (P2_FALLBACK, '0644')
     before = work / 'previous-init'
     require(extract(image, INIT, before), '缺少启动入口')
     previous = before.read_bytes().replace(b'\r\n', b'\n')
@@ -160,6 +203,10 @@ def install(image, work, hybrid=False, feedback=False):
     changes = {INIT: HERE / ('chenlongos-hybrid' if hybrid else 'chenlongos-init')}
     if feedback:
         changes['root/akars'] = FEEDBACK_APP
+    if profile:
+        changes['root/akars.toml'] = P0
+    if p3_profile:
+        changes['root/akars.toml'] = P3
     if hybrid:
         service = work / 'previous-service'
         require(extract(image, SERVICE, service) and digest(service) in KNOWN_SERVICES | {digest(MODEL_SERVICE)},
@@ -203,8 +250,8 @@ def app_hashes(image, work):
     return {name: digest(work / 'item') for name in sorted(names) if extract(image, name, work / 'item')}
 
 
-def prepare(job, r3=False, hybrid=False, feedback=False, rebuild=False):
-    kernel = check(r3, hybrid, feedback, rebuild)
+def prepare(job, r3=False, hybrid=False, feedback=False, rebuild=False, profile=False, p3_profile=False):
+    kernel = check(r3, hybrid, feedback, rebuild, profile, p3_profile)
     backup = job / 'before.img'
     require(not (job / 'ready.img').exists(), '候选镜像已经存在')
     with tempfile.TemporaryDirectory(prefix='aka-wired-') as folder:
@@ -236,9 +283,14 @@ def prepare(job, r3=False, hybrid=False, feedback=False, rebuild=False):
         hashes = app_hashes(current, work)
         require({'root/akars', 'root/akars.toml', 'etc/init.d/chenlongos-akars'} <= hashes.keys(), '卡上缺少应用或配置')
         image = remove_factory_ap(current, work)
-        install(image, work, hybrid, feedback)
+        install(image, work, hybrid, feedback, profile, p3_profile)
         if feedback:
             hashes['root/akars'] = digest(FEEDBACK_APP)
+        if profile:
+            hashes['root/akars.toml'] = digest(P0)
+        if p3_profile:
+            hashes['root/akars.toml'] = digest(P3)
+            hashes['root/akars-p2.toml'] = digest(P2_FALLBACK)
         if hybrid:
             hashes[SERVICE] = digest(MODEL_SERVICE)
         require(hashes == app_hashes(image, work), '应用、模型、配置或日志被修改')
@@ -254,6 +306,12 @@ def main():
         package_boot(hybrid=sys.argv[1] != 'boot', feedback=sys.argv[1] == 'boot-feedback')
         return
     action, stamp = sys.argv[1:]
+    p3_profile = action.endswith('-p3-profile')
+    if p3_profile:
+        action = action.removesuffix('-p3-profile')
+    profile = action.endswith('-profile')
+    if profile:
+        action = action.removesuffix('-profile')
     r3 = action.endswith('-r3')
     feedback = action.endswith('-feedback')
     hybrid = feedback or action.endswith('-hybrid')
@@ -264,9 +322,9 @@ def main():
     require(re.fullmatch(r'\d{8}-\d{6}-\d{3}', stamp) and action in ('check', 'wired'), '参数错误')
     store = backup_store()
     if action == 'check':
-        check(r3, hybrid, feedback, rebuild)
+        check(r3, hybrid, feedback, rebuild, profile, p3_profile)
     else:
-        prepare(backup_job(store, stamp), r3, hybrid, feedback, rebuild)
+        prepare(backup_job(store, stamp), r3, hybrid, feedback, rebuild, profile, p3_profile)
 
 
 if __name__ == '__main__':

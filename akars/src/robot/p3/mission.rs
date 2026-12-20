@@ -137,6 +137,10 @@ pub(in crate::robot) struct Mission {
 }
 
 impl Mission {
+    pub(in crate::robot) fn court_active(&self) -> bool {
+        self.memory.court == Court::Active
+    }
+
     pub(in crate::robot) fn scanning(&self) -> bool {
         !self.opening.done
     }
@@ -168,6 +172,118 @@ impl Mission {
         self.reviewed = [None; 2];
     }
 
+    // Drop the failed leg, not the confirmed landmarks or the ball in the claw.
+    // No recovery may authorize a release from the obsolete lock.
+    pub(in crate::robot) fn race_retry(
+        &mut self,
+        s: &Spatial,
+        carrying: bool,
+        reason: &'static str,
+        now: Instant,
+        cfg: &Config,
+    ) {
+        let failed = s.plan.locked.or_else(|| self.pair.and_then(|p| p.bucket));
+        self.next_trip();
+        self.problem = "";
+        self.since = None;
+        self.stamp = None;
+        self.photo = None;
+        if self.opening.start.is_some() || reason.starts_with("p3_opening_") {
+            self.opening.done = true;
+        }
+        if carrying && self.epoch == Some(s.local.resets) {
+            // An alternative is only a bearing preference. Search::command still
+            // requires a confirmed live component and Guard checks both paths.
+            if let Some(id) = failed {
+                let pose = s.local.odom.pose();
+                if let Some(other) = s
+                    .world
+                    .objects()
+                    .filter(|b| b.kind == Kind::Bucket && b.id != id && b.eligible(now, cfg))
+                    .filter(|b| self.memory.court.corner(b.position))
+                    .min_by(|a, b| {
+                        pose.position
+                            .distance(a.position)
+                            .total_cmp(&pose.position.distance(b.position))
+                    })
+                {
+                    self.pair = Some(plan::Pair {
+                        bucket: Some(other.id),
+                        key: self.memory.mapped(other.id).map(|r| r.key),
+                        ..Default::default()
+                    });
+                    eprintln!("[p3-race] retry bucket={} previous={id}", other.id);
+                }
+            }
+        }
+    }
+
+    // All race escape pulses require a fresh stationary scene. With an unknown
+    // court origin, permit a guarded pivot but no exploratory translation.
+    pub(in crate::robot) fn race_clear(
+        &self,
+        s: &Spatial,
+        mm: f32,
+        now: Instant,
+        cfg: &Config,
+    ) -> bool {
+        let Some(stamp) = self.stamp else {
+            return false;
+        };
+        if Spatial::expired(stamp, now)
+            || s.alignment != Alignment::Ok
+            || s.quality != Quality::Good
+            || s.local.quality(now, cfg) != Quality::Good
+            || self.epoch != Some(s.local.resets)
+        {
+            return false;
+        }
+        let scene = Scene::build(
+            s,
+            &self.memory,
+            now,
+            super::super::image_age_ms(stamp, cfg),
+            cfg,
+        );
+        if scene.unknown || scene.court == Court::Lost {
+            return false;
+        }
+        let end = scene.pose.project(Point::polar(mm, 0.));
+        if !scene.court.fits(end, scene.margin)
+            || clearance(end, cfg.planner.arena_bounds_mm).is_some_and(|gap| gap < scene.margin)
+        {
+            return false;
+        }
+        if mm == 0. {
+            return scene.turn_clear(cfg);
+        }
+        scene.court == Court::Active
+            && !scene.discs.iter().any(|d| {
+                let (along, gap) = segment_distance(scene.pose.position, end, d.center);
+                along > 0. && gap <= d.radius
+            })
+    }
+
+    // A repeated, recent bearing deserves a stopped review before sign-off,
+    // even if it has no map coordinate yet.
+    pub(in crate::robot) fn race_survey_clear(&self, s: &Spatial, now: Instant) -> bool {
+        !self.surveying()
+            && !self.memory.unknown
+            && self.memory.court != Court::Lost
+            && self.epoch == Some(s.local.resets)
+            && self.stamp.is_some_and(|f| !Spatial::expired(f, now))
+            && !self.memory.hints.iter().flatten().any(|h| {
+                (h.strong || h.hits >= 3)
+                    && now.saturating_duration_since(h.seen) <= Duration::from_secs(12)
+            })
+    }
+
+    pub(in crate::robot) fn retry_exit_view(&mut self) {
+        self.stamp = None;
+        self.exit_photos = 0;
+        self.retreat_view = None;
+    }
+
     // Capture at rest before releasing, then refresh the retreat scene at a
     // cadence shorter than the 120 ms control-frame freshness budget.
     pub(in crate::robot) fn exit_view(
@@ -185,7 +301,7 @@ impl Mission {
                 (1, "deposit")
             }
             BucketPhase::Backoff { until }
-                if backed < cfg.bucket.deposit_backoff_dist_mm
+                if (backed < cfg.bucket.deposit_backoff_dist_mm || cfg.race_recovery)
                     && now < until
                     && self.retreat_view.is_none_or(|last| {
                         now.saturating_duration_since(last) >= Duration::from_millis(90)
@@ -235,11 +351,13 @@ impl Mission {
         let scene = Scene::build(s, &self.memory, now, 0, cfg);
         self.stamp
             .is_some_and(|frame| !Spatial::expired(frame, now))
+            && self.epoch == Some(s.local.resets)
             && !scene.unknown
             && s.alignment == Alignment::Ok
             && s.quality == Quality::Good
             && s.local.quality(now, cfg) == Quality::Good
             && scene.court.fits(end, scene.margin)
+            && clearance(end, cfg.planner.arena_bounds_mm).is_none_or(|gap| gap >= scene.margin)
             && !scene.discs.iter().any(|d| {
                 let (fraction, gap) = segment_distance(pose.position, end, d.center);
                 fraction > 0. && gap <= d.radius
@@ -267,7 +385,15 @@ impl Mission {
             self.memory.renew(continuous, now, cfg);
             self.group = Default::default();
             self.next_trip();
-            if !self.opening.done && self.opening.start.is_some() && !continuous {
+            if cfg.race_recovery && !continuous {
+                // The initial axle no longer defines the field. In race mode,
+                // stop geometric planning until a surveyed origin is restored.
+                self.memory.court = Court::Lost;
+                self.opening.done = true;
+                self.problem = "";
+                self.since = None;
+                eprintln!("[p3-race] court origin lost, stopping geometric planning");
+            } else if !self.opening.done && self.opening.start.is_some() && !continuous {
                 self.problem = "p3_opening_origin_lost";
             }
             self.epoch = Some(s.local.resets);
@@ -685,7 +811,12 @@ pub(in crate::robot) fn ball_command(
         }
         Err(e) => Err(e),
     };
-    if scanning {
+    if scanning
+        || (cfg.race_recovery
+            && robot.scan.active()
+            && (!matches!(result, Ok(Guidance::Search)) || m.surveying()))
+    {
+        // Interrupted turns/reviews must not join two partial sweeps.
         robot.scan = field::Scan::default();
     }
     let command = match result {

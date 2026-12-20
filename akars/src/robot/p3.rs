@@ -396,6 +396,10 @@ enum Action {
 }
 
 impl Guard {
+    pub(super) fn detouring(&self) -> bool {
+        self.maneuver.is_some()
+    }
+
     // A second bearing is a reason to look, never permission to advance.
     // Allow one switch per trip, preserving the search's cumulative turn.
     fn review_alternative(

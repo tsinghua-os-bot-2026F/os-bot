@@ -688,3 +688,195 @@ fn tentative_obstacle_survives_loss_of_view_but_never_authorizes_a_pick() {
         .choose(&s, &m.memory, &scene, now, &cfg, 2)
         .is_none());
 }
+
+#[test]
+fn race_escape_uses_live_scene_and_keeps_the_other_bucket_after_retry() {
+    let mut cfg = config();
+    cfg.race_recovery = true;
+    let t = Instant::now();
+    let (mut s, mut m) = (Spatial::default(), Mission::default());
+    m.configure_court(&cfg, Some(10));
+    prepare(&mut s, t, &cfg);
+    s.local.sample((0, 0), t, false, &cfg);
+    let input = sight(1, t, &[], &[]);
+    s.observe(input, t, &cfg);
+    m.observe(&mut s, input, &[], t, &cfg);
+    assert!(m.race_clear(&s, 125., t, &cfg));
+    assert!(!m.race_clear(&s, -110., t, &cfg)); // behind the start rail
+    assert!(!m.race_clear(&s, 125., t + Duration::from_millis(121), &cfg));
+    seed(&mut s, Kind::Bucket, &[(0., 1035.), (0., -1035.)], t, &cfg);
+    seed(&mut s, Kind::Ball, &[(195., 5.)], t, &cfg);
+    assert!(!m.race_clear(&s, 125., t, &cfg));
+    assert!(!m.race_clear(&s, 0., t, &cfg));
+    s.plan.force_target(1);
+    m.race_retry(&s, true, "p3_bucket_no_progress", t, &cfg);
+    assert_eq!(m.pair.unwrap().bucket, Some(2));
+    assert!(!m.race_clear(&s, 0., t, &cfg));
+    assert_eq!(s.world.objects().count(), 3);
+}
+
+#[test]
+fn race_exit_needs_a_fresh_clear_pivot_even_at_the_full_or_short_distance() {
+    use super::super::{race::Race, BucketPhase};
+
+    let mut cfg = config();
+    cfg.race_recovery = true;
+    let t = Instant::now();
+    let mut robot = RobotState::default();
+    robot.mission.configure_court(&cfg, Some(10));
+    robot.spatial.local.odom.x_mm = 500.;
+    prepare(&mut robot.spatial, t, &cfg);
+    robot.spatial.local.sample((0, 0), t, false, &cfg);
+    let frame = sight(1, t, &[], &[]);
+    robot.spatial.observe(frame, t, &cfg);
+    robot
+        .mission
+        .observe(&mut robot.spatial, frame, &[], t, &cfg);
+    robot.bucket.force_phase(BucketPhase::Backoff {
+        until: t + Duration::from_secs(1),
+    });
+    let mut race = Race::default();
+    assert_eq!(
+        race.guarded_exit(
+            &mut robot,
+            cfg.bucket.deposit_backoff_dist_mm,
+            Duration::from_millis(450),
+            t,
+            &cfg,
+        ),
+        crate::navigation::ExitCommand::Straight
+    );
+
+    race.force_retreat_tries(2);
+    assert_eq!(
+        race.guarded_exit(
+            &mut robot,
+            cfg.planner.exit_straight_mm,
+            Duration::from_millis(450),
+            t,
+            &cfg,
+        ),
+        crate::navigation::ExitCommand::Straight
+    );
+    assert_eq!(robot.bucket.phase(), BucketPhase::Backoff { until: t });
+
+    seed(&mut robot.spatial, Kind::Ball, &[(500., 0.)], t, &cfg);
+    assert_eq!(
+        race.guarded_exit(
+            &mut robot,
+            cfg.bucket.deposit_backoff_dist_mm,
+            Duration::from_millis(450),
+            t,
+            &cfg,
+        ),
+        crate::navigation::ExitCommand::Blocked
+    );
+    assert_eq!(
+        race.guarded_exit(
+            &mut robot,
+            cfg.bucket.deposit_backoff_dist_mm,
+            Duration::from_millis(450),
+            t + Duration::from_millis(161),
+            &cfg,
+        ),
+        crate::navigation::ExitCommand::FeedbackLost
+    );
+}
+
+#[test]
+fn race_discards_broken_court_frame_and_demands_fresh_observations() {
+    let mut cfg = config();
+    cfg.race_recovery = true;
+    let (mut s, mut m) = (Spatial::default(), Mission::default());
+    let t = Instant::now();
+    m.configure_court(&cfg, Some(10));
+    prepare(&mut s, t, &cfg);
+    s.local.sample((0, 0), t, false, &cfg);
+    let input = sight(1, t, &[], &[]);
+    s.observe(input, t, &cfg);
+    m.observe(&mut s, input, &[], t, &cfg);
+    assert!(m.scanning());
+    s.local.invalidate();
+    s.forget();
+    let at = t + Duration::from_secs(1);
+    prepare(&mut s, at, &cfg);
+    s.local.sample((0, 0), at, false, &cfg);
+    let input = sight(2, at, &[], &[]);
+    s.observe(input, at, &cfg);
+    m.observe(&mut s, input, &[], at, &cfg);
+    assert_eq!(m.memory.court, Court::Lost);
+    assert!(!m.court_active());
+    assert_eq!(m.ready(&mut s, true, at, &cfg), Err("p3_court_origin_lost"));
+    assert!(!m.scanning() && !m.race_clear(&s, 0., at, &cfg));
+    assert!(!m.race_clear(&s, 125., at, &cfg));
+    assert!(!m.race_survey_clear(&s, at));
+    m.memory.unknown = true;
+    assert!(!m.race_survey_clear(&s, at) && !m.race_clear(&s, 0., at, &cfg));
+}
+
+#[test]
+fn race_finishes_only_after_ten_deposits_and_a_clean_encoder_sweep() {
+    use super::super::{race::Race, DepositCount};
+    let mut cfg = config();
+    cfg.race_recovery = true;
+    for count in [9, 10] {
+        let mut race = Race::default();
+        let mut robot = RobotState::default();
+        let mut motor = Motor::mock();
+        let mut deposits = DepositCount::default();
+        robot.mission.configure_court(&cfg, Some(10));
+        robot.mission.race_retry(
+            &robot.spatial,
+            false,
+            "p3_opening_timeout",
+            Instant::now(),
+            &cfg,
+        );
+        for _ in 0..count {
+            race.after_deposit(deposits.finished(false, Some(10), Duration::ZERO), 0);
+        }
+        let start = Instant::now();
+        prepare(&mut robot.spatial, start, &cfg);
+        let mut ticks = 0;
+        let mut turning = false;
+        let mut finished = false;
+        for seq in 0..=cfg.navigation.max_scan_ms / 50 {
+            let now = start + Duration::from_millis(seq * 50);
+            robot.spatial.encoder((ticks, ticks), now, turning, &cfg);
+            let frame = sight(seq, now, &[], &[]);
+            robot.spatial.observe(frame, now, &cfg);
+            robot
+                .mission
+                .observe(&mut robot.spatial, frame, &[], now, &cfg);
+            assert_eq!(
+                ball_command(&mut robot, &mut motor, &[], false, now, &cfg),
+                Guidance::Search
+            );
+            super::super::field::search(&mut robot, &mut motor, 640, now, &cfg);
+            if robot.field_abort.is_some() {
+                assert!(robot.scan.full_sweep());
+                assert_eq!(race.complete(&robot, &motor, now, &cfg), count == 10);
+                if count == 10 {
+                    seed(&mut robot.spatial, Kind::Ball, &[(1000., 0.)], now, &cfg);
+                    assert!(!race.complete(&robot, &motor, now, &cfg));
+                    robot.spatial.world.change(1).unwrap().state = State::Deposited;
+                    assert!(race.complete(&robot, &motor, now, &cfg));
+                    robot.transport.guard = Guard::default();
+                    race.vision_error(&mut robot);
+                    assert!(!race.complete(&robot, &motor, now, &cfg));
+                    robot.mission.memory.court = Court::Lost;
+                    assert!(!race.complete(&robot, &motor, now, &cfg));
+                }
+                finished = true;
+                break;
+            }
+            assert!(!race.complete(&robot, &motor, now, &cfg));
+            let speed = motor.last_sent_pwm().unwrap_or_default().0;
+            if turning && speed != 0 {
+                ticks += if speed > 0 { -128 } else { 96 };
+            }
+            turning = speed != 0;
+        }
+        assert!(finished);
+    }
+}

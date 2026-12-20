@@ -2,7 +2,8 @@ from pathlib import Path
 import sys
 
 
-HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from variant import MODE, script
 
 
 def change(filename, old, new):
@@ -24,7 +25,7 @@ def prepare(stage, work):
     end = text.index("\n}", start)
     change(devices, text[start:end], "pub(crate) fn init_net() {\n    register_unix_namespace();")
     change(runtime, '    let log_level = option_env!("AX_LOG").unwrap_or("info");', '    let log_level = "warn";')
-    init = (HERE / "init.sh").read_text()
+    init = script("init.sh")
     (source / "starryos/src/init.sh").write_text(init)
     if stage == "race-qemu":
         # Use the same vector trap path without enabling hardware-only MAE PTEs.
@@ -36,7 +37,7 @@ def prepare(stage, work):
     change(board, '"starry-kernel/sg2002"', '"starry-kernel/sg2002-camera-jpu-v3-r3"')
     text = runtime.read_text()
     banner = text[text.index('    ax_println!("{}", LOGO);'):text.index('    ax_log::init();')]
-    change(runtime, banner, '    ax_println!("AKA00 RACE P0");\n')
+    change(runtime, banner, f'    ax_println!("AKA00 RACE {MODE}");\n')
     device = source / "kernel/src/pseudofs/dev"
     camera = device / "cvi_usb_camera.rs"
     change(device / "mod.rs", '\nmod cvi_usb_camera;', '\npub(crate) mod cvi_usb_camera;')

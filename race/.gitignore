@@ -1,4 +1,5 @@
 build/
 release/
+release-p3/
 readback/
 *.log

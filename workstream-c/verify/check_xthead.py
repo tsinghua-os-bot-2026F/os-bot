@@ -11,6 +11,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "race"))
 from test import BUILD, RELEASE, boot, debugfs, put, tools
+from variant import P3
 
 
 def main():
@@ -39,7 +40,7 @@ def main():
         if b"XTHEAD_PROBE_PASS" not in log:
             raise RuntimeError("C906 vector verification failed")
         # Publish only the executable that actually passed in the guest.
-        dest = ROOT / "workstream-c/out/wired-feedback/vector-check"
+        dest = BUILD / "vector-check" if P3 else ROOT / "workstream-c/out/wired-feedback/vector-check"
         dest.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(exe, dest)
         sha = hashlib.sha256(dest.read_bytes()).hexdigest()

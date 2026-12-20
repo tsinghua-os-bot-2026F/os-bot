@@ -33,7 +33,8 @@ def readback(backup, dest):
         fat, image = stage.split_card(backup, work)
         clean_copy(image)
         out = work / "logs"
-        require(extract(image, MARKER, out / "race.json"), "未找到比赛版标记。原始备份已保留。")
+        require(any(extract(image, "root/aka00-race-" + variant, out / "race.json")
+                    for variant in ("p3", "p2", "p0")), "未找到比赛版标记。原始备份已保留。")
         metadata = json.loads((out / "race.json").read_text())
         for name in LOGS:
             for suffix in ("", ".prev"):

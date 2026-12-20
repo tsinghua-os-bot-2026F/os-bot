@@ -1,8 +1,8 @@
-//! Offline P2 recovery. A recovery always starts with a brake. Keep the same
+//! Offline P2/P3 recovery. A recovery always starts with a brake. Keep the same
 //! controller, grasp and deposit counter across retries, including camera delays.
 use super::{
-    config::Config, field, poll_position, stop_requested, Arm, BucketPhase, Duration, GrabPhase,
-    GrabVerdict, Instant, Kind, Motor, RobotState,
+    config::Config, field, poll_position, stop_requested, Arm, BucketPhase, Duration, ExitCommand,
+    GrabPhase, GrabVerdict, Instant, Kind, Motor, RobotState,
 };
 use crate::frame_feed::Stamp;
 use crate::odometry::{Quality, ResetCause};
@@ -49,6 +49,36 @@ pub(super) fn reopen_camera(device: &str, cfg: &Config) -> Option<crate::frame_f
         }
     }
     None
+}
+
+// Drain (and discard) a late response before requesting a new image. A
+// dead worker or persistent device I/O error requires reopening the device.
+// The caller is already braked and retains the exact current mission phase.
+pub(super) fn recover_camera(
+    requested: &mut Option<crate::frame_feed::Requested>,
+    device: &str,
+    cfg: &Config,
+    err: &std::io::Error,
+    failures: u64,
+) -> bool {
+    use std::io::ErrorKind;
+    let mut reopen =
+        err.kind() == ErrorKind::BrokenPipe || (err.kind() != ErrorKind::TimedOut && failures >= 3);
+    if let Some(feed) = requested.as_mut().filter(|f| f.failed()) {
+        match feed.drain_late() {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::TimedOut => return true,
+            Err(_) => reopen = true,
+        }
+    }
+    if failures.is_power_of_two() {
+        eprintln!("[race] braked on camera error attempt={failures}: {err}");
+    }
+    if reopen {
+        drop(requested.take());
+        *requested = reopen_camera(device, cfg);
+    }
+    requested.is_some()
 }
 
 #[derive(Default)]
@@ -130,6 +160,14 @@ impl Progress {
         if !loaded && robot.action == "reacquire" {
             return Some("alignment_stalled");
         }
+        // P3 limits each detour itself (55 s). The P2 visual timer must
+        // never cut a valid guarded manoeuvre or its subsequent scan short.
+        if loaded && cfg.planner.carry_guard && robot.transport.guard.detouring() {
+            self.task = None;
+            self.approach = None;
+            self.pursuing = false;
+            return None;
+        }
         let pursuing = if loaded {
             !matches!(robot.bucket.phase(), BucketPhase::Find)
         } else {
@@ -143,7 +181,9 @@ impl Progress {
             self.pursuing = pursuing;
             self.approach = None;
         } else if now.saturating_duration_since(start)
-            >= Duration::from_millis(if loaded {
+            >= Duration::from_millis(if loaded && cfg.planner.carry_guard {
+                cfg.navigation.max_scan_ms.saturating_add(3500)
+            } else if loaded {
                 9500
             } else {
                 cfg.navigation.max_scan_ms + 2000
@@ -202,6 +242,7 @@ struct Recovery {
     quiet: Option<(Instant, Ticks)>,
     direction: i32,
     retreat: bool,
+    loaded: bool,
     missed: bool,
 }
 
@@ -234,6 +275,66 @@ impl Race {
         }
     }
 
+    // After two genuinely blocked attempts, check a shorter straight exit.
+    // The caller still needs fresh perception, encoder distance, and pivot
+    // clearance. Never lower at the rim just because a deadline expired.
+    pub(super) fn short_exit(&self, cfg: &Config) -> bool {
+        cfg.race_recovery
+            && cfg.planner.carry_guard
+            && self.retreat_tries >= 2
+            && cfg.planner.exit_straight_mm > 0.
+            && cfg.planner.exit_straight_mm < cfg.bucket.deposit_backoff_dist_mm
+    }
+
+    #[cfg(test)]
+    pub(in crate::robot) fn force_retreat_tries(&mut self, tries: u8) {
+        self.retreat_tries = tries;
+    }
+
+    // P2's timed tail can finish after just the straight part of a retreat.
+    // In P3, even at the deadline, require a fresh, stationary pivot check
+    // before the timed tail can lower the arm and count this delivery.
+    pub(super) fn guarded_exit(
+        &self,
+        robot: &mut RobotState,
+        distance: f32,
+        elapsed: Duration,
+        now: Instant,
+        cfg: &Config,
+    ) -> ExitCommand {
+        let s = &robot.spatial;
+        let odom = &s.local.odom;
+        if !distance.is_finite() || !odom.has_fresh_velocity(now, Duration::from_millis(125)) {
+            return ExitCommand::FeedbackLost;
+        }
+        let full = distance >= cfg.bucket.deposit_backoff_dist_mm;
+        let short = self.short_exit(cfg);
+        if full || (short && distance >= cfg.planner.exit_straight_mm) {
+            if odom.is_physically_stopped(cfg.chassis.stop_v_mm_s, now)
+                && odom.wheels_stopped(cfg.chassis.stop_v_mm_s)
+                && robot.mission.race_clear(s, 0., now, cfg)
+            {
+                if !full {
+                    eprintln!("[p3-race] verified short exit backed_mm={distance:.1}");
+                    robot.bucket.end_backoff(now);
+                }
+                return ExitCommand::Straight;
+            }
+            return ExitCommand::Blocked;
+        }
+        if elapsed >= Duration::from_millis(cfg.bucket.deposit_backoff_ms) {
+            return ExitCommand::InsufficientDistance;
+        }
+        let mut exit_cfg = *cfg;
+        if short && distance < cfg.planner.exit_straight_mm {
+            exit_cfg.bucket.deposit_backoff_dist_mm = cfg.planner.exit_straight_mm;
+        }
+        if !robot.mission.retreat_clear(s, distance, now, &exit_cfg) {
+            return ExitCommand::Blocked;
+        }
+        s.exit_command(distance, elapsed, now, &exit_cfg)
+    }
+
     pub(super) fn invalidate_sweep(&mut self) {
         self.clean_sweep = false;
     }
@@ -241,6 +342,11 @@ impl Race {
     pub(super) fn vision_error(&mut self, robot: &mut RobotState) {
         // A stream of bad images must never trigger a timed exploration step.
         self.invalidate_sweep();
+        let detouring = robot.transport.guard.detouring();
+        if detouring {
+            // The next frame must start a new search, not advance the old leg.
+            robot.field_abort = Some("p3_feedback_lost");
+        }
         self.progress.task = None;
         self.progress.pursuing = false;
         if let Some(recovery) = self.awaiting_view.take() {
@@ -248,7 +354,9 @@ impl Race {
         }
         if self.goal_reached && robot.scan.active() {
             robot.scan = Default::default();
-            robot.field_abort = None;
+            if !detouring {
+                robot.field_abort = None;
+            }
         }
         self.progress.approach = None;
         self.progress.wheels = Default::default();
@@ -298,6 +406,12 @@ impl Race {
     ) -> bool {
         self.goal_reached
             && self.clean_sweep
+            && (!cfg.planner.carry_guard
+                || (robot.mission.race_survey_clear(&robot.spatial, now)
+                    && robot.mission.court_active()
+                    && robot.spatial.alignment == crate::odometry::Alignment::Ok
+                    && robot.spatial.quality == Quality::Good
+                    && robot.spatial.local.quality(now, cfg) == Quality::Good))
             && robot.scan.full_sweep()
             && robot.field_abort == Some("search_exhausted")
             && !robot.bucket.is_active()
@@ -348,7 +462,42 @@ impl Race {
         } else {
             1
         };
-        let next = match reason {
+        // Once the release sequence starts, never send the robot back to
+        // Find, run a carry check or spin by the rim.
+        if loaded && !retreat && !robot.bucket.needs_vision() {
+            robot.mission.retry_exit_view();
+            return;
+        }
+        if cfg.planner.carry_guard {
+            robot
+                .mission
+                .race_retry(&robot.spatial, loaded && !retreat, reason, now, cfg);
+            // Search and maneuver state belongs to the failed scene. The next
+            // P3 decision must begin from the fresh frame collected at rest.
+            robot.transport.guard = Default::default();
+        }
+        let mut next = match reason {
+            _ if cfg.planner.carry_guard && retreat => Move::Resume,
+            "p3_pick_reacquire_timeout"
+            | "p3_pick_reacquire_blocked"
+            | "p3_pick_turn_blocked"
+            | "p3_no_progress"
+            | "p3_step_blocked"
+            | "p3_turn_blocked"
+            | "p3_review_timeout"
+            | "p3_bucket_no_progress"
+            | "p3_exit_blocked"
+            | "p3_path_changed"
+            | "p3_detour_invalid"
+            | "p3_pulse_interrupted" => Move::Back,
+            "p3_no_feasible_pair"
+            | "p3_rescan_blocked"
+            | "p3_search_deadline"
+            | "p3_bucket_not_confirmed"
+            | "p3_rim_lost"
+            | "p3_lost_bucket"
+            | "p3_opening_blocked"
+            | "p3_opening_timeout" => Move::Shift,
             "wheel_stall" | "no_visual_progress" | "transport_blocked" | "repeated_miss"
             | "alignment_stalled" => Move::Back,
             "search_exhausted" | "ball_timeout" | "bucket_timeout" => Move::Shift,
@@ -356,12 +505,27 @@ impl Race {
             "retreat_short" if self.retreat_tries > 0 => Move::Turn,
             _ => Move::Resume,
         };
+        if cfg.planner.carry_guard && loaded && next == Move::Shift {
+            // An empty image after losing a rim is not a verified delivery
+            // route. Let P3 reacquire the bucket before any forward motion.
+            next = Move::Resume;
+        }
         if !loaded {
             field::retract(robot, arm, now, cfg);
-            if matches!(
+            if (matches!(
                 reason,
                 "wheel_stall" | "no_visual_progress" | "ball_timeout"
-            ) && robot.track.last.is_some()
+            ) && robot.track.last.is_some())
+                || (cfg.planner.carry_guard
+                    && robot.spatial.plan.locked.is_some()
+                    && matches!(
+                        reason,
+                        "p3_pick_reacquire_timeout"
+                            | "p3_pick_reacquire_blocked"
+                            | "p3_pick_turn_blocked"
+                            | "alignment_stalled"
+                            | "repeated_miss"
+                    ))
             {
                 robot.spatial.cooldown_blocked(now, cfg);
             }
@@ -402,6 +566,7 @@ impl Race {
             quiet: None,
             direction,
             retreat,
+            loaded,
             missed: false,
         });
         eprintln!(
@@ -420,6 +585,12 @@ impl Race {
         cfg: &Config,
     ) -> bool {
         let now = Instant::now();
+        if robot.field_abort == Some("p3_court_origin_lost") {
+            // The ten-ball court constraints are relative to the original
+            // encoder origin. Never restart motion in an unregistered frame.
+            motor.brake();
+            return false;
+        }
         if self.recovery.is_none() {
             // A reset during a sweep can change the measured heading. Start a
             // new sweep before considering the field empty, even at the goal.
@@ -434,8 +605,13 @@ impl Race {
             };
             self.interrupt(robot, motor, arm, cfg, reason);
         }
-        let rec = self.recovery.as_mut().unwrap();
-        motor.brake();
+        let Some(rec) = self.recovery.as_mut() else {
+            return true;
+        };
+        if motor.try_brake().is_err() {
+            rec.quiet = None;
+            return true;
+        }
         let prev = motor.encoder_sample_time;
         poll_position(robot, motor, cfg, true);
         let Some(ticks) = motor
@@ -494,13 +670,39 @@ impl Race {
         }
         if rec.next == Move::Resume {
             if rec.retreat {
-                self.retreat_tries = self.retreat_tries.saturating_add(1);
+                if !cfg.planner.carry_guard || rec.reason != "retreat_feedback_lost" {
+                    self.retreat_tries = self.retreat_tries.saturating_add(1);
+                }
                 // Keep verified partial retreat distance. Losing the coordinate
                 // frame, not a timeout or obstacle, invalidates that origin.
-                if rec.reason == "retreat_feedback_lost"
-                    || robot
-                        .deposit_backoff_origin
-                        .is_some_and(|(_, epoch)| epoch != robot.spatial.local.resets)
+                // Backoff defers the ordinary drift renewal. If this caused
+                // the stall, rebase only after confirmed standstill, keeping
+                // the measured distance (Drift preserves the odometer).
+                if cfg.planner.carry_guard
+                    && robot.spatial.local.quality(now, cfg) == Quality::Limited
+                    && robot
+                        .spatial
+                        .local
+                        .odom
+                        .has_fresh_velocity(now, Duration::from_millis(125))
+                {
+                    let local = &mut robot.spatial.local;
+                    let epoch = local.resets;
+                    local.rebase_drift();
+                    if let Some((_, saved)) = &mut robot.deposit_backoff_origin {
+                        if *saved == epoch {
+                            *saved = local.resets;
+                        }
+                    }
+                    robot.spatial.forget();
+                }
+                // P3 must detect a broken release origin, never silently
+                // substitute the current axle and reverse another full leg.
+                if !cfg.planner.carry_guard
+                    && (rec.reason == "retreat_feedback_lost"
+                        || robot
+                            .deposit_backoff_origin
+                            .is_some_and(|(_, epoch)| epoch != robot.spatial.local.resets))
                 {
                     robot.deposit_backoff_origin = None;
                 }
@@ -511,6 +713,12 @@ impl Race {
             self.progress.epoch = robot.spatial.local.resets;
             robot.action = "resume";
             return true;
+        }
+        if cfg.planner.carry_guard {
+            // Back, turn and shift all go through the same fresh-frame gate.
+            self.awaiting_view = self.recovery.take();
+            robot.action = "check_escape";
+            return false;
         }
         let mut step = rec.next;
         if step == Move::Shift
@@ -550,12 +758,16 @@ impl Race {
             return false;
         };
         let now = Instant::now();
+        if rec.loaded != robot.bucket.is_active() {
+            motor.brake();
+            return true;
+        }
         let Some(ticks) = motor.last_encoder_ticks else {
-            self.awaiting_view = Some(rec);
-            return false;
+            self.recovery = Some(rec);
+            return true;
         };
         let odom = &robot.spatial.local.odom;
-        if occupied {
+        if occupied && !cfg.planner.carry_guard {
             self.recovery = None;
             robot.field_abort = None;
             robot.scan = Default::default();
@@ -582,9 +794,38 @@ impl Race {
             || robot.field_abort.is_some()
             || !matches!(robot.grab_phase, GrabPhase::Idle)
             || robot.pickup.waiting(now)
-            || (rec.reason == "bucket_timeout") != robot.bucket.is_active()
         {
+            // Let the ordinary P3 quality watchdog rebuild stale odometry.
+            // Waiting for Good here forever would bypass Mission::ready.
+            if cfg.planner.carry_guard
+                && now.saturating_duration_since(rec.since) > Duration::from_secs(2)
+            {
+                motor.brake();
+                self.progress.task = None;
+            } else {
+                self.recovery = Some(rec);
+            }
+            return true;
+        }
+        if cfg.planner.carry_guard {
+            let clear = |mm| robot.mission.race_clear(&robot.spatial, mm, now, cfg);
+            let step = if rec.next == Move::Shift && !occupied && self.stuck == 0 && clear(125.) {
+                Move::Shift
+            } else if rec.next == Move::Back && self.stuck < 2 && clear(-110.) {
+                Move::Back
+            } else if clear(0.) {
+                Move::Turn
+            } else if rec.next == Move::Shift && clear(-110.) {
+                Move::Back
+            } else {
+                // No verified corridor. Replan from a stationary frame; no
+                // blind pulse and no authorization to release a held ball.
+                motor.brake();
+                eprintln!("[p3-race] no clear escape, replanning at rest");
+                return true;
+            };
             self.recovery = Some(rec);
+            self.execute(robot, motor, cfg, ticks, step);
             return true;
         }
         if !corridor(robot, now, cfg, 100.) {
@@ -668,6 +909,7 @@ fn pulse(
         Move::Resume => return false,
     };
     let began = Instant::now();
+    let epoch = robot.spatial.local.resets;
     let mut moved = false;
     while !stop_requested()
         && began.elapsed() < Duration::from_millis(ms)
@@ -677,7 +919,13 @@ fn pulse(
         std::thread::sleep(Duration::from_millis(18));
         let before = motor.encoder_sample_time;
         poll_position(robot, motor, cfg, true);
-        if !motor.encoder_healthy() || before == motor.encoder_sample_time {
+        if !motor.encoder_healthy()
+            || before == motor.encoder_sample_time
+            || (cfg.planner.carry_guard
+                && (robot.spatial.local.resets != epoch
+                    || robot.spatial.local.quality(Instant::now(), cfg) != Quality::Good))
+        {
+            moved = false;
             break;
         }
         let Some(ticks) = motor.last_encoder_ticks else {
@@ -717,6 +965,173 @@ mod tests {
         cfg.race_recovery = true;
         assert!(cfg.assist() && cfg.dual_bucket());
         cfg
+    }
+
+    fn p3() -> Config {
+        let mut cfg: Config = toml::from_str(include_str!("../../profiles/09-p3.toml")).unwrap();
+        assert!(cfg.planner.carry_guard && !cfg.race_recovery);
+        cfg.race_recovery = true;
+        cfg
+    }
+
+    #[test]
+    fn guarded_race_accepts_only_the_synchronous_verified_p3_profile() {
+        let path = std::env::temp_dir().join(format!("akars-p3-race-{}.toml", std::process::id()));
+        let cfg = p3();
+        let check = |c: Config| {
+            std::fs::write(&path, toml::to_string(&c).unwrap()).unwrap();
+            config::checked(&path)
+        };
+        assert!(check(cfg).is_ok());
+        for i in 0..6 {
+            let mut unsafe_cfg = cfg;
+            match i {
+                0 => unsafe_cfg.planner.carry_detour = false,
+                1 => unsafe_cfg.chassis.async_tpu = true,
+                2 => unsafe_cfg.world_map.transport_ball_interval = 3,
+                3 => unsafe_cfg.arm.verify_after_close = false,
+                4 => unsafe_cfg.bucket.stop_after_deposit = true,
+                _ => unsafe_cfg.bucket.stop_confirm_timeout_ms = 0,
+            }
+            assert!(check(unsafe_cfg).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn p3_court_origin_loss_terminates_without_an_escape_pulse() {
+        let cfg = p3();
+        let mut robot = RobotState::default();
+        let mut race = Race::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        robot.field_abort = Some("p3_court_origin_lost");
+        assert!(!race.recovering(&mut robot, &mut motor, &mut arm, &cfg));
+        assert_eq!(robot.field_abort, Some("p3_court_origin_lost"));
+        assert!(!motor.is_commanding_motion());
+        assert!(race.recovery.is_none());
+    }
+
+    #[test]
+    fn p3_recovery_never_spends_a_ball_or_a_deposit_on_an_interruption() {
+        let cfg = p3();
+        let mut r = RobotState::default();
+        let mut race = Race::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        let t = Instant::now();
+        race.after_deposit(false, 0);
+        r.mission.configure_court(&cfg, Some(10));
+        for reason in [
+            "p3_opening_timeout",
+            "p3_opening_blocked",
+            "p3_opening_origin_lost",
+            "p3_encoder_link",
+            "p3_pose_alignment",
+            "p3_stale_image",
+            "p3_no_feasible_pair",
+            "p3_pick_reacquire_timeout",
+            "p3_pick_reacquire_blocked",
+            "p3_pick_turn_blocked",
+            "p3_rescan_blocked",
+            "pickup_feedback_or_stop_timeout",
+            "adjust_direction_mismatch",
+            "pickup_brake_write_failed",
+            "wheel_stall",
+            "repeated_miss",
+            "search_exhausted",
+        ] {
+            motor.drive(35, 35);
+            r.field_abort = Some(reason);
+            race.interrupt(&mut r, &mut motor, &mut arm, &cfg, reason);
+            assert!(r.field_abort.is_none() && !r.mission.scanning());
+            assert!(!motor.is_commanding_motion() && !r.bucket.is_active());
+            assert!(!race.complete(&r, &motor, t, &cfg));
+            assert!(!race.recovery.unwrap().loaded);
+        }
+        r.bucket.start();
+        let mut watch = Progress::default();
+        assert_eq!(watch.watch(&r, &motor, t, &cfg), None);
+        assert_eq!(
+            watch.watch(&r, &motor, t + Duration::from_secs(21), &cfg),
+            None
+        );
+        assert_eq!(
+            watch.watch(&r, &motor, t + Duration::from_secs(24), &cfg),
+            Some("bucket_timeout")
+        );
+        for reason in [
+            "p3_bucket_not_confirmed",
+            "p3_bucket_no_progress",
+            "p3_rim_lost",
+            "p3_search_deadline",
+            "p3_no_progress",
+            "p3_exit_blocked",
+            "p3_path_changed",
+            "p3_interrupted",
+            "p3_origin_lost",
+            "p3_feedback_lost",
+            "p3_step_blocked",
+            "p3_pulse_interrupted",
+            "p3_review_timeout",
+            "stop_unconfirmed",
+            "transport_unverified",
+            "p3_lost_bucket",
+            "p3_detour_invalid",
+            "p3_turn_blocked",
+        ] {
+            r.bucket.force_approaching(0.65);
+            motor.drive(25, 25);
+            r.field_abort = Some(reason);
+            race.interrupt(&mut r, &mut motor, &mut arm, &cfg, reason);
+            assert!(r.field_abort.is_none() && race.recovery.unwrap().loaded);
+            assert_eq!(r.bucket.phase(), BucketPhase::Find);
+            assert!(r.bucket.previous_result().is_none() && !motor.is_commanding_motion());
+            assert_eq!(r.spatial.world.releases, 0);
+        }
+    }
+
+    #[test]
+    fn p3_retreat_camera_retries_never_restart_release_or_turn_at_the_rim() {
+        let cfg = p3();
+        let mut robot = RobotState::default();
+        let mut race = Race::default();
+        let mut motor = Motor::mock();
+        let mut arm = Arm::mock();
+        let t = Instant::now();
+        let until = t + Duration::from_millis(900);
+        for phase in [
+            BucketPhase::DepositRelease { until },
+            BucketPhase::DepositHome { until },
+            BucketPhase::Backoff { until },
+        ] {
+            robot.bucket.force_phase(phase);
+            for reason in [
+                "retreat_blocked",
+                "retreat_short",
+                "retreat_stalled",
+                "retreat_feedback_lost",
+            ] {
+                race.interrupt(&mut robot, &mut motor, &mut arm, &cfg, reason);
+                assert_eq!(robot.bucket.phase(), phase);
+                assert!(!motor.is_commanding_motion());
+                if robot.bucket.is_in_backoff() {
+                    assert_eq!(race.recovery.unwrap().next, Move::Resume);
+                    for _ in 0..3 {
+                        assert_eq!(robot.mission.exit_view(phase, 0., t, &cfg), Some("retreat"));
+                        race.vision_error(&mut robot);
+                        robot.mission.retry_exit_view();
+                    }
+                } else {
+                    assert!(race.recovery.is_none());
+                }
+            }
+        }
+        assert!(!race.short_exit(&cfg));
+        race.retreat_tries = 2;
+        assert!(race.short_exit(&cfg) && !race.short_exit(&profile()));
+        race.after_deposit(true, 0);
+        assert!(!race.short_exit(&cfg));
     }
 
     #[test]

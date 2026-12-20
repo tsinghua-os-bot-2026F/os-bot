@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd /root
-[ -f /root/aka00-race-p0 ] && [ -f /tmp/race.log ] || exit 1
+[ -f /root/aka00-race-p2 ] && [ -f /tmp/race.log ] || exit 1
 for name in race.log control.csv map.csv; do
     if [ -f "$name" ]; then
         /bin/mv -f "$name" "$name.prev"

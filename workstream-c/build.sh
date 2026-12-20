@@ -25,7 +25,11 @@ fi
 kernel="$base/../kernel"
 model="$base/../akars/models/tennis384-raw.cvimodel"
 if [[ $stage == race* ]]; then
-    out="$base/../race/build/$stage"
+    case "${AKA_RACE_MODE:-p2}" in
+        p2) out="$base/../race/build/$stage" ;;
+        p3) out="$base/../race/build/p3/$stage" ;;
+        *) echo 'Unknown competition profile' >&2; exit 2 ;;
+    esac
     work="$HOME/.cache/aka00-race-$stage"
     mkdir -p "$work"
     [[ ! -L $work && ! -L $work/tgoskits && ! -L $work/sg200x-bsp ]]
@@ -79,7 +83,7 @@ for repo in tgoskits sg200x-bsp; do
     esac
     git -C "$base/$repo" archive "$rev" | tar -xmf - -C "$src"
     camera_profile=$profile
-    if $feedback && [[ $repo == sg200x-bsp ]]; then camera_profile=c1; fi
+    if { $feedback || [[ $stage == race ]]; } && [[ $repo == sg200x-bsp ]]; then camera_profile=c1; fi
     (cd "$src" && git apply --whitespace=error "$base/patches/$camera_profile-$repo.patch")
     (cd "$src" && git apply --whitespace=error "$base/patches/storage-$repo.patch")
     if [[ $stage == wired* ]]; then
@@ -102,7 +106,7 @@ if [[ $stage == wired-r3 || $stage == wired-hybrid || $stage == race ]]; then
     install -Dm644 "$kernel/src/storage/journal_format.rs" "$ext4/jbd2/journal_format.rs"
     install -Dm644 "$kernel/src/storage/journal_tests.rs" "$ext4/blockdev/journal_tests.rs"
     git apply --whitespace=error "$base/patches/r3-tgoskits.patch"
-    if $feedback; then git apply --whitespace=error "$base/patches/feedback-tgoskits.patch"; fi
+    if $feedback || [[ $stage == race ]]; then git apply --whitespace=error "$base/patches/feedback-tgoskits.patch"; fi
 fi
 if [[ $stage != *-qemu || $stage == race-qemu ]]; then
     git apply --whitespace=error "$base/patches/vector-context-tgoskits.patch"

@@ -909,6 +909,10 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
         );
         std::process::exit(2);
     }
+    let mut cli = cli;
+    if cfg.race_recovery && cfg.planner.carry_guard {
+        cli.stop_after_deposits.get_or_insert(10);
+    }
     if cli.stop_after_deposits.is_some()
         && (!cfg.bucket.chase_bucket || std::env::var_os("AKARS_NO_BUCKET").is_some())
     {
@@ -1005,7 +1009,13 @@ fn run_hunt(cli: Cli, boot_start: Instant) {
 
     // 4) Finish motor handshake (most/all of 100ms settle already elapsed during step 3).
     let motor_init_start = Instant::now();
-    let motor = match pending_motor.finish() {
+    let mut pending_motor = Some(pending_motor);
+    let motor = match open_for_hunt(cfg.race_recovery, "motor handshake", || {
+        match pending_motor.take() {
+            Some(pending) => pending.finish(),
+            None => Motor::open(&motor_config),
+        }
+    }) {
         Ok(motor) => motor,
         Err(err) => {
             eprintln!("[motor] failed to open {}: {err}", cli.motor);

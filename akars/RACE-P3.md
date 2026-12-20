@@ -8,3 +8,5 @@
 - 关机前保留终端显示的 `/tmp/akars-field-XXXXXX` 目录。重点查看 `run.log`、`map.csv`、`control.csv`、`profile.toml` 和关键帧。请单独计数实际入桶的球。
 
 [双场地规划回归](src/robot/p3/ten_ball.rs) 按示意图的 2、3、5 排布测试已知坐标和部分遮挡。回放采用理想编码器反馈并模拟完成每次取放，不能验证真实抓稳、轮胎打滑或投放命中率。
+
+P3-race 的本地构建入口为 [`race/04-构建P3-race.cmd`](../race/04-构建P3-race.cmd)，命令行等价于 `wsl.exe -d Ubuntu --exec bash race/build.sh p3`，发布候选位于 `race/release-p3/`。此入口只构建并运行模拟回归，不写卡、不部署，也不启动小车；模拟结果不是完整十球实车证据。

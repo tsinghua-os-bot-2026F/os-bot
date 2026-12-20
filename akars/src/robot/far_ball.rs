@@ -312,11 +312,7 @@ impl Review {
             eprintln!(
                 "[p3-survey] seq={} side={} crop_left={left}",
                 stamp.sequence,
-                if right {
-                    "right"
-                } else {
-                    "left"
-                }
+                if right { "right" } else { "left" }
             );
         }
         let start = Instant::now();

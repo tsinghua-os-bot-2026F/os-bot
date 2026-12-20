@@ -1089,11 +1089,13 @@ pub fn checked(path: &Path) -> Result<Config, String> {
         return Err("dual_red_buckets requires two red HSV buckets and assisted global planning for balls and buckets".into());
     }
     if cfg.race_recovery && (!cfg.dual_bucket() || !cfg.chassis.multi_ball
-        || cfg.bucket.stop_after_deposit || cfg.planner.carry_guard || !cfg.grab.settled_pickup
+        || cfg.bucket.stop_after_deposit || !cfg.grab.settled_pickup
+        || (cfg.planner.carry_guard && (!cfg.planner.carry_detour || cfg.chassis.async_tpu
+            || cfg.chassis.camera_mmap || cfg.world_map.transport_ball_interval != 1))
         || cfg.navigation.scan_speed <= 0 || !cfg.planner.smart_exit || !cfg.arm.verify_after_close
         || cfg.bucket.stop_confirm_timeout_ms == 0 || cfg.bucket.transport_verify_ms == 0
         || cfg.chassis.latest_frame || cfg.chassis.stall_timeout_ms != 0) {
-        return Err("race_recovery requires P2 dual buckets, verified pickup/exit and synchronous frames".into());
+        return Err("race_recovery requires P2 or guarded P3 dual buckets, verified pickup/exit and synchronous frames".into());
     }
     if cfg.bucket.stop_confirm_timeout_ms > 0
         && (!cfg.bucket.instant_stop_release

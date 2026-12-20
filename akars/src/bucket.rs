@@ -1751,6 +1751,11 @@ impl BucketTrack {
     }
 
     #[cfg(test)]
+    pub(crate) fn force_phase(&mut self, phase: BucketPhase) {
+        self.phase = phase;
+    }
+
+    #[cfg(test)]
     pub(crate) fn force_approaching(&mut self, area_ratio: f32) {
         self.phase = BucketPhase::Approaching;
         self.previous = Some(BucketResult {
@@ -1772,6 +1777,13 @@ impl BucketTrack {
     pub(crate) fn pause_backoff(&mut self, pause: Duration) {
         if let BucketPhase::Backoff { until } = &mut self.phase {
             *until += pause;
+        }
+    }
+
+    pub(crate) fn end_backoff(&mut self, now: Instant) {
+        if self.is_in_backoff() {
+            self.exit_wheels = None;
+            self.phase = BucketPhase::Backoff { until: now };
         }
     }
 

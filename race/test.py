@@ -9,6 +9,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from variant import MARKER, MODE, script
 from card import clean_copy, prepare, readback, restore
 from package import BUILD, HERE, RELEASE, ROOT, digest, require, stage, tools, validate
 
@@ -68,21 +69,21 @@ def boot(image, label, expected):
 def test_boot(work):
     kernel = BUILD / "race-qemu/starryos.bin"
     require((kernel.parent / "SHA256SUMS").read_text().strip() == digest(kernel) + "  starryos.bin"
-            and (HERE / "init.sh").read_bytes() in kernel.read_bytes(), "模拟内核启动脚本不一致")
+            and script("init.sh").encode() in kernel.read_bytes(), "模拟内核启动脚本不一致")
     image = work / "test.img"
     shutil.copyfile(RELEASE / "rootfs.img", image)
     print("玄铁 C906FDV 模拟启动，使用发布镜像原车 libc 和 AKARS。")
     boot(image, "akars", b"[race] finished exit=1\r")
     first = debugfs(image, "cat /root/race.log")
     (BUILD / "qemu-hunt.log").write_bytes(first)
-    for token in (b"[run] mode=hunt", b"model=/tmp/aka00-384-20411c19.cvimodel",
+    for token in (f"[race] {MODE} start_uptime=".encode(), b"[run] mode=hunt", b"model=/tmp/aka00-384-20411c19.cvimodel",
                   b"config=/root/akars.toml", b"frame_delay_ms=59", b"[motor] failed to open /dev/ttyS1",
                   b"[race] exit=1 ", b"model_ok=true", b"akars_loads=1 "):
         require(token in first, f"模拟执行缺少 {token!r}")
     require(first.count(b"[run] mode=hunt") == 1, "控制器启动次数异常")
     put(image, work, "/root/akars", b"""#!/bin/sh
 set -eu
-test "$*" = 'hunt /tmp/aka00-384-20411c19.cvimodel --config /root/akars.toml --motor /dev/ttyS1 --arm /dev/ttyS2 --stop-after-deposits 1'
+test "$*" = 'hunt /tmp/aka00-384-20411c19.cvimodel --config /root/akars.toml --motor /dev/ttyS1 --arm /dev/ttyS2 --stop-after-deposits 10'
 test -s /root/tennis384-raw.cvimodel
 echo test-control > "$AKARS_TRACE"
 echo test-map > "$AKARS_MAP_TRACE"
@@ -94,7 +95,7 @@ echo RACE_ARGS_OK
     require(debugfs(image, "cat /root/race.log.prev") == first, "上一轮日志未保留")
     for name in ("control", "map"):
         require(debugfs(image, f"cat /root/{name}.csv") == f"test-{name}\n".encode(), f"缺少 {name} 记录")
-    debugfs(image, "rm /root/aka00-race-p0", True)
+    debugfs(image, f"rm /{MARKER}", True)
     boot(image, "idle", b"[race] missing race files, idle")
     require(debugfs(image, "cat /root/race.log") == second, "无标记时不应运行")
 
@@ -156,7 +157,7 @@ def test_card(work, source):
     try:
         stage.ROOT = work / "isolated"
         stage.stage("pull", revert)
-        require((revert / "race-only").is_file() and not stage.ROOT.exists()
+        require((revert / "race-only").read_text().strip() == MODE and not stage.ROOT.exists()
                 and (revert / "logs/race.log").read_text() == "race.log\n", "通用读卡未隔离比赛版")
     finally:
         stage.ROOT = previous_root
@@ -184,9 +185,15 @@ def main():
         test_boot(work)
         test_inode_release(work)
         require(start == digest(RELEASE / "SHA256SUMS"), "测试期间发布包变动")
-        (RELEASE / "tested.sha256").write_text(start + "\n")
-        if options.image:
-            test_card(work, options.image)
+        approved = RELEASE / "tested.sha256"
+        approved.write_text(start + "\n")
+        try:
+            if options.image:
+                test_card(work, options.image)
+            require(start == digest(RELEASE / "SHA256SUMS"), "镜像检查期间发布包变动")
+        except BaseException:
+            approved.unlink(missing_ok=True)
+            raise
     print("PASS", start)
 
 
